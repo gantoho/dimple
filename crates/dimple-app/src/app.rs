@@ -1,0 +1,8778 @@
+//! Interactive M1/M2 shell: media window, tray, hotkey, capture and copy.
+
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use dimple_core::{
+    Annotation, AnnotationShape, AnnotationStyle, Bitmap, PointI, RectI, SizeU,
+    sample_mosaic_blocks,
+};
+use dimple_render::{
+    GpuContext, OverlayRenderer, decode_dib, decode_png_scaled, encode_png, rasterize_annotations,
+    scale_bitmap,
+};
+use dimple_win::app_ui::{
+    HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
+    MAIN_CLIENT_WIDTH_DIP, MainAction, MainControl, MainTab, MainWindowSurface, SettingsControl,
+    SettingsStatusTone, SettingsWindowSurface, WindowAction, header_actions_layout, hotkey_layout,
+    main_layout, render_hotkey_window, render_main_window, render_settings_window, settings_layout,
+    status_tone_for_text, tab_bar_layout,
+};
+use dimple_win::autostart;
+use dimple_win::capture_gdi::capture_monitor;
+use dimple_win::client::present_window_frame;
+use dimple_win::clipboard::{self, ClipboardImageData};
+use dimple_win::filedialog;
+use dimple_win::hotkey::{self, HotkeyBinding};
+use dimple_win::layered::update_layered_window;
+use dimple_win::monitor::{MonitorInfo, enumerate_monitors};
+use dimple_win::os::{
+    ComApartment, cursor_position, local_file_timestamp, mouse_drag_threshold,
+    settle_desktop_composition,
+};
+use dimple_win::paths::pictures_dir;
+use dimple_win::pin;
+use dimple_win::single_instance::{self, SingleInstance};
+use dimple_win::theme::{self, Theme};
+use dimple_win::toolbar::{
+    ToolbarColorPicker, ToolbarIcon, ToolbarItem, ToolbarPanel, ToolbarPanelEntry,
+    ToolbarPanelItem, ToolbarSlider, ToolbarSurface, hsv_to_argb, render_toolbar,
+};
+use dimple_win::tray::{self, TrayEvent, TrayIcon, TrayMenuChoice};
+use dimple_win::window::{
+    KeyModifiers, Window, WindowConfig, WindowEvent, WindowEventKind, WindowHandle, WindowKind,
+    discard_pending_events, offscreen_helper_bounds, outer_size_for_client, request_quit,
+    run_message_loop,
+};
+use dimple_win::window_regions::{WindowRegion, WindowRegionKind, top_level_window_regions};
+
+use crate::cli::StartupCommand;
+use crate::{AppContext, StartupError, initialize};
+
+const WINDOW_TITLE: &str = "Dimple";
+
+const HOTKEY_CAPTURE: i32 = 1;
+const HOTKEY_PIN: i32 = 2;
+const VK_BACK: u32 = 0x08;
+const VK_TAB: u32 = 0x09;
+const VK_ESCAPE: u32 = 0x1B;
+const VK_RETURN: u32 = 0x0D;
+const VK_SPACE: u32 = 0x20;
+const VK_DELETE: u32 = 0x2E;
+const VK_C: u32 = 0x43;
+const VK_S: u32 = 0x53;
+const VK_T: u32 = 0x54;
+const VK_Z: u32 = 0x5A;
+const VK_Y: u32 = 0x59;
+
+/// Application-defined messages used to wake the UI thread. `WM_APP` is
+/// 0x8000; the tray callback occupies the first slot through the platform.
+const APP_MESSAGE_BASE: u32 = 0x8000;
+const MSG_CAPTURE_READY: u32 = APP_MESSAGE_BASE + 10;
+const MSG_COPY_READY: u32 = APP_MESSAGE_BASE + 11;
+const MSG_SAVE_READY: u32 = APP_MESSAGE_BASE + 12;
+const MSG_PIN_CLIPBOARD_READY: u32 = APP_MESSAGE_BASE + 13;
+const MSG_PIN_COPY_READY: u32 = APP_MESSAGE_BASE + 14;
+const MSG_PIN_SAVE_READY: u32 = APP_MESSAGE_BASE + 15;
+
+const DEFAULT_OVERLAY_HINT: &str = "拖动框选 · 移动鼠标识别顶层窗口，点击选中 · Esc 取消";
+const TOOLBAR_TITLE: &str = "Dimple 工具栏";
+const TOOLBAR_HEIGHT_DIP: i32 = 44;
+const TOOLBAR_PADDING_DIP: i32 = 6;
+const TOOLBAR_GAP_DIP: i32 = 2;
+const TOOLBAR_GROUP_GAP_DIP: i32 = 10;
+const TOOLBAR_BUTTON_SIZE_DIP: i32 = 32;
+const TOOLBAR_COLOR_WIDTH_DIP: i32 = 34;
+const TOOLBAR_STROKE_WIDTH_DIP: i32 = 38;
+const TOOLBAR_COPY_WIDTH_DIP: i32 = 72;
+const TOOLBAR_PIN_WIDTH_DIP: i32 = 72;
+const TOOLBAR_PANEL_GAP_DIP: i32 = 6;
+const TOOLBAR_PANEL_PADDING_DIP: i32 = 10;
+const TOOLBAR_PANEL_TOP_PADDING_DIP: i32 = 8;
+const TOOLBAR_PANEL_TITLE_HEIGHT_DIP: i32 = 16;
+const TOOLBAR_PANEL_TITLE_GAP_DIP: i32 = 4;
+const TOOLBAR_PANEL_ITEM_HEIGHT_DIP: i32 = 28;
+const TOOLBAR_PANEL_BOTTOM_PADDING_DIP: i32 = 8;
+const TOOLBAR_SWATCH_CELL_DIP: i32 = 26;
+const TOOLBAR_SWATCH_GAP_DIP: i32 = 6;
+const TOOLBAR_STYLE_PANEL_WIDTH_DIP: i32 = 300;
+const TOOLBAR_STROKE_CELL_DIP: i32 = 64;
+const TOOLBAR_STROKE_GAP_DIP: i32 = 8;
+const TOOLBAR_STROKE_SLIDER_GAP_DIP: i32 = 12;
+const TOOLBAR_COLOR_PICKER_GAP_DIP: i32 = 10;
+const TOOLBAR_COLOR_AREA_HEIGHT_DIP: i32 = 120;
+const TOOLBAR_COLOR_HUE_GAP_DIP: i32 = 8;
+const TOOLBAR_COLOR_HUE_HEIGHT_DIP: i32 = 14;
+const TOOLBAR_COLOR_HUE_HIT_PADDING_DIP: i32 = 7;
+const TOOLBAR_SLIDER_TRACK_INSET_DIP: i32 = 9;
+const TOOLBAR_SLIDER_HIT_PADDING_DIP: i32 = 7;
+const TOOLBAR_GAP_FROM_SELECTION_DIP: i32 = 8;
+const SELECTION_HANDLE_SIZE_DIP: i32 = 8;
+const SELECTION_HANDLE_MIN_HIT: i32 = 6;
+const ANNOTATION_PRESET_COLORS: [u32; 5] =
+    [0xFFFF3B30, 0xFFFFCC00, 0xFF34C759, 0xFF0A84FF, 0xFF111111];
+const ANNOTATION_STROKE_WIDTH_PRESETS_DIP: [i32; 4] = [2, 3, 5, 8];
+const DEFAULT_ANNOTATION_COLOR: u32 = 0xFFFF3B30;
+const ANNOTATION_STROKE_WIDTH_MIN_DIP: i32 = 1;
+const ANNOTATION_STROKE_WIDTH_MAX_DIP: i32 = 24;
+const DEFAULT_ANNOTATION_WIDTH_DIP: i32 = 3;
+const HIGHLIGHTER_ALPHA: u32 = 0x66;
+const MOSAIC_BLOCK_DIP: i32 = 12;
+const PIN_SHADOW_PADDING_DIP: i32 = 12;
+const PIN_PLACEMENT_OFFSET_DIP: i32 = 12;
+const PIN_ZOOM_MIN: i32 = 10;
+const PIN_ZOOM_MAX: i32 = 800;
+const PIN_ZOOM_STEP: i32 = 10;
+const PIN_DEFAULT_ZOOM: i32 = 100;
+const PIN_MAX_DIMENSION: u32 = 16_384;
+const PIN_MAX_PIXEL_COUNT: i64 = 40_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Capturing,
+    Selecting,
+    Editing,
+    Copying,
+    Saving,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinHotkeyAction {
+    Ignore,
+    PinCapture,
+    PinClipboard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnnotationTool {
+    Rectangle,
+    Ellipse,
+    Line,
+    Arrow,
+    Pen,
+    Highlighter,
+    Mosaic,
+}
+
+/// A resize handle on the committed selection (corners and edge midpoints).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+impl SelectionHandle {
+    /// Corner handles come first so they win distance ties against edge
+    /// midpoints on very small selections.
+    const ALL: [SelectionHandle; 8] = [
+        SelectionHandle::TopLeft,
+        SelectionHandle::TopRight,
+        SelectionHandle::BottomRight,
+        SelectionHandle::BottomLeft,
+        SelectionHandle::Top,
+        SelectionHandle::Right,
+        SelectionHandle::Bottom,
+        SelectionHandle::Left,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdjustKind {
+    Move,
+    Resize(SelectionHandle),
+}
+
+/// A move/resize gesture on the committed selection. Annotation lists and
+/// command history are snapshotted as vector geometry only (never bitmaps);
+/// each pointer move recomputes the result from the snapshot so the gesture
+/// cannot drift, and `Esc` restores the exact pre-gesture state.
+struct AdjustGesture {
+    kind: AdjustKind,
+    anchor: PointI,
+    start_rect: RectI,
+    start_annotations: Vec<Annotation>,
+    start_undo: Vec<AnnotationEdit>,
+    start_redo: Vec<AnnotationEdit>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnnotationHandle {
+    Box(SelectionHandle),
+    LineStart,
+    LineEnd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnnotationAdjustKind {
+    Move,
+    Resize(AnnotationHandle),
+}
+
+struct AnnotationAdjustGesture {
+    index: usize,
+    kind: AnnotationAdjustKind,
+    anchor: PointI,
+    canvas: RectI,
+    start_annotation: Annotation,
+    started: bool,
+    mosaic_source: Option<Bitmap>,
+}
+
+/// One reversible annotation command. Indices refer to the annotation list at
+/// the moment the command is applied; LIFO undo/redo keeps them valid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AnnotationEdit {
+    Add {
+        index: usize,
+        annotation: Annotation,
+    },
+    Delete {
+        index: usize,
+        annotation: Annotation,
+    },
+    Replace {
+        index: usize,
+        before: Annotation,
+        after: Annotation,
+    },
+}
+
+impl AnnotationEdit {
+    fn translate(&mut self, dx: i32, dy: i32) {
+        match self {
+            AnnotationEdit::Add { annotation, .. } | AnnotationEdit::Delete { annotation, .. } => {
+                annotation.translate(dx, dy)
+            }
+            AnnotationEdit::Replace { before, after, .. } => {
+                before.translate(dx, dy);
+                after.translate(dx, dy);
+            }
+        }
+    }
+}
+
+struct StyleEditOrigin {
+    index: usize,
+    before: Annotation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StylePanelKind {
+    Color,
+    StrokeWidth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolbarCommand {
+    Selection,
+    Tool(AnnotationTool),
+    ToggleStylePanel(StylePanelKind),
+    SelectColor(u32),
+    SelectStrokeWidth(i32),
+    Undo,
+    Redo,
+    Delete,
+    Copy,
+    Pin,
+    Save,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolbarHit {
+    Main(usize),
+    Panel(usize),
+    Slider,
+    ColorArea,
+    HueBar,
+}
+
+impl ToolbarHit {
+    fn is_drag_control(self) -> bool {
+        matches!(
+            self,
+            ToolbarHit::Slider | ToolbarHit::ColorArea | ToolbarHit::HueBar
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ToolbarButton {
+    command: ToolbarCommand,
+    icon: ToolbarIcon,
+    label: &'static str,
+    bounds: RectI,
+    enabled: bool,
+    starts_group: bool,
+    primary: bool,
+    show_label: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolbarPanelEntryLayout {
+    Swatch(u32),
+    Stroke(i32),
+}
+
+#[derive(Clone, Debug)]
+struct ToolbarSliderLayout {
+    track: RectI,
+    hit_bounds: RectI,
+    min_dip: i32,
+    max_dip: i32,
+}
+
+#[derive(Clone, Debug)]
+struct ToolbarColorPickerLayout {
+    area: RectI,
+    hue: RectI,
+    hue_hit: RectI,
+}
+
+#[derive(Clone, Debug)]
+struct ToolbarPanelItemLayout {
+    command: ToolbarCommand,
+    bounds: RectI,
+    entry: ToolbarPanelEntryLayout,
+}
+
+#[derive(Clone, Debug)]
+struct ToolbarPanelLayout {
+    kind: StylePanelKind,
+    title: &'static str,
+    bounds: RectI,
+    items: Vec<ToolbarPanelItemLayout>,
+    slider: Option<ToolbarSliderLayout>,
+    color_picker: Option<ToolbarColorPickerLayout>,
+}
+
+struct BuiltPanelLayout {
+    title: &'static str,
+    items: Vec<ToolbarPanelItemLayout>,
+    slider: Option<ToolbarSliderLayout>,
+    color_picker: Option<ToolbarColorPickerLayout>,
+    width: i32,
+    height: i32,
+}
+
+struct ToolbarUi {
+    _window: Window,
+    handle: WindowHandle,
+    buttons: Vec<ToolbarButton>,
+    panel: Option<ToolbarPanelLayout>,
+    pressed: Option<ToolbarHit>,
+    hovered: Option<ToolbarHit>,
+    width: u32,
+    height: u32,
+}
+
+impl ToolbarUi {
+    fn hit_test(&self, point: PointI) -> Option<ToolbarHit> {
+        hit_test_toolbar_controls(&self.buttons, self.panel.as_ref(), point)
+    }
+
+    fn command_at(&self, hit: ToolbarHit) -> Option<ToolbarCommand> {
+        match hit {
+            ToolbarHit::Main(index) => self
+                .buttons
+                .get(index)
+                .filter(|button| button.enabled)
+                .map(|button| button.command),
+            ToolbarHit::Panel(index) => self
+                .panel
+                .as_ref()?
+                .items
+                .get(index)
+                .map(|item| item.command),
+            ToolbarHit::Slider | ToolbarHit::ColorArea | ToolbarHit::HueBar => None,
+        }
+    }
+}
+
+struct ToolbarLayout {
+    buttons: Vec<ToolbarButton>,
+    panel: Option<ToolbarPanelLayout>,
+    row_bounds: RectI,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    bounds: RectI,
+}
+
+#[derive(Debug)]
+struct SaveFailure {
+    summary: String,
+    detail: String,
+}
+
+impl SaveFailure {
+    fn new(summary: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+type SaveResult = Result<PathBuf, SaveFailure>;
+
+struct SavingState {
+    receiver: Receiver<SaveResult>,
+    destination: PathBuf,
+    cancel_requested: bool,
+    close_after_save: bool,
+}
+
+enum Effect {
+    SaveDialog {
+        owner: WindowHandle,
+    },
+    PinMenu {
+        pin_id: u64,
+        owner: WindowHandle,
+        allow_reset: bool,
+    },
+    PinSaveDialog {
+        pin_id: u64,
+        owner: WindowHandle,
+    },
+    TrayMenu {
+        anchor: Option<(i32, i32)>,
+    },
+}
+
+struct CapturedMonitor {
+    info: MonitorInfo,
+    frame: Bitmap,
+}
+
+struct CapturePayload {
+    monitors: Vec<CapturedMonitor>,
+    windows: Vec<WindowRegion>,
+}
+
+type CaptureResult = Result<CapturePayload, String>;
+
+struct CopyPayload {
+    dib: Vec<u8>,
+    png: Vec<u8>,
+}
+
+type CopyResult = Result<CopyPayload, String>;
+
+#[derive(Clone, Copy, Debug)]
+struct PinDrag {
+    cursor_origin: PointI,
+    position_origin: PointI,
+}
+
+struct PinState {
+    id: u64,
+    _window: Window,
+    handle: WindowHandle,
+    source: Arc<Bitmap>,
+    zoom_percent: i32,
+    display_size: SizeU,
+    /// Image top-left in screen physical pixels; the shadow frame extends
+    /// `shadow_padding` pixels around it.
+    position: PointI,
+    dpi: u32,
+    shadow_padding: i32,
+    drag: Option<PinDrag>,
+}
+
+struct PinCopyState {
+    receiver: Receiver<CopyResult>,
+    sequence: u32,
+    pending_clipboard_pin: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinCreateOutcome {
+    Created(u64),
+    AlreadyExists(u64),
+}
+
+impl PinCreateOutcome {
+    fn pin_id(self) -> u64 {
+        match self {
+            Self::Created(id) | Self::AlreadyExists(id) => id,
+        }
+    }
+}
+
+struct PendingPinSave {
+    receiver: Receiver<SaveResult>,
+    destination: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HotkeyField {
+    Capture,
+    Pin,
+}
+
+struct OverlaySlot {
+    // Kept solely to own the native window until the capture session ends.
+    _window: Window,
+    handle: WindowHandle,
+    bounds: RectI,
+    work_area: RectI,
+    dpi: u32,
+    frame: Bitmap,
+    renderer: Option<OverlayRenderer>,
+}
+
+struct CaptureState {
+    // Drop the toolbar before its owner overlay so its handler is unregistered
+    // and the window is destroyed explicitly rather than by the owner.
+    toolbar: Option<ToolbarUi>,
+    slots: Vec<OverlaySlot>,
+    selection: Option<RectI>,
+    anchor: Option<PointI>,
+    active_monitor: Option<usize>,
+    windows: Vec<WindowRegion>,
+    preview: Option<RectI>,
+    preview_monitor: Option<usize>,
+    press_region: Option<RectI>,
+    drag_started: bool,
+    selection_gesture_cancelled: bool,
+    drag_threshold: PointI,
+    hint: String,
+    annotations: Vec<Annotation>,
+    undo_edits: Vec<AnnotationEdit>,
+    redo_edits: Vec<AnnotationEdit>,
+    selected_annotation: Option<usize>,
+    annotation_adjust: Option<AnnotationAdjustGesture>,
+    style_edit_origin: Option<StyleEditOrigin>,
+    draft: Option<Annotation>,
+    shape_anchor: Option<PointI>,
+    line_angle_lock: Option<(f32, f32)>,
+    mosaic_source: Option<Bitmap>,
+    adjust: Option<AdjustGesture>,
+    style_panel: Option<StylePanelKind>,
+}
+
+struct SettingsUi {
+    autostart: bool,
+    hide_ui: bool,
+    status: String,
+    status_tone: SettingsStatusTone,
+    recording: bool,
+    recording_target: Option<HotkeyField>,
+    pending_capture: HotkeyBinding,
+    pending_pin: Option<HotkeyBinding>,
+    recording_restore_capture: bool,
+    recording_restore_pin: bool,
+}
+
+struct App {
+    context: AppContext,
+    this: Weak<RefCell<App>>,
+    _instance: Option<SingleInstance>,
+    command_message: u32,
+    _main_window: Option<Window>,
+    tray_menu_host: Option<Window>,
+    main_handle: Option<WindowHandle>,
+    main_visible: bool,
+    active_tab: MainTab,
+    main_hovered: Option<MainControl>,
+    main_pressed: Option<MainControl>,
+    main_focused: Option<MainControl>,
+    main_status: String,
+    theme: Theme,
+    settings: Option<SettingsUi>,
+    tray: Option<TrayIcon>,
+    taskbar_created_message: u32,
+    capture_hotkey: HotkeyBinding,
+    hotkey_registered: bool,
+    pin_hotkey: Option<HotkeyBinding>,
+    pin_hotkey_registered: bool,
+    phase: Phase,
+    restore_main: bool,
+    pending_capture: Option<Receiver<CaptureResult>>,
+    pending_copy: Option<Receiver<CopyResult>>,
+    pending_save: Option<SavingState>,
+    pending_pin_clipboard: Option<Receiver<Result<Bitmap, String>>>,
+    pending_pin_copy: Option<PinCopyState>,
+    pending_pin_save: Option<PendingPinSave>,
+    pins: Vec<PinState>,
+    next_pin_id: u64,
+    copy_sequence: u32,
+    last_save_dir: Option<PathBuf>,
+    effects: Vec<Effect>,
+    capture: Option<CaptureState>,
+    annotation_tool: Option<AnnotationTool>,
+    annotation_color: u32,
+    annotation_width_dip: i32,
+    annotation_hue: f32,
+    annotation_saturation: f32,
+    annotation_value: f32,
+    last_tray_activate: Option<Instant>,
+    gpu: Option<GpuContext>,
+    exiting: bool,
+}
+
+impl App {
+    fn new(context: AppContext) -> Result<Self, StartupError> {
+        let (annotation_hue, annotation_saturation, annotation_value) =
+            argb_to_hsv(DEFAULT_ANNOTATION_COLOR);
+        Ok(Self {
+            context,
+            this: Weak::new(),
+            _instance: None,
+            command_message: 0,
+            _main_window: None,
+            tray_menu_host: None,
+            main_handle: None,
+            main_visible: false,
+            active_tab: MainTab::Home,
+            main_hovered: None,
+            main_pressed: None,
+            main_focused: None,
+            main_status: String::new(),
+            theme: theme::system_theme(),
+            settings: None,
+            tray: None,
+            taskbar_created_message: 0,
+            capture_hotkey: HotkeyBinding::default(),
+            hotkey_registered: false,
+            pin_hotkey: None,
+            pin_hotkey_registered: false,
+            phase: Phase::Idle,
+            restore_main: false,
+            pending_capture: None,
+            pending_copy: None,
+            pending_save: None,
+            pending_pin_clipboard: None,
+            pending_pin_copy: None,
+            pending_pin_save: None,
+            pins: Vec::new(),
+            next_pin_id: 1,
+            copy_sequence: 0,
+            last_save_dir: None,
+            effects: Vec::new(),
+            capture: None,
+            annotation_tool: None,
+            annotation_color: DEFAULT_ANNOTATION_COLOR,
+            annotation_width_dip: DEFAULT_ANNOTATION_WIDTH_DIP,
+            annotation_hue,
+            annotation_saturation,
+            annotation_value,
+            last_tray_activate: None,
+            gpu: None,
+            exiting: false,
+        })
+    }
+
+    fn create_ui(&mut self, show_main: bool) -> Result<(), StartupError> {
+        let configured_hotkey = self.context.config.hotkeys.capture.clone();
+        let default_hotkey = HotkeyBinding::default();
+        let (capture_hotkey, hotkey_config_error) = match HotkeyBinding::parse(&configured_hotkey) {
+            Ok(binding) => (binding, None),
+            Err(error) => {
+                log::warn!(
+                    "invalid configured capture hotkey; falling back to {default_hotkey}: {error}"
+                );
+                (default_hotkey, Some(error))
+            }
+        };
+        self.capture_hotkey = capture_hotkey;
+        let hotkey_text = capture_hotkey.to_string();
+        if hotkey_config_error.is_some() {
+            self.context.config.hotkeys.capture = hotkey_text.clone();
+        }
+        let configured_pin = self.context.config.hotkeys.pin_clipboard.clone();
+        let default_pin = HotkeyBinding::parse(hotkey::DEFAULT_PIN_HOTKEY).ok();
+        let (pin_hotkey, pin_config_error) = match configured_pin.as_deref().map(str::trim) {
+            None | Some("") => (None, None),
+            Some(text) => match HotkeyBinding::parse(text) {
+                Ok(binding) => (Some(binding), None),
+                Err(error) => {
+                    log::warn!(
+                        "invalid configured pin hotkey; falling back to {default_pin:?}: {error}"
+                    );
+                    (default_pin, Some(error))
+                }
+            },
+        };
+        self.pin_hotkey = pin_hotkey;
+        let pin_text = pin_hotkey.map(|binding| binding.to_string());
+        if pin_config_error.is_some() {
+            self.context.config.hotkeys.pin_clipboard = pin_text.clone();
+        }
+
+        let bounds = main_window_bounds();
+        let weak = self.this.clone();
+        let window = Window::create(
+            &WindowConfig {
+                title: WINDOW_TITLE,
+                bounds,
+                kind: WindowKind::Canvas,
+                visible: false,
+            },
+            move |event| {
+                if let Some(app) = weak.upgrade() {
+                    let effects = {
+                        let mut state = app.borrow_mut();
+                        state.on_main_event(event);
+                        state.take_effects()
+                    };
+                    for effect in effects {
+                        run_effect(&app, effect);
+                    }
+                }
+            },
+        )?;
+        let handle = window.handle();
+
+        self._main_window = Some(window);
+        self.main_handle = Some(handle);
+        theme::apply_title_bar_theme(handle, self.theme);
+
+        if show_main {
+            handle.show();
+            handle.activate();
+            let _ = handle.focus();
+            self.main_visible = true;
+        }
+
+        let mut setup_errors = Vec::new();
+        if let Some(error) = hotkey_config_error {
+            setup_errors.push(format!(
+                "配置中的截图热键无效，已回退到 {hotkey_text}：{error}"
+            ));
+        }
+        if let Some(error) = pin_config_error {
+            let fallback = pin_text.as_deref().unwrap_or("未设置");
+            setup_errors.push(format!(
+                "配置中的贴图热键无效，已回退为 {fallback}：{error}"
+            ));
+        }
+        match capture_hotkey.register(handle, HOTKEY_CAPTURE) {
+            Ok(()) => {
+                self.hotkey_registered = true;
+                log::info!("registered capture hotkey {hotkey_text}");
+            }
+            Err(error) => {
+                log::warn!("failed to register capture hotkey {hotkey_text}: {error}");
+                setup_errors.push(format!("截图热键 {hotkey_text} 注册失败：{error}"));
+            }
+        }
+        if let Some(binding) = pin_hotkey {
+            match binding.register(handle, HOTKEY_PIN) {
+                Ok(()) => {
+                    self.pin_hotkey_registered = true;
+                    log::info!("registered pin hotkey {binding}");
+                }
+                Err(error) => {
+                    log::warn!("failed to register pin hotkey {binding}: {error}");
+                    setup_errors.push(format!("贴图热键 {binding} 注册失败：{error}"));
+                }
+            }
+        }
+
+        if self.context.config.autostart {
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    if let Err(error) = autostart::set_enabled(true, &exe) {
+                        setup_errors.push(format!("刷新开机自启失败：{error}"));
+                    }
+                }
+                Err(error) => {
+                    setup_errors.push(format!("无法读取程序路径以刷新开机自启：{error}"));
+                }
+            }
+        }
+
+        match TrayIcon::install(handle, &tray_tooltip(&hotkey_text, pin_text.as_deref())) {
+            Ok(tray) => {
+                self.taskbar_created_message = tray::taskbar_created_message().unwrap_or(0);
+                self.tray = Some(tray);
+                match Window::create(
+                    &WindowConfig {
+                        title: "Dimple 托盘菜单宿主",
+                        bounds: offscreen_helper_bounds(),
+                        kind: WindowKind::TrayMenuHost,
+                        visible: false,
+                    },
+                    |_| {},
+                ) {
+                    Ok(host) => {
+                        host.handle().show_inactive();
+                        self.tray_menu_host = Some(host);
+                    }
+                    Err(error) => {
+                        log::warn!("failed to create tray menu host window: {error}");
+                    }
+                }
+                log::info!("tray icon installed");
+            }
+            Err(error) => {
+                log::warn!("failed to install tray icon: {error}");
+                setup_errors.push(format!("托盘不可用：{error}"));
+            }
+        }
+
+        if let Some(error) = &self.context.logging_error {
+            log::warn!("file logging unavailable: {error}");
+        }
+
+        if !show_main && self.tray.is_none() {
+            handle.show();
+            handle.activate();
+            let _ = handle.focus();
+            self.main_visible = true;
+        }
+
+        if !setup_errors.is_empty() && self.tray.is_some() {
+            self.notify_tray("Dimple 启动", &setup_errors.join("；"));
+        }
+
+        if !setup_errors.is_empty() {
+            self.set_status(&setup_errors.join("；"));
+        }
+        log::info!(
+            "Dimple {} interactive shell ready",
+            env!("CARGO_PKG_VERSION")
+        );
+        Ok(())
+    }
+
+    fn on_main_event(&mut self, event: WindowEvent) {
+        if self.exiting {
+            return;
+        }
+        match event.kind {
+            WindowEventKind::HotKey { id } if id == HOTKEY_CAPTURE => {
+                self.start_capture();
+                return;
+            }
+            WindowEventKind::HotKey { id } if id == HOTKEY_PIN => {
+                self.on_pin_hotkey();
+                return;
+            }
+            WindowEventKind::SettingChanged => {
+                self.refresh_theme();
+                return;
+            }
+            WindowEventKind::AppMessage {
+                message,
+                wparam,
+                lparam,
+            } => {
+                self.on_app_message(message, wparam, lparam);
+                return;
+            }
+            WindowEventKind::Close => {
+                self.close_main_window();
+                return;
+            }
+            WindowEventKind::Minimize => {
+                self.minimize_main_window();
+                return;
+            }
+            WindowEventKind::Activated { active: false } => {
+                self.on_main_deactivated();
+                return;
+            }
+            _ => {}
+        }
+        self.on_main_view_event(event);
+    }
+
+    fn on_main_view_event(&mut self, event: WindowEvent) {
+        match event.kind {
+            WindowEventKind::Paint => self.paint_main_window(),
+            WindowEventKind::Size { .. } => self.invalidate_main(),
+            WindowEventKind::MouseMove { x, y, .. } => {
+                let next = self.ui_hit_test(x, y);
+                if self.main_hovered != next {
+                    self.main_hovered = next;
+                    self.invalidate_main();
+                }
+            }
+            WindowEventKind::MouseLeave => {
+                if self.main_hovered.take().is_some() {
+                    self.invalidate_main();
+                }
+            }
+            WindowEventKind::MouseDown { x, y, .. } => {
+                if let Some(control) = self.ui_hit_test(x, y) {
+                    self.main_pressed = Some(control);
+                    self.main_focused = Some(control);
+                    self.invalidate_main();
+                }
+            }
+            WindowEventKind::MouseUp { x, y, .. } => {
+                let pressed = self.main_pressed.take();
+                if pressed.is_some() {
+                    self.invalidate_main();
+                }
+                if let Some(pressed) = pressed {
+                    if self.ui_hit_test(x, y) == Some(pressed) {
+                        self.invoke_control(pressed);
+                    }
+                }
+            }
+            WindowEventKind::KeyDown {
+                virtual_key,
+                modifiers,
+            } => self.on_main_key(virtual_key, modifiers),
+            _ => {}
+        }
+    }
+
+    fn on_main_deactivated(&mut self) {
+        let mut changed = false;
+        if self.main_hovered.take().is_some() {
+            changed = true;
+        }
+        if self.main_pressed.take().is_some() {
+            changed = true;
+        }
+        if changed {
+            self.invalidate_main();
+        }
+        self.cancel_recording_if_active("窗口失去激活，已取消录制。");
+    }
+
+    fn cancel_recording_if_active(&mut self, message: &str) {
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.recording)
+        {
+            self.cancel_recording(message);
+        }
+    }
+
+    fn close_main_window(&mut self) {
+        self.cancel_recording_if_active("窗口关闭到托盘，已取消录制。");
+        if self.tray.is_some() {
+            self.hide_main();
+        } else {
+            self.request_exit();
+        }
+    }
+
+    fn minimize_main_window(&mut self) {
+        self.cancel_recording_if_active("窗口已最小化，已取消录制。");
+        // Minimize hides to the tray like closing does, so the window can
+        // always be brought back from the tray icon. Without a tray there is
+        // nowhere to hide, so it falls back to a real taskbar minimize.
+        if self.tray.is_some() {
+            self.hide_main();
+            let hotkey = self.capture_hotkey.to_string();
+            self.set_status(&format!(
+                "已收进托盘；按 {hotkey} 截图，左键单击托盘图标重新显示窗口，右键打开菜单。"
+            ));
+        } else if let Some(handle) = self.main_handle {
+            handle.minimize();
+        }
+    }
+
+    fn on_main_key(&mut self, virtual_key: u32, modifiers: KeyModifiers) {
+        let recording = self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.recording);
+        if recording {
+            self.on_recording_key(virtual_key, modifiers);
+            return;
+        }
+        match virtual_key {
+            VK_TAB => self.cycle_focus(modifiers.shift),
+            VK_RETURN | VK_SPACE => {
+                if let Some(control) = self.main_focused {
+                    self.invoke_control(control);
+                }
+            }
+            VK_ESCAPE if self.active_tab != MainTab::Home => self.cancel_settings(),
+            _ => {}
+        }
+    }
+
+    fn refresh_theme(&mut self) {
+        let next = theme::system_theme();
+        if next == self.theme {
+            return;
+        }
+        self.theme = next;
+        if let Some(handle) = self.main_handle {
+            theme::apply_title_bar_theme(handle, next);
+        }
+        self.invalidate_main();
+        log::info!("system theme changed to {:?}", next);
+    }
+
+    fn on_recording_key(&mut self, virtual_key: u32, modifiers: KeyModifiers) {
+        if virtual_key == VK_ESCAPE {
+            self.cancel_recording("已取消录制，仍使用当前生效的热键。");
+            return;
+        }
+        if hotkey::is_modifier_key(virtual_key) {
+            return;
+        }
+        let Some(target) = self
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.recording_target)
+        else {
+            return;
+        };
+        if target == HotkeyField::Pin && matches!(virtual_key, VK_BACK | VK_DELETE) {
+            let restore = {
+                let Some(settings) = self.settings.as_mut() else {
+                    return;
+                };
+                settings.recording = false;
+                settings.recording_target = None;
+                settings.pending_pin = None;
+                settings.status = "贴图热键已清空；点击“保存”后生效。".to_owned();
+                settings.status_tone = SettingsStatusTone::Info;
+                (
+                    settings.recording_restore_capture,
+                    settings.recording_restore_pin,
+                )
+            };
+            self.invalidate_main();
+            if let Err(error) = self.restore_active_hotkeys(restore.0, restore.1) {
+                self.set_settings_status(&format!("贴图热键已清空，但恢复原热键失败：{error}"));
+            }
+            log::info!("recorded empty pin hotkey candidate");
+            return;
+        }
+        let candidate = match HotkeyBinding::from_pressed(virtual_key, modifiers) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                self.set_settings_status(&format!(
+                    "该组合不可用：{error}。请重新输入，或按 Esc 取消。"
+                ));
+                if let Some(handle) = self.main_handle {
+                    let _ = handle.focus();
+                }
+                return;
+            }
+        };
+        let duplicate = self.settings.as_ref().is_some_and(|settings| match target {
+            HotkeyField::Capture => settings.pending_pin == Some(candidate),
+            HotkeyField::Pin => settings.pending_capture == candidate,
+        });
+        if duplicate {
+            self.set_settings_status("该组合已被另一个动作使用，请重新输入，或按 Esc 取消。");
+            if let Some(handle) = self.main_handle {
+                let _ = handle.focus();
+            }
+            return;
+        }
+        let (restore_capture, restore_pin) = {
+            let Some(settings) = self.settings.as_mut() else {
+                return;
+            };
+            settings.recording = false;
+            settings.recording_target = None;
+            match target {
+                HotkeyField::Capture => {
+                    settings.pending_capture = candidate;
+                    settings.status = "新组合已记录；点击“保存”后生效。".to_owned();
+                }
+                HotkeyField::Pin => {
+                    settings.pending_pin = Some(candidate);
+                    settings.status = "新贴图热键已记录；点击“保存”后生效。".to_owned();
+                }
+            }
+            settings.status_tone = SettingsStatusTone::Info;
+            (
+                settings.recording_restore_capture,
+                settings.recording_restore_pin,
+            )
+        };
+        self.invalidate_main();
+        if let Err(error) = self.restore_active_hotkeys(restore_capture, restore_pin) {
+            self.set_settings_status(&format!("新组合已记录，但恢复原热键失败：{error}"));
+        }
+        log::info!("recorded {target:?} hotkey candidate {candidate}");
+    }
+
+    fn cycle_focus(&mut self, backwards: bool) {
+        let next = match self.main_focused {
+            Some(control) => control.next_in_tab(self.active_tab, backwards),
+            None if backwards => MainControl::last_for_tab(self.active_tab),
+            None => MainControl::first_for_tab(self.active_tab),
+        };
+        self.main_focused = Some(next);
+        self.invalidate_main();
+    }
+
+    fn invoke_control(&mut self, control: MainControl) {
+        match control {
+            MainControl::Tab(tab) => self.activate_tab(tab),
+            MainControl::Window(action) => self.invoke_window_action(action),
+            MainControl::Home(action) => self.invoke_main_action(action),
+            MainControl::Hotkey(control) => self.invoke_hotkey_control(control),
+            MainControl::Setting(control) => self.invoke_settings_control(control),
+        }
+    }
+
+    fn activate_tab(&mut self, tab: MainTab) {
+        if self.exiting || self.phase != Phase::Idle {
+            return;
+        }
+        if self.active_tab == tab {
+            return;
+        }
+        match tab {
+            MainTab::Home => {
+                self.cancel_recording_if_active("已取消录制。");
+                let dirty = self.settings_dirty();
+                self.close_settings_view();
+                self.main_focused = Some(MainControl::Tab(MainTab::Home));
+                if dirty {
+                    self.set_status("未保存的设置更改已取消。");
+                }
+                log::info!("main tab switched to home");
+            }
+            MainTab::Hotkey | MainTab::Settings => {
+                if self.settings.is_none() {
+                    self.settings = Some(self.build_settings_ui());
+                } else {
+                    self.cancel_recording_if_active("已取消录制，仍使用当前生效的热键。");
+                }
+                self.active_tab = tab;
+                self.main_hovered = None;
+                self.main_pressed = None;
+                self.invalidate_main();
+                log::info!("main tab switched to {}", tab.label());
+            }
+        }
+    }
+
+    fn settings_dirty(&self) -> bool {
+        let Some(settings) = self.settings.as_ref() else {
+            return false;
+        };
+        settings.recording
+            || settings.pending_capture != self.capture_hotkey
+            || settings.pending_pin != self.pin_hotkey
+            || settings.autostart != self.context.config.autostart
+            || settings.hide_ui != self.context.config.hide_ui_on_capture
+    }
+
+    fn header_surface(&self) -> HeaderSurface {
+        HeaderSurface {
+            active_tab: self.active_tab,
+            hovered_tab: tab_of(self.main_hovered),
+            pressed_tab: tab_of(self.main_pressed),
+            focused_tab: tab_of(self.main_focused),
+            hovered_action: window_action_of(self.main_hovered),
+            pressed_action: window_action_of(self.main_pressed),
+            focused_action: window_action_of(self.main_focused),
+        }
+    }
+
+    fn invoke_window_action(&mut self, action: WindowAction) {
+        match action {
+            WindowAction::HideToTray => {
+                self.cancel_recording_if_active("已隐藏到托盘，已取消录制。");
+                if self.tray.is_some() {
+                    self.hide_main();
+                    let hotkey = self.capture_hotkey.to_string();
+                    self.set_status(&format!(
+                        "已隐藏到托盘；按 {hotkey} 截图，左键单击托盘图标重新显示窗口，右键打开菜单。"
+                    ));
+                } else if self.active_tab == MainTab::Home {
+                    self.set_status("托盘不可用，无法隐藏窗口。");
+                } else {
+                    self.set_settings_status("托盘不可用，无法隐藏窗口。");
+                }
+            }
+            WindowAction::Exit => self.request_exit(),
+        }
+    }
+
+    fn invoke_main_action(&mut self, action: MainAction) {
+        match action {
+            MainAction::StartCapture => self.start_capture(),
+        }
+    }
+
+    fn ui_hit_test(&self, x: i32, y: i32) -> Option<MainControl> {
+        let handle = self.main_handle?;
+        let size = handle.client_size().ok()?;
+        let dpi = handle.dpi();
+        let point = PointI::new(x, y);
+        if let Some(tab) = tab_bar_layout(size.width, dpi).hit_test(point) {
+            return Some(MainControl::Tab(tab));
+        }
+        if let Some(action) = header_actions_layout(size.width, dpi).hit_test(point) {
+            return Some(MainControl::Window(action));
+        }
+        match self.active_tab {
+            MainTab::Home => main_layout(size.width, size.height, dpi)
+                .hit_test(point)
+                .map(MainControl::Home),
+            MainTab::Hotkey => {
+                self.settings.as_ref()?;
+                hotkey_layout(size.width, size.height, dpi)
+                    .hit_test(point)
+                    .map(MainControl::Hotkey)
+            }
+            MainTab::Settings => {
+                self.settings.as_ref()?;
+                settings_layout(size.width, size.height, dpi)
+                    .hit_test(point)
+                    .map(MainControl::Setting)
+            }
+        }
+    }
+
+    fn invalidate_main(&self) {
+        if let Some(handle) = self.main_handle {
+            if let Err(error) = handle.invalidate() {
+                log::warn!("failed to invalidate main window: {error}");
+            }
+        }
+    }
+
+    fn paint_main_window(&self) {
+        let Some(handle) = self.main_handle else {
+            return;
+        };
+        let size = match handle.client_size() {
+            Ok(size) => size,
+            Err(error) => {
+                log::warn!("failed to measure main window client area: {error}");
+                return;
+            }
+        };
+        let dpi = handle.dpi();
+        let header = self.header_surface();
+        let frame = match self.active_tab {
+            MainTab::Home => {
+                let surface = MainWindowSurface {
+                    width: size.width,
+                    height: size.height,
+                    dpi,
+                    theme: self.theme,
+                    header,
+                    status: &self.main_status,
+                    hovered: home_action_of(self.main_hovered),
+                    pressed: home_action_of(self.main_pressed),
+                    focused: home_action_of(self.main_focused),
+                };
+                render_main_window(&surface)
+            }
+            MainTab::Hotkey => {
+                let Some(settings) = self.settings.as_ref() else {
+                    return;
+                };
+                let capture_recording =
+                    settings.recording && settings.recording_target == Some(HotkeyField::Capture);
+                let capture_modified =
+                    !capture_recording && settings.pending_capture != self.capture_hotkey;
+                let (capture_caption, capture_value) = if capture_recording {
+                    ("正在录制".to_owned(), "请按下快捷键…".to_owned())
+                } else if capture_modified {
+                    (
+                        "待保存的新热键".to_owned(),
+                        settings.pending_capture.to_string(),
+                    )
+                } else {
+                    ("当前热键".to_owned(), self.capture_hotkey.to_string())
+                };
+                let pin_recording =
+                    settings.recording && settings.recording_target == Some(HotkeyField::Pin);
+                let pin_modified = !pin_recording && settings.pending_pin != self.pin_hotkey;
+                let (pin_caption, pin_value) = if pin_recording {
+                    (
+                        "正在录制".to_owned(),
+                        "请按下快捷键，Backspace/Delete 清空…".to_owned(),
+                    )
+                } else if pin_modified {
+                    (
+                        "待保存的新热键".to_owned(),
+                        settings
+                            .pending_pin
+                            .map(|binding| binding.to_string())
+                            .unwrap_or_else(|| "未设置".to_owned()),
+                    )
+                } else {
+                    (
+                        "当前热键".to_owned(),
+                        self.pin_hotkey
+                            .map(|binding| binding.to_string())
+                            .unwrap_or_else(|| "未设置".to_owned()),
+                    )
+                };
+                let surface = HotkeyWindowSurface {
+                    width: size.width,
+                    height: size.height,
+                    dpi,
+                    theme: self.theme,
+                    header,
+                    hotkey_caption: &capture_caption,
+                    hotkey_value: &capture_value,
+                    hotkey_recording: capture_recording,
+                    hotkey_modified: capture_modified,
+                    pin_caption: &pin_caption,
+                    pin_value: &pin_value,
+                    pin_recording,
+                    pin_modified,
+                    status: &settings.status,
+                    status_tone: settings.status_tone,
+                    hovered: hotkey_control_of(self.main_hovered),
+                    pressed: hotkey_control_of(self.main_pressed),
+                    focused: hotkey_control_of(self.main_focused),
+                };
+                render_hotkey_window(&surface)
+            }
+            MainTab::Settings => {
+                let Some(settings) = self.settings.as_ref() else {
+                    return;
+                };
+                let surface = SettingsWindowSurface {
+                    width: size.width,
+                    height: size.height,
+                    dpi,
+                    theme: self.theme,
+                    header,
+                    autostart: settings.autostart,
+                    hide_ui: settings.hide_ui,
+                    status: &settings.status,
+                    status_tone: settings.status_tone,
+                    hovered: setting_control_of(self.main_hovered),
+                    pressed: setting_control_of(self.main_pressed),
+                    focused: setting_control_of(self.main_focused),
+                };
+                render_settings_window(&surface)
+            }
+        };
+        match frame {
+            Ok(frame) => {
+                if let Err(error) = present_window_frame(handle, &frame) {
+                    log::warn!("failed to present main window frame: {error}");
+                }
+            }
+            Err(error) => log::warn!("failed to render main window frame: {error}"),
+        }
+    }
+
+    fn on_app_message(&mut self, message: u32, wparam: usize, lparam: isize) {
+        if self.command_message != 0 && message == self.command_message {
+            self.on_forwarded_command(wparam as u32);
+            return;
+        }
+        if message == MSG_CAPTURE_READY {
+            self.on_capture_ready();
+            return;
+        }
+        if message == MSG_COPY_READY {
+            self.on_copy_ready();
+            return;
+        }
+        if message == MSG_SAVE_READY {
+            self.on_save_ready();
+            return;
+        }
+        if message == MSG_PIN_CLIPBOARD_READY {
+            self.on_pin_clipboard_ready();
+            return;
+        }
+        if message == MSG_PIN_COPY_READY {
+            self.on_pin_copy_ready();
+            return;
+        }
+        if message == MSG_PIN_SAVE_READY {
+            self.on_pin_save_ready();
+            return;
+        }
+        if message == tray::CALLBACK_MESSAGE {
+            if self.phase != Phase::Idle || self.exiting {
+                return;
+            }
+            match tray::classify_notification(lparam) {
+                // A single left click re-shows the control window; capture
+                // stays on the hotkey and the tray menu (interaction spec 6).
+                // One physical click can deliver several left-button flavors,
+                // so activations within a short window are collapsed.
+                Some(TrayEvent::Activate) => {
+                    let now = Instant::now();
+                    let debounced = self
+                        .last_tray_activate
+                        .is_some_and(|last| now.duration_since(last) < Duration::from_millis(400));
+                    if debounced {
+                        return;
+                    }
+                    self.last_tray_activate = Some(now);
+                    log::info!("tray icon activated");
+                    self.show_primary_window();
+                }
+                Some(TrayEvent::ContextMenu) => {
+                    log::info!("tray context menu requested");
+                    self.effects.push(Effect::TrayMenu {
+                        anchor: tray::notification_anchor(wparam),
+                    });
+                }
+                None => {
+                    // Routine shell noise (raw button messages, hover popups,
+                    // balloon lifecycle) is expected with version 4 callbacks;
+                    // anything else should stay visible for diagnosis.
+                    if !tray::is_routine_notification(lparam) {
+                        log::info!("unhandled tray notification lparam={lparam:#x}");
+                    }
+                }
+            }
+            return;
+        }
+        if self.taskbar_created_message != 0 && message == self.taskbar_created_message {
+            if let Some(tray) = self.tray.as_mut() {
+                if let Err(error) = tray.reinstall() {
+                    log::warn!("failed to restore tray icon after Explorer restart: {error}");
+                }
+            }
+        }
+    }
+
+    fn on_forwarded_command(&mut self, command: u32) {
+        if self.exiting {
+            return;
+        }
+        let recording = self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.recording);
+        if recording && command != single_instance::COMMAND_SETTINGS {
+            return;
+        }
+        match command {
+            single_instance::COMMAND_SHOW => {
+                if self.phase == Phase::Idle {
+                    self.show_primary_window();
+                }
+            }
+            single_instance::COMMAND_CAPTURE => self.start_capture(),
+            single_instance::COMMAND_SETTINGS => self.open_settings(),
+            single_instance::COMMAND_PIN_CLIPBOARD => self.try_pin_from_clipboard(),
+            _ => log::warn!("unknown forwarded command {command}"),
+        }
+    }
+
+    fn apply_tray_menu_choice(&mut self, choice: TrayMenuChoice) {
+        if self.exiting || self.phase != Phase::Idle {
+            return;
+        }
+        match choice {
+            TrayMenuChoice::ShowWindow => self.show_primary_window(),
+            TrayMenuChoice::Capture => self.start_capture(),
+            TrayMenuChoice::PinClipboard => self.try_pin_from_clipboard(),
+            TrayMenuChoice::Settings => self.open_settings(),
+            TrayMenuChoice::Exit => self.request_exit(),
+        }
+    }
+
+    fn start_capture(&mut self) {
+        if self.phase != Phase::Idle
+            || self.exiting
+            || self
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.recording)
+        {
+            return;
+        }
+        let Some(main_handle) = self.main_handle else {
+            return;
+        };
+        if !main_handle.is_valid() {
+            return;
+        }
+
+        let hide_ui = self.context.config.hide_ui_on_capture;
+        let restore_main = self.main_visible && hide_ui;
+        if restore_main {
+            self.hide_main();
+        }
+        self.restore_main = restore_main;
+        self.phase = Phase::Capturing;
+        let (sender, receiver) = mpsc::channel();
+        self.pending_capture = Some(receiver);
+        self.set_status("正在抓取屏幕…");
+        log::info!("capture requested (restore main window: {restore_main})");
+
+        thread::spawn(move || {
+            if restore_main {
+                // Wait until the hidden main window has actually been composed
+                // out of the desktop before BitBlt reads it (ADR-0003).
+                settle_desktop_composition();
+            }
+            let result = (|| -> Result<CapturePayload, String> {
+                let monitors = enumerate_monitors().map_err(|error| error.to_string())?;
+                let mut captured = Vec::with_capacity(monitors.len());
+                for info in monitors {
+                    let frame = capture_monitor(&info)
+                        .map_err(|error| format!("{}: {error}", info.device_name))?;
+                    captured.push(CapturedMonitor { info, frame });
+                }
+                let windows = match top_level_window_regions() {
+                    Ok(windows) => windows,
+                    Err(error) => {
+                        log::warn!("window region snapshot unavailable: {error}");
+                        Vec::new()
+                    }
+                };
+                Ok(CapturePayload {
+                    monitors: captured,
+                    windows,
+                })
+            })();
+            if sender.send(result).is_ok() {
+                if let Err(error) = main_handle.post_app_message(MSG_CAPTURE_READY, 0, 0) {
+                    log::warn!("failed to wake UI after capture: {error}");
+                }
+            }
+        });
+    }
+
+    fn on_capture_ready(&mut self) {
+        if self.phase != Phase::Capturing {
+            return;
+        }
+        let Some(receiver) = self.pending_capture.take() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(captured)) => {
+                if let Err(error) = self.start_overlay_session(captured) {
+                    self.report_failure(format!("无法打开截图遮罩：{error}"));
+                }
+            }
+            Ok(Err(error)) => self.report_failure(format!("截图失败：{error}")),
+            Err(TryRecvError::Empty) => {
+                self.report_failure("截图工作线程已发出完成消息，但结果尚未到达。".to_owned())
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.report_failure("截图工作线程提前终止。".to_owned())
+            }
+        }
+    }
+
+    fn start_overlay_session(&mut self, payload: CapturePayload) -> Result<(), String> {
+        let CapturePayload {
+            monitors: captured,
+            windows,
+        } = payload;
+        if captured.is_empty() {
+            return Err("没有可截图的显示器".to_owned());
+        }
+        let cursor = cursor_position().ok();
+        let focus_index = cursor
+            .and_then(|point| {
+                captured
+                    .iter()
+                    .position(|monitor| monitor.info.bounds.contains_point(point))
+            })
+            .or_else(|| captured.iter().position(|monitor| monitor.info.is_primary))
+            .unwrap_or(0);
+        let focus_bounds = captured.get(focus_index).map(|monitor| monitor.info.bounds);
+        let preview = cursor
+            .zip(focus_bounds)
+            .and_then(|(point, bounds)| window_region_at(&windows, bounds, point));
+        let preview_monitor = preview.map(|_| focus_index);
+
+        let gpu = GpuContext::new().map_err(|error| format!("GPU 初始化失败：{error}"))?;
+        let weak = self.this.clone();
+        let mut slots = Vec::with_capacity(captured.len());
+        for monitor in captured {
+            let weak = weak.clone();
+            let bounds = monitor.info.bounds;
+            let work_area = monitor.info.work_area;
+            let dpi = monitor.info.dpi;
+            let window = Window::create(
+                &WindowConfig {
+                    title: "Dimple 截图",
+                    bounds,
+                    kind: WindowKind::Overlay,
+                    visible: false,
+                },
+                move |event| {
+                    if let Some(app) = weak.upgrade() {
+                        let effects = {
+                            let mut state = app.borrow_mut();
+                            state.on_overlay_event(event);
+                            state.take_effects()
+                        };
+                        for effect in effects {
+                            run_effect(&app, effect);
+                        }
+                    }
+                },
+            )
+            .map_err(|error| format!("创建遮罩失败：{error}"))?;
+            let handle = window.handle();
+            slots.push(OverlaySlot {
+                _window: window,
+                handle,
+                bounds,
+                work_area,
+                dpi,
+                frame: monitor.frame,
+                renderer: None,
+            });
+        }
+
+        self.gpu = Some(gpu);
+        self.capture = Some(CaptureState {
+            slots,
+            selection: None,
+            anchor: None,
+            active_monitor: None,
+            windows,
+            preview,
+            preview_monitor,
+            press_region: None,
+            drag_started: false,
+            selection_gesture_cancelled: false,
+            drag_threshold: mouse_drag_threshold(),
+            hint: DEFAULT_OVERLAY_HINT.to_owned(),
+            annotations: Vec::new(),
+            undo_edits: Vec::new(),
+            redo_edits: Vec::new(),
+            selected_annotation: None,
+            annotation_adjust: None,
+            style_edit_origin: None,
+            draft: None,
+            shape_anchor: None,
+            line_angle_lock: None,
+            mosaic_source: None,
+            adjust: None,
+            style_panel: None,
+            toolbar: None,
+        });
+        self.phase = Phase::Selecting;
+
+        let slot_count = self
+            .capture
+            .as_ref()
+            .map_or(0, |capture| capture.slots.len());
+        for index in 0..slot_count {
+            self.render_overlay(index)
+                .map_err(|error| format!("遮罩首帧失败：{error}"))?;
+        }
+
+        let handles: Vec<WindowHandle> = self
+            .capture
+            .as_ref()
+            .map(|capture| capture.slots.iter().map(|slot| slot.handle).collect())
+            .unwrap_or_default();
+        for handle in &handles {
+            handle.show();
+        }
+        if !handles
+            .get(focus_index)
+            .is_some_and(|handle| handle.activate())
+        {
+            return Err("无法激活截图遮罩；已取消本次截图".to_owned());
+        }
+        Ok(())
+    }
+
+    fn render_overlay(&mut self, index: usize) -> Result<(), String> {
+        let editing = self.phase == Phase::Editing;
+        let App { gpu, capture, .. } = self;
+        let gpu = gpu.as_ref().ok_or_else(|| "GPU 上下文不可用".to_owned())?;
+        let capture = capture
+            .as_mut()
+            .ok_or_else(|| "截图会话不可用".to_owned())?;
+        let hint = capture.hint.clone();
+        let selection = if capture.active_monitor == Some(index) {
+            capture.selection
+        } else {
+            None
+        };
+        let preview = if capture.selection.is_none() && capture.preview_monitor == Some(index) {
+            capture.preview
+        } else {
+            None
+        };
+        // Handles and the selected-annotation outline are overlay-only
+        // affordances drawn just for the active monitor during editing.
+        let selected_annotation = capture
+            .selected_annotation
+            .and_then(|index| capture.annotations.get(index));
+        let (handles, selected_outline): (Vec<RectI>, Option<RectI>) =
+            if editing && capture.active_monitor == Some(index) {
+                match selection {
+                    Some(selection) => {
+                        let dpi = capture.slots.get(index).map(|slot| slot.dpi).unwrap_or(96);
+                        let size = selection_handle_size(dpi);
+                        if let Some(annotation) = selected_annotation {
+                            let handles = annotation_handle_rects(annotation, size)
+                                .into_iter()
+                                .map(|rect| rect.offset(selection.left, selection.top))
+                                .collect();
+                            (handles, annotation.bounds())
+                        } else {
+                            let handles = selection_handle_rects(selection, size)
+                                .iter()
+                                .map(|(_, rect)| *rect)
+                                .collect();
+                            (handles, None)
+                        }
+                    }
+                    None => (Vec::new(), None),
+                }
+            } else {
+                (Vec::new(), None)
+            };
+        let annotations = &capture.annotations;
+        let draft = capture.draft.as_ref();
+        let slot = capture
+            .slots
+            .get_mut(index)
+            .ok_or_else(|| "截图遮罩索引无效".to_owned())?;
+        if slot.renderer.is_none() {
+            let renderer = OverlayRenderer::new(
+                gpu,
+                slot.handle.raw_handle(),
+                slot.frame.width(),
+                slot.frame.height(),
+            )
+            .map_err(|error| error.to_string())?;
+            slot.renderer = Some(renderer);
+        }
+        let renderer = slot
+            .renderer
+            .as_mut()
+            .ok_or_else(|| "渲染器初始化失败".to_owned())?;
+        renderer.set_hint(&hint);
+        renderer
+            .set_frame(&slot.frame)
+            .map_err(|error| error.to_string())?;
+        renderer
+            .render_annotated(
+                selection,
+                preview,
+                annotations,
+                draft,
+                &handles,
+                selected_outline,
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn on_overlay_event(&mut self, event: WindowEvent) {
+        if self.exiting
+            || !matches!(
+                self.phase,
+                Phase::Selecting | Phase::Editing | Phase::Copying | Phase::Saving
+            )
+        {
+            return;
+        }
+        let Some(index) = self.capture.as_ref().and_then(|capture| {
+            capture
+                .slots
+                .iter()
+                .position(|slot| slot.handle == event.handle)
+        }) else {
+            return;
+        };
+
+        match event.kind {
+            WindowEventKind::Paint => {
+                if let Err(error) = self.render_overlay(index) {
+                    log::warn!("overlay render failed: {error}");
+                }
+            }
+            WindowEventKind::MouseDown { x, y, .. } if self.phase == Phase::Selecting => {
+                self.on_pointer_down(index, PointI::new(x, y));
+            }
+            WindowEventKind::MouseMove { x, y, .. } if self.phase == Phase::Selecting => {
+                self.on_pointer_move(index, PointI::new(x, y));
+            }
+            WindowEventKind::MouseUp { x, y, .. } if self.phase == Phase::Selecting => {
+                self.on_pointer_up(index, PointI::new(x, y));
+            }
+            WindowEventKind::MouseDown { x, y, modifiers: _ } if self.phase == Phase::Editing => {
+                self.on_editing_pointer_down(index, PointI::new(x, y));
+            }
+            WindowEventKind::MouseMove { x, y, modifiers } if self.phase == Phase::Editing => {
+                self.on_editing_pointer_move(index, PointI::new(x, y), modifiers.shift);
+            }
+            WindowEventKind::MouseUp { x, y, modifiers } if self.phase == Phase::Editing => {
+                self.on_editing_pointer_up(index, PointI::new(x, y), modifiers.shift);
+            }
+            WindowEventKind::KeyDown {
+                virtual_key,
+                modifiers,
+            } => self.handle_session_key(virtual_key, modifiers),
+            WindowEventKind::Close if self.phase == Phase::Saving => {
+                if let Some(saving) = self.pending_save.as_mut() {
+                    saving.close_after_save = true;
+                }
+                self.request_save_cancel();
+            }
+            WindowEventKind::Close => self.cancel_capture(),
+            _ => {}
+        }
+    }
+
+    fn on_pointer_down(&mut self, index: usize, point: PointI) {
+        let mut repaint = false;
+        let mut old_preview_monitor = None;
+        {
+            let Some(capture) = self.capture.as_mut() else {
+                return;
+            };
+            if capture.selection.is_some() || capture.anchor.is_some() {
+                return;
+            }
+            let Some(slot) = capture.slots.get(index) else {
+                return;
+            };
+            let bounds = slot.bounds;
+            let screen = PointI::new(
+                bounds.left.saturating_add(point.x),
+                bounds.top.saturating_add(point.y),
+            );
+            let candidate = window_region_at(&capture.windows, bounds, screen);
+            if capture.preview != candidate || capture.preview_monitor != candidate.map(|_| index) {
+                old_preview_monitor = capture.preview_monitor;
+                capture.preview = candidate;
+                capture.preview_monitor = candidate.map(|_| index);
+                repaint = true;
+            }
+            capture.active_monitor = Some(index);
+            capture.anchor = Some(point);
+            capture.drag_started = false;
+            capture.selection_gesture_cancelled = false;
+            capture.press_region = candidate;
+        }
+        if repaint {
+            self.invalidate_preview_change(old_preview_monitor, index);
+        }
+    }
+
+    fn on_pointer_move(&mut self, index: usize, current: PointI) {
+        let mut repaint = false;
+        let mut old_preview_monitor = None;
+        {
+            let Some(capture) = self.capture.as_mut() else {
+                return;
+            };
+            if capture.selection_gesture_cancelled {
+                return;
+            }
+            if let Some(anchor) = capture.anchor {
+                if capture.active_monitor != Some(index) {
+                    return;
+                }
+                if capture.drag_started {
+                    let Some(canvas) = overlay_canvas(capture, index) else {
+                        return;
+                    };
+                    capture.selection = RectI::from_inclusive_points(anchor, current, canvas);
+                    repaint = true;
+                } else if drag_threshold_crossed(anchor, current, capture.drag_threshold) {
+                    let Some(canvas) = overlay_canvas(capture, index) else {
+                        return;
+                    };
+                    capture.drag_started = true;
+                    old_preview_monitor = capture.preview_monitor.take();
+                    capture.preview = None;
+                    capture.press_region = None;
+                    capture.selection = RectI::from_inclusive_points(anchor, current, canvas);
+                    repaint = true;
+                }
+            } else if capture.selection.is_none() {
+                let Some(slot) = capture.slots.get(index) else {
+                    return;
+                };
+                let bounds = slot.bounds;
+                let screen = PointI::new(
+                    bounds.left.saturating_add(current.x),
+                    bounds.top.saturating_add(current.y),
+                );
+                let candidate = window_region_at(&capture.windows, bounds, screen);
+                if capture.preview != candidate
+                    || capture.preview_monitor != candidate.map(|_| index)
+                {
+                    old_preview_monitor = capture.preview_monitor;
+                    capture.preview = candidate;
+                    capture.preview_monitor = candidate.map(|_| index);
+                    repaint = true;
+                }
+            }
+        }
+        if repaint {
+            self.invalidate_preview_change(old_preview_monitor, index);
+        }
+    }
+
+    fn on_pointer_up(&mut self, index: usize, point: PointI) {
+        let (old_preview_monitor, selection_committed) = {
+            let Some(capture) = self.capture.as_mut() else {
+                return;
+            };
+            if capture.selection_gesture_cancelled {
+                capture.selection_gesture_cancelled = false;
+                return;
+            }
+            let Some(anchor) = capture.anchor else {
+                return;
+            };
+            if capture.active_monitor != Some(index) {
+                return;
+            }
+            let Some(canvas) = overlay_canvas(capture, index) else {
+                return;
+            };
+            capture.anchor = None;
+            if capture.drag_started {
+                capture.selection = RectI::from_inclusive_points(anchor, point, canvas);
+                capture.drag_started = false;
+                capture.press_region = None;
+            } else {
+                let press_region = capture.press_region.take();
+                capture.drag_started = false;
+                if let Some(region) = press_region {
+                    capture.selection = Some(region);
+                    capture.active_monitor = Some(index);
+                } else {
+                    // A click on an empty area does not create a 1x1 selection
+                    // and does not commit a window preview.
+                    capture.active_monitor = None;
+                }
+            }
+            capture.hint = selection_hint(capture.selection);
+            let old_preview_monitor = capture.preview_monitor.take();
+            capture.preview = None;
+            (old_preview_monitor, capture.selection.is_some())
+        };
+        self.invalidate_preview_change(old_preview_monitor, index);
+        if selection_committed {
+            // A fresh selection always starts without a preselected tool so the
+            // first gesture adjusts the selection (ADR-0002).
+            self.annotation_tool = None;
+            if let Some(capture) = self.capture.as_mut() {
+                capture.style_panel = None;
+            }
+            self.phase = Phase::Editing;
+            self.show_toolbar();
+        }
+    }
+
+    fn handle_session_key(&mut self, virtual_key: u32, modifiers: KeyModifiers) {
+        if self.exiting {
+            return;
+        }
+        match virtual_key {
+            VK_ESCAPE => self.on_escape(),
+            VK_RETURN if self.phase == Phase::Editing && !self.editing_gesture_in_progress() => {
+                self.begin_copy();
+            }
+            VK_C if modifiers.control
+                && self.phase == Phase::Editing
+                && !self.editing_gesture_in_progress() =>
+            {
+                self.begin_copy();
+            }
+            VK_S if modifiers.control
+                && self.phase == Phase::Editing
+                && !self.editing_gesture_in_progress() =>
+            {
+                self.queue_save_dialog();
+            }
+            VK_T if modifiers.control
+                && self.phase == Phase::Editing
+                && !self.editing_gesture_in_progress() =>
+            {
+                self.pin_capture(false);
+            }
+            VK_Z if modifiers.control
+                && modifiers.shift
+                && self.phase == Phase::Editing
+                && !self.editing_gesture_in_progress() =>
+            {
+                self.redo_annotation();
+            }
+            VK_Z if modifiers.control
+                && self.phase == Phase::Editing
+                && !self.editing_gesture_in_progress() =>
+            {
+                self.undo_annotation();
+            }
+            VK_Y if modifiers.control
+                && self.phase == Phase::Editing
+                && !self.editing_gesture_in_progress() =>
+            {
+                self.redo_annotation();
+            }
+            VK_DELETE if self.phase == Phase::Editing && !self.editing_gesture_in_progress() => {
+                self.delete_selected_annotation();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_escape(&mut self) {
+        if self.phase == Phase::Editing {
+            self.finish_style_edit();
+        }
+        if self.phase == Phase::Editing && self.close_style_panel() {
+            return;
+        }
+        match self.phase {
+            Phase::Saving => self.request_save_cancel(),
+            Phase::Copying => self.request_copy_cancel(),
+            Phase::Selecting
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.anchor.is_some()) =>
+            {
+                self.cancel_selection_gesture();
+            }
+            Phase::Editing
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.adjust.is_some()) =>
+            {
+                self.cancel_selection_adjust();
+            }
+            Phase::Editing
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.annotation_adjust.is_some()) =>
+            {
+                self.cancel_annotation_adjust();
+            }
+            Phase::Editing
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.shape_anchor.is_some()) =>
+            {
+                self.cancel_shape_gesture();
+            }
+            Phase::Editing
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.selected_annotation.is_some()) =>
+            {
+                self.deselect_annotation();
+            }
+            Phase::Selecting | Phase::Editing => self.cancel_capture(),
+            _ => {}
+        }
+    }
+
+    fn editing_gesture_in_progress(&self) -> bool {
+        self.capture.as_ref().is_some_and(|capture| {
+            capture.shape_anchor.is_some()
+                || capture.adjust.is_some()
+                || capture.annotation_adjust.is_some()
+        })
+    }
+
+    fn clear_style_panel(&mut self) {
+        if let Some(capture) = self.capture.as_mut() {
+            capture.style_panel = None;
+        }
+    }
+
+    /// Closes an open style panel; returns whether a panel was open.
+    fn close_style_panel(&mut self) -> bool {
+        let changed = self
+            .capture
+            .as_mut()
+            .and_then(|capture| capture.style_panel.take())
+            .is_some();
+        if changed {
+            self.show_toolbar();
+        }
+        changed
+    }
+
+    fn cancel_selection_gesture(&mut self) {
+        let Some(capture) = self.capture.as_mut() else {
+            return;
+        };
+        if capture.anchor.is_none() {
+            return;
+        }
+        capture.anchor = None;
+        capture.drag_started = false;
+        capture.press_region = None;
+        capture.selection = None;
+        capture.active_monitor = None;
+        capture.preview = None;
+        capture.preview_monitor = None;
+        capture.hint = DEFAULT_OVERLAY_HINT.to_owned();
+        capture.selection_gesture_cancelled = true;
+        self.invalidate_overlays();
+    }
+
+    fn cancel_shape_gesture(&mut self) {
+        let active = if let Some(capture) = self.capture.as_mut() {
+            if capture.shape_anchor.take().is_none() {
+                return;
+            }
+            capture.draft = None;
+            capture.line_angle_lock = None;
+            capture.mosaic_source = None;
+            capture.active_monitor
+        } else {
+            return;
+        };
+        if let Some(active) = active {
+            self.invalidate_capture_monitor(active);
+        }
+    }
+
+    /// Cancels an in-progress selection move/resize gesture and restores the
+    /// selection and annotation positions from the gesture snapshot.
+    fn cancel_selection_adjust(&mut self) {
+        let active = if let Some(capture) = self.capture.as_mut() {
+            let Some(adjust) = capture.adjust.take() else {
+                return;
+            };
+            capture.selection = Some(adjust.start_rect);
+            capture.annotations = adjust.start_annotations;
+            capture.undo_edits = adjust.start_undo;
+            capture.redo_edits = adjust.start_redo;
+            capture.hint = selection_hint(capture.selection);
+            capture.active_monitor
+        } else {
+            return;
+        };
+        if let Some(active) = active {
+            self.invalidate_capture_monitor(active);
+        }
+        self.reposition_toolbar();
+    }
+
+    fn cancel_annotation_adjust(&mut self) {
+        let active = if let Some(capture) = self.capture.as_mut() {
+            let Some(adjust) = capture.annotation_adjust.take() else {
+                return;
+            };
+            if let Some(annotation) = capture.annotations.get_mut(adjust.index) {
+                *annotation = adjust.start_annotation;
+            }
+            capture.hint = editing_hint(capture.selection, true);
+            capture.active_monitor
+        } else {
+            return;
+        };
+        if let Some(active) = active {
+            self.invalidate_capture_monitor(active);
+        }
+    }
+
+    fn active_monitor_index(&self) -> Option<usize> {
+        self.capture
+            .as_ref()
+            .and_then(|capture| capture.active_monitor)
+    }
+
+    fn active_dpi(&self) -> u32 {
+        self.capture
+            .as_ref()
+            .and_then(|capture| {
+                capture
+                    .active_monitor
+                    .and_then(|index| capture.slots.get(index).map(|slot| slot.dpi))
+            })
+            .unwrap_or(96)
+    }
+
+    fn finish_style_edit(&mut self) -> bool {
+        let Some(capture) = self.capture.as_mut() else {
+            return false;
+        };
+        let Some(origin) = capture.style_edit_origin.take() else {
+            return false;
+        };
+        let Some(edit) = style_edit_from_origin(origin, &capture.annotations) else {
+            return false;
+        };
+        capture.undo_edits.push(edit);
+        capture.redo_edits.clear();
+        true
+    }
+
+    fn write_annotation_color(&mut self, color: u32) {
+        let (hue, saturation, value) = argb_to_hsv(color);
+        if saturation > 0.0001 {
+            self.annotation_hue = hue;
+        }
+        self.annotation_saturation = saturation;
+        self.annotation_value = value;
+        self.annotation_color = color;
+    }
+
+    fn sync_style_from_annotation(&mut self, tool: AnnotationTool, style: AnnotationStyle) {
+        if tool == AnnotationTool::Mosaic {
+            return;
+        }
+        self.write_annotation_color(opaque_annotation_color(style.color));
+        self.annotation_width_dip =
+            style_width_dip_from_stroke(tool, style.effective_stroke_width(), self.active_dpi());
+    }
+
+    fn update_selected_annotation_style(&mut self) -> bool {
+        let Some(index) = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.selected_annotation)
+        else {
+            return false;
+        };
+        let Some(tool) = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.annotations.get(index))
+            .and_then(|annotation| annotation_tool_for_shape(&annotation.shape))
+        else {
+            return false;
+        };
+        if tool == AnnotationTool::Mosaic {
+            return false;
+        }
+        let style = annotation_style(
+            tool,
+            self.current_annotation_color(),
+            self.current_annotation_width_dip(),
+            self.active_dpi(),
+        );
+        let changed = if let Some(capture) = self.capture.as_mut() {
+            let Some(annotation) = capture.annotations.get_mut(index) else {
+                return false;
+            };
+            if annotation.style == style {
+                false
+            } else {
+                if capture
+                    .style_edit_origin
+                    .as_ref()
+                    .is_none_or(|origin| origin.index != index)
+                {
+                    capture.style_edit_origin = Some(StyleEditOrigin {
+                        index,
+                        before: annotation.clone(),
+                    });
+                }
+                annotation.style = style;
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            if let Some(active) = self.active_monitor_index() {
+                self.invalidate_capture_monitor(active);
+            }
+        }
+        changed
+    }
+
+    fn set_selected_annotation(&mut self, index: Option<usize>) {
+        self.finish_style_edit();
+        let index = index.filter(|index| {
+            self.capture
+                .as_ref()
+                .is_some_and(|capture| *index < capture.annotations.len())
+        });
+        if self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.selected_annotation)
+            == index
+        {
+            return;
+        }
+        let style_info = index
+            .and_then(|index| {
+                self.capture
+                    .as_ref()
+                    .and_then(|capture| capture.annotations.get(index))
+            })
+            .and_then(|annotation| {
+                annotation_tool_for_shape(&annotation.shape).map(|tool| (tool, annotation.style))
+            });
+        if let Some(capture) = self.capture.as_mut() {
+            capture.selected_annotation = index;
+            capture.hint = editing_hint(capture.selection, index.is_some());
+        }
+        if let Some((tool, style)) = style_info {
+            if tool != AnnotationTool::Mosaic {
+                self.sync_style_from_annotation(tool, style);
+            }
+        }
+        if let Some(active) = self.active_monitor_index() {
+            self.invalidate_capture_monitor(active);
+        }
+    }
+
+    fn deselect_annotation(&mut self) {
+        self.set_selected_annotation(None);
+        self.show_toolbar();
+    }
+
+    fn delete_selected_annotation(&mut self) {
+        if self.phase != Phase::Editing {
+            return;
+        }
+        self.finish_style_edit();
+        let active = if let Some(capture) = self.capture.as_mut() {
+            if capture.shape_anchor.is_some()
+                || capture.adjust.is_some()
+                || capture.annotation_adjust.is_some()
+            {
+                return;
+            }
+            let Some(index) = capture.selected_annotation else {
+                return;
+            };
+            if index >= capture.annotations.len() {
+                capture.selected_annotation = None;
+                capture.style_edit_origin = None;
+                capture.hint = selection_hint(capture.selection);
+                capture.active_monitor
+            } else {
+                let annotation = capture.annotations.remove(index);
+                capture
+                    .undo_edits
+                    .push(AnnotationEdit::Delete { index, annotation });
+                capture.redo_edits.clear();
+                capture.selected_annotation = None;
+                capture.style_edit_origin = None;
+                capture.hint = selection_hint(capture.selection);
+                capture.active_monitor
+            }
+        } else {
+            return;
+        };
+        if let Some(active) = active {
+            self.invalidate_capture_monitor(active);
+        }
+        self.show_toolbar();
+    }
+
+    fn request_copy_cancel(&mut self) {
+        if self.phase != Phase::Copying {
+            return;
+        }
+        // Dropping the receiver makes the worker's send fail, so it can never
+        // post a completion message or publish to the clipboard later.
+        self.pending_copy = None;
+        self.phase = Phase::Editing;
+        let hint = self.current_editing_hint();
+        if let Some(capture) = self.capture.as_mut() {
+            capture.hint = hint;
+        }
+        self.invalidate_overlays();
+        log::info!("copy preparation canceled");
+        self.show_toolbar();
+    }
+
+    fn current_editing_hint(&self) -> String {
+        self.capture
+            .as_ref()
+            .map(|capture| editing_hint(capture.selection, capture.selected_annotation.is_some()))
+            .unwrap_or_else(|| DEFAULT_OVERLAY_HINT.to_owned())
+    }
+
+    fn on_editing_pointer_down(&mut self, index: usize, point: PointI) {
+        if self.phase != Phase::Editing {
+            return;
+        }
+        // A click outside an open style panel only dismisses the panel; it
+        // must not start a selection gesture or an annotation.
+        if self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.style_panel.is_some())
+        {
+            self.finish_style_edit();
+            self.clear_style_panel();
+            self.show_toolbar();
+            return;
+        }
+        self.finish_style_edit();
+        let (selection, dpi, selected) = match self.capture.as_ref() {
+            Some(capture) if capture.active_monitor == Some(index) => {
+                let Some(selection) = capture.selection else {
+                    return;
+                };
+                let Some(dpi) = capture.slots.get(index).map(|slot| slot.dpi) else {
+                    return;
+                };
+                (selection, dpi, capture.selected_annotation)
+            }
+            _ => return,
+        };
+        let tool = self.annotation_tool;
+
+        // Selection resize handles win over moving and drawing when no
+        // annotation is selected; a selected annotation uses its own handles.
+        if selected.is_none() {
+            if let Some(handle) =
+                hit_test_selection_handle(selection, point, selection_handle_size(dpi))
+            {
+                if let Some(capture) = self.capture.as_mut() {
+                    capture.adjust = Some(AdjustGesture {
+                        kind: AdjustKind::Resize(handle),
+                        anchor: point,
+                        start_rect: selection,
+                        start_annotations: capture.annotations.clone(),
+                        start_undo: capture.undo_edits.clone(),
+                        start_redo: capture.redo_edits.clone(),
+                    });
+                }
+                self.invalidate_capture_monitor(index);
+                return;
+            }
+        }
+
+        let local_bounds = RectI::new(0, 0, selection.width(), selection.height());
+        let local = point.offset(-selection.left, -selection.top);
+        if !local_bounds.contains_point(local) {
+            return;
+        }
+        if tool.is_none() {
+            if let Some(selected_index) = selected {
+                let handle = self
+                    .capture
+                    .as_ref()
+                    .and_then(|capture| capture.annotations.get(selected_index))
+                    .and_then(|annotation| {
+                        hit_test_annotation_handle(annotation, local, selection_handle_size(dpi))
+                    });
+                if let Some(handle) = handle {
+                    self.begin_annotation_adjust(
+                        selected_index,
+                        AnnotationAdjustKind::Resize(handle),
+                        local,
+                        local_bounds,
+                    );
+                    return;
+                }
+            }
+            let hit_index = self
+                .capture
+                .as_ref()
+                .and_then(|capture| hit_test_annotation(&capture.annotations, local, dpi));
+            if let Some(hit_index) = hit_index {
+                if selected != Some(hit_index) {
+                    self.set_selected_annotation(Some(hit_index));
+                    self.show_toolbar();
+                }
+                self.begin_annotation_adjust(
+                    hit_index,
+                    AnnotationAdjustKind::Move,
+                    local,
+                    local_bounds,
+                );
+                return;
+            }
+            if selected.is_some() {
+                self.deselect_annotation();
+                return;
+            }
+            // No annotation tool selected and nothing hit: dragging inside the
+            // selection moves it without changing its size.
+            if let Some(capture) = self.capture.as_mut() {
+                capture.adjust = Some(AdjustGesture {
+                    kind: AdjustKind::Move,
+                    anchor: point,
+                    start_rect: selection,
+                    start_annotations: capture.annotations.clone(),
+                    start_undo: capture.undo_edits.clone(),
+                    start_redo: capture.redo_edits.clone(),
+                });
+            }
+            self.invalidate_capture_monitor(index);
+            return;
+        }
+        if selected.is_some() {
+            self.set_selected_annotation(None);
+            self.show_toolbar();
+        }
+        let Some(tool) = tool else {
+            return;
+        };
+        let style = annotation_style(
+            tool,
+            self.current_annotation_color(),
+            self.current_annotation_width_dip(),
+            dpi,
+        );
+        let draft = match tool {
+            AnnotationTool::Rectangle => {
+                let bounds = RectI::from_inclusive_points(local, local, local_bounds)
+                    .unwrap_or_else(|| RectI::new(local.x, local.y, local.x, local.y));
+                Annotation::rectangle(bounds, style)
+            }
+            AnnotationTool::Ellipse => {
+                let bounds = RectI::from_inclusive_points(local, local, local_bounds)
+                    .unwrap_or_else(|| RectI::new(local.x, local.y, local.x, local.y));
+                Annotation::ellipse(bounds, style)
+            }
+            AnnotationTool::Line => Annotation::line(local, local, style),
+            AnnotationTool::Arrow => Annotation::arrow(local, local, style),
+            AnnotationTool::Pen => Annotation::pen(vec![local], style),
+            AnnotationTool::Highlighter => Annotation::highlight(vec![local], style),
+            AnnotationTool::Mosaic => {
+                let source = match self.final_image() {
+                    Ok(image) => image,
+                    Err(error) => {
+                        log::warn!("cannot prepare mosaic preview: {error}");
+                        self.show_capture_hint("无法生成马赛克预览，请重试。".to_owned());
+                        return;
+                    }
+                };
+                let block_size = mosaic_block_size(dpi);
+                let bounds = RectI::from_inclusive_points(local, local, local_bounds)
+                    .unwrap_or_else(|| RectI::new(local.x, local.y, local.x, local.y));
+                let blocks = sample_mosaic_blocks(&source, bounds, block_size);
+                if let Some(capture) = self.capture.as_mut() {
+                    capture.mosaic_source = Some(source);
+                }
+                Annotation::mosaic(bounds, block_size, blocks)
+            }
+        };
+        if let Some(capture) = self.capture.as_mut() {
+            capture.shape_anchor = Some(local);
+            capture.line_angle_lock = None;
+            capture.draft = Some(draft);
+        }
+        self.invalidate_capture_monitor(index);
+    }
+
+    fn begin_annotation_adjust(
+        &mut self,
+        annotation_index: usize,
+        kind: AnnotationAdjustKind,
+        anchor: PointI,
+        canvas: RectI,
+    ) {
+        let is_mosaic = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.annotations.get(annotation_index))
+            .is_some_and(|annotation| matches!(annotation.shape, AnnotationShape::Mosaic { .. }));
+        let mosaic_source = if is_mosaic {
+            match self.selection_image_excluding(annotation_index) {
+                Ok(image) => Some(image),
+                Err(error) => {
+                    log::warn!("cannot prepare mosaic edit source: {error}");
+                    self.show_capture_hint("无法编辑马赛克，请重试。".to_owned());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let active = if let Some(capture) = self.capture.as_mut() {
+            let Some(start_annotation) = capture.annotations.get(annotation_index).cloned() else {
+                return;
+            };
+            capture.annotation_adjust = Some(AnnotationAdjustGesture {
+                index: annotation_index,
+                kind,
+                anchor,
+                canvas,
+                start_annotation,
+                started: false,
+                mosaic_source,
+            });
+            capture.active_monitor
+        } else {
+            return;
+        };
+        if let Some(active) = active {
+            self.invalidate_capture_monitor(active);
+        }
+    }
+
+    fn on_editing_pointer_move(&mut self, index: usize, point: PointI, constrain: bool) {
+        let mut reposition_toolbar = false;
+        {
+            let Some(capture) = self.capture.as_mut() else {
+                return;
+            };
+            if capture.active_monitor != Some(index) {
+                return;
+            }
+            if capture.adjust.is_some() {
+                let Some(canvas) = overlay_canvas(capture, index) else {
+                    return;
+                };
+                let Some(adjust) = capture.adjust.as_mut() else {
+                    return;
+                };
+                let delta = PointI::new(point.x - adjust.anchor.x, point.y - adjust.anchor.y);
+                let rect = adjust_selection_rect(adjust.start_rect, adjust.kind, delta, canvas);
+                // Annotations stay anchored to frozen screenshot pixels, so
+                // their selection-local coordinates shift with the origin.
+                let dx = adjust.start_rect.left - rect.left;
+                let dy = adjust.start_rect.top - rect.top;
+                let annotations = translated_annotations(&adjust.start_annotations, dx, dy);
+                let undo = translated_edits(&adjust.start_undo, dx, dy);
+                let redo = translated_edits(&adjust.start_redo, dx, dy);
+                if capture.selection != Some(rect) {
+                    capture.selection = Some(rect);
+                    capture.annotations = annotations;
+                    capture.undo_edits = undo;
+                    capture.redo_edits = redo;
+                    capture.hint = selection_hint(capture.selection);
+                    reposition_toolbar = true;
+                }
+            } else if capture.annotation_adjust.is_some() {
+                let Some(selection) = capture.selection else {
+                    return;
+                };
+                let local_bounds = RectI::new(0, 0, selection.width(), selection.height());
+                let local =
+                    clamp_point(point.offset(-selection.left, -selection.top), local_bounds);
+                let threshold = capture.drag_threshold;
+                let CaptureState {
+                    annotation_adjust,
+                    annotations,
+                    ..
+                } = capture;
+                let Some(adjust) = annotation_adjust.as_mut() else {
+                    return;
+                };
+                if !adjust.started && !drag_threshold_crossed(adjust.anchor, local, threshold) {
+                    return;
+                }
+                adjust.started = true;
+                let delta = PointI::new(local.x - adjust.anchor.x, local.y - adjust.anchor.y);
+                let updated = adjust_annotation(
+                    &adjust.start_annotation,
+                    adjust.kind,
+                    delta,
+                    adjust.canvas,
+                    adjust.mosaic_source.as_ref(),
+                );
+                if let Some(annotation) = annotations.get_mut(adjust.index) {
+                    if *annotation != updated {
+                        *annotation = updated;
+                    }
+                }
+            } else {
+                let Some(anchor) = capture.shape_anchor else {
+                    return;
+                };
+                let Some(selection) = capture.selection else {
+                    return;
+                };
+                let local_bounds = RectI::new(0, 0, selection.width(), selection.height());
+                let local =
+                    clamp_point(point.offset(-selection.left, -selection.top), local_bounds);
+                let source = capture.mosaic_source.as_ref();
+                let Some(draft) = capture.draft.as_mut() else {
+                    return;
+                };
+                update_draft_shape(
+                    draft,
+                    anchor,
+                    local,
+                    local_bounds,
+                    source,
+                    constrain,
+                    &mut capture.line_angle_lock,
+                );
+            }
+        }
+        self.invalidate_capture_monitor(index);
+        if reposition_toolbar {
+            self.reposition_toolbar();
+        }
+    }
+
+    fn on_editing_pointer_up(&mut self, index: usize, point: PointI, constrain: bool) {
+        let mut committed = false;
+        let mut adjusted = false;
+        {
+            let Some(capture) = self.capture.as_mut() else {
+                return;
+            };
+            if capture.active_monitor != Some(index) {
+                return;
+            }
+            if capture.adjust.take().is_some() {
+                capture.hint = selection_hint(capture.selection);
+                adjusted = true;
+            } else if capture.annotation_adjust.is_some() {
+                let Some(selection) = capture.selection else {
+                    capture.annotation_adjust = None;
+                    return;
+                };
+                let local_bounds = RectI::new(0, 0, selection.width(), selection.height());
+                let local =
+                    clamp_point(point.offset(-selection.left, -selection.top), local_bounds);
+                let threshold = capture.drag_threshold;
+                let Some(adjust) = capture.annotation_adjust.take() else {
+                    return;
+                };
+                if adjust.started || drag_threshold_crossed(adjust.anchor, local, threshold) {
+                    let delta = PointI::new(local.x - adjust.anchor.x, local.y - adjust.anchor.y);
+                    let updated = adjust_annotation(
+                        &adjust.start_annotation,
+                        adjust.kind,
+                        delta,
+                        adjust.canvas,
+                        adjust.mosaic_source.as_ref(),
+                    );
+                    if let Some(annotation) = capture.annotations.get_mut(adjust.index) {
+                        let changed = updated != adjust.start_annotation;
+                        *annotation = updated.clone();
+                        if changed {
+                            capture.undo_edits.push(AnnotationEdit::Replace {
+                                index: adjust.index,
+                                before: adjust.start_annotation,
+                                after: updated,
+                            });
+                            capture.redo_edits.clear();
+                            committed = true;
+                        }
+                    }
+                }
+                capture.hint =
+                    editing_hint(capture.selection, capture.selected_annotation.is_some());
+                adjusted = true;
+            } else {
+                let Some(anchor) = capture.shape_anchor.take() else {
+                    capture.draft = None;
+                    capture.line_angle_lock = None;
+                    capture.mosaic_source = None;
+                    return;
+                };
+                let Some(selection) = capture.selection else {
+                    capture.draft = None;
+                    capture.line_angle_lock = None;
+                    capture.mosaic_source = None;
+                    return;
+                };
+                let local_bounds = RectI::new(0, 0, selection.width(), selection.height());
+                let local =
+                    clamp_point(point.offset(-selection.left, -selection.top), local_bounds);
+                let source = capture.mosaic_source.as_ref();
+                if let Some(draft) = capture.draft.as_mut() {
+                    update_draft_shape(
+                        draft,
+                        anchor,
+                        local,
+                        local_bounds,
+                        source,
+                        constrain,
+                        &mut capture.line_angle_lock,
+                    );
+                }
+                capture.line_angle_lock = None;
+                capture.mosaic_source = None;
+                if drag_threshold_crossed(anchor, local, capture.drag_threshold) {
+                    if let Some(draft) = capture.draft.take() {
+                        let index = capture.annotations.len();
+                        capture.annotations.push(draft.clone());
+                        capture.undo_edits.push(AnnotationEdit::Add {
+                            index,
+                            annotation: draft,
+                        });
+                        capture.redo_edits.clear();
+                        committed = true;
+                    }
+                } else {
+                    capture.draft = None;
+                }
+            }
+        }
+        self.invalidate_capture_monitor(index);
+        if adjusted || committed {
+            self.show_toolbar();
+        }
+    }
+
+    fn undo_annotation(&mut self) {
+        if self.phase != Phase::Editing {
+            return;
+        }
+        self.finish_style_edit();
+        let changed = if let Some(capture) = self.capture.as_mut() {
+            if capture.shape_anchor.is_some()
+                || capture.adjust.is_some()
+                || capture.annotation_adjust.is_some()
+            {
+                return;
+            }
+            let Some(edit) = capture.undo_edits.pop() else {
+                return;
+            };
+            if !apply_annotation_edit(&mut capture.annotations, &edit, false) {
+                log::warn!("cannot undo annotation edit: stale index");
+                capture.undo_edits.push(edit);
+                return;
+            }
+            capture.redo_edits.push(edit);
+            capture.selected_annotation = None;
+            capture.style_edit_origin = None;
+            capture.hint = selection_hint(capture.selection);
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.invalidate_overlays();
+            self.show_toolbar();
+        }
+    }
+
+    fn redo_annotation(&mut self) {
+        if self.phase != Phase::Editing {
+            return;
+        }
+        self.finish_style_edit();
+        let changed = if let Some(capture) = self.capture.as_mut() {
+            if capture.shape_anchor.is_some()
+                || capture.adjust.is_some()
+                || capture.annotation_adjust.is_some()
+            {
+                return;
+            }
+            let Some(edit) = capture.redo_edits.pop() else {
+                return;
+            };
+            if !apply_annotation_edit(&mut capture.annotations, &edit, true) {
+                log::warn!("cannot redo annotation edit: stale index");
+                capture.redo_edits.push(edit);
+                return;
+            }
+            capture.undo_edits.push(edit);
+            capture.selected_annotation = None;
+            capture.style_edit_origin = None;
+            capture.hint = selection_hint(capture.selection);
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.invalidate_overlays();
+            self.show_toolbar();
+        }
+    }
+
+    fn on_toolbar_event(&mut self, event: WindowEvent) {
+        if self.exiting
+            || !matches!(
+                self.phase,
+                Phase::Selecting | Phase::Editing | Phase::Copying | Phase::Saving
+            )
+        {
+            return;
+        }
+        let Some(toolbar_handle) = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.toolbar.as_ref())
+            .map(|toolbar| toolbar.handle)
+        else {
+            return;
+        };
+        if event.handle != toolbar_handle {
+            return;
+        }
+
+        match event.kind {
+            WindowEventKind::Paint | WindowEventKind::Activated { .. } => {}
+            WindowEventKind::KeyDown {
+                virtual_key,
+                modifiers,
+            } => self.handle_session_key(virtual_key, modifiers),
+            WindowEventKind::Close if self.phase == Phase::Saving => {
+                if let Some(saving) = self.pending_save.as_mut() {
+                    saving.close_after_save = true;
+                }
+                self.request_save_cancel();
+            }
+            WindowEventKind::Close => self.cancel_capture(),
+            WindowEventKind::MouseLeave => {
+                if self.phase != Phase::Editing {
+                    return;
+                }
+                let changed = if let Some(toolbar) = self
+                    .capture
+                    .as_mut()
+                    .and_then(|capture| capture.toolbar.as_mut())
+                {
+                    let mut changed = toolbar.hovered.is_some();
+                    toolbar.hovered = None;
+                    if toolbar.pressed.is_some_and(|hit| !hit.is_drag_control()) {
+                        toolbar.pressed = None;
+                        changed = true;
+                    }
+                    changed
+                } else {
+                    false
+                };
+                if changed {
+                    self.show_toolbar();
+                }
+            }
+            WindowEventKind::MouseMove { x, y, .. } => {
+                if self.phase != Phase::Editing {
+                    return;
+                }
+                let point = PointI::new(x, y);
+                let pressed_control = self
+                    .capture
+                    .as_ref()
+                    .and_then(|capture| capture.toolbar.as_ref())
+                    .and_then(|toolbar| toolbar.pressed)
+                    .filter(|hit| hit.is_drag_control());
+                if let Some(control) = pressed_control {
+                    if self.apply_toolbar_control(control, point) {
+                        self.show_toolbar();
+                    }
+                } else {
+                    self.update_toolbar_hover(point);
+                }
+            }
+            WindowEventKind::MouseDown { x, y, .. } => {
+                if self.phase != Phase::Editing {
+                    return;
+                }
+                let point = PointI::new(x, y);
+                let hit = self
+                    .capture
+                    .as_ref()
+                    .and_then(|capture| capture.toolbar.as_ref())
+                    .and_then(|toolbar| toolbar.hit_test(point));
+                let changed = if let Some(toolbar) = self
+                    .capture
+                    .as_mut()
+                    .and_then(|capture| capture.toolbar.as_mut())
+                {
+                    let changed = toolbar.pressed != hit || toolbar.hovered != hit;
+                    toolbar.pressed = hit;
+                    toolbar.hovered = hit;
+                    changed
+                } else {
+                    false
+                };
+                let control_changed = hit.is_some_and(|control| {
+                    control.is_drag_control() && self.apply_toolbar_control(control, point)
+                });
+                if changed || control_changed {
+                    self.show_toolbar();
+                }
+            }
+            WindowEventKind::MouseUp { x, y, .. } => {
+                if self.phase != Phase::Editing {
+                    return;
+                }
+                let point = PointI::new(x, y);
+                let (pressed_control, command) = if let Some(toolbar) = self
+                    .capture
+                    .as_mut()
+                    .and_then(|capture| capture.toolbar.as_mut())
+                {
+                    let pressed = toolbar.pressed.take();
+                    let hit = toolbar.hit_test(point);
+                    let pressed_control = pressed.filter(|hit| hit.is_drag_control());
+                    let command = if pressed_control.is_some() {
+                        None
+                    } else {
+                        match pressed {
+                            Some(previous) if Some(previous) == hit => toolbar.command_at(previous),
+                            _ => None,
+                        }
+                    };
+                    toolbar.hovered = hit;
+                    (pressed_control, command)
+                } else {
+                    (None, None)
+                };
+                if let Some(control) = pressed_control {
+                    self.apply_toolbar_control(control, point);
+                    self.finish_style_edit();
+                }
+                if let Some(command) = command {
+                    self.execute_toolbar_command(command);
+                } else if self.phase == Phase::Editing {
+                    self.show_toolbar();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn update_toolbar_hover(&mut self, point: PointI) {
+        if self.phase != Phase::Editing {
+            return;
+        }
+        let hit = match self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.toolbar.as_ref())
+        {
+            Some(toolbar) => toolbar.hit_test(point),
+            None => return,
+        };
+        let changed = if let Some(toolbar) = self
+            .capture
+            .as_mut()
+            .and_then(|capture| capture.toolbar.as_mut())
+        {
+            if toolbar.hovered == hit {
+                false
+            } else {
+                toolbar.hovered = hit;
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.show_toolbar();
+        }
+    }
+
+    fn execute_toolbar_command(&mut self, command: ToolbarCommand) {
+        if self.phase != Phase::Editing {
+            return;
+        }
+        self.finish_style_edit();
+        match command {
+            ToolbarCommand::Selection => {
+                self.annotation_tool = None;
+                self.set_selected_annotation(None);
+                self.clear_style_panel();
+                self.show_toolbar();
+            }
+            ToolbarCommand::Tool(tool) => {
+                // Clicking the active tool deselects it and returns to
+                // selection adjustment (ADR-0002).
+                self.annotation_tool = next_annotation_tool(self.annotation_tool, tool);
+                self.set_selected_annotation(None);
+                self.clear_style_panel();
+                self.show_toolbar();
+            }
+            ToolbarCommand::ToggleStylePanel(kind) => {
+                if let Some(capture) = self.capture.as_mut() {
+                    capture.style_panel = if capture.style_panel == Some(kind) {
+                        None
+                    } else {
+                        Some(kind)
+                    };
+                }
+                self.show_toolbar();
+            }
+            ToolbarCommand::SelectColor(color) => {
+                self.set_annotation_color(color);
+                self.finish_style_edit();
+                self.clear_style_panel();
+                self.show_toolbar();
+            }
+            ToolbarCommand::SelectStrokeWidth(width) => {
+                self.annotation_width_dip = width.clamp(
+                    ANNOTATION_STROKE_WIDTH_MIN_DIP,
+                    ANNOTATION_STROKE_WIDTH_MAX_DIP,
+                );
+                self.update_selected_annotation_style();
+                self.finish_style_edit();
+                self.clear_style_panel();
+                self.show_toolbar();
+            }
+            ToolbarCommand::Undo => {
+                self.clear_style_panel();
+                self.undo_annotation();
+                self.show_toolbar();
+            }
+            ToolbarCommand::Redo => {
+                self.clear_style_panel();
+                self.redo_annotation();
+                self.show_toolbar();
+            }
+            ToolbarCommand::Delete => {
+                self.clear_style_panel();
+                self.delete_selected_annotation();
+            }
+            ToolbarCommand::Copy => {
+                self.clear_style_panel();
+                self.begin_copy();
+                if self.phase == Phase::Editing {
+                    self.show_toolbar();
+                }
+            }
+            ToolbarCommand::Pin => {
+                self.clear_style_panel();
+                self.pin_capture(false);
+                if self.phase == Phase::Editing {
+                    self.show_toolbar();
+                }
+            }
+            ToolbarCommand::Save => {
+                self.clear_style_panel();
+                self.queue_save_dialog();
+                if self.phase == Phase::Editing {
+                    self.show_toolbar();
+                }
+            }
+            ToolbarCommand::Cancel => {
+                self.clear_style_panel();
+                self.cancel_capture();
+            }
+        }
+    }
+
+    fn current_annotation_color(&self) -> u32 {
+        self.annotation_color
+    }
+
+    fn current_annotation_width_dip(&self) -> i32 {
+        self.annotation_width_dip.clamp(
+            ANNOTATION_STROKE_WIDTH_MIN_DIP,
+            ANNOTATION_STROKE_WIDTH_MAX_DIP,
+        )
+    }
+
+    fn apply_toolbar_control(&mut self, control: ToolbarHit, point: PointI) -> bool {
+        match control {
+            ToolbarHit::Slider => self.apply_stroke_slider(point),
+            ToolbarHit::ColorArea => self.apply_color_area(point),
+            ToolbarHit::HueBar => self.apply_hue_bar(point),
+            ToolbarHit::Main(_) | ToolbarHit::Panel(_) => false,
+        }
+    }
+
+    fn set_annotation_color(&mut self, color: u32) {
+        self.write_annotation_color(color);
+        self.update_selected_annotation_style();
+    }
+
+    fn apply_stroke_slider(&mut self, point: PointI) -> bool {
+        let width = match self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.toolbar.as_ref())
+            .and_then(|toolbar| toolbar.panel.as_ref())
+            .and_then(|panel| panel.slider.as_ref())
+        {
+            Some(slider) => stroke_slider_width(slider, point),
+            None => return false,
+        };
+        if self.annotation_width_dip == width {
+            false
+        } else {
+            self.annotation_width_dip = width;
+            self.update_selected_annotation_style();
+            true
+        }
+    }
+
+    fn apply_color_area(&mut self, point: PointI) -> bool {
+        let area = match self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.toolbar.as_ref())
+            .and_then(|toolbar| toolbar.panel.as_ref())
+            .and_then(|panel| panel.color_picker.as_ref())
+        {
+            Some(picker) => picker.area,
+            None => return false,
+        };
+        let (saturation, value) = color_picker_sv(area, point);
+        if self.annotation_saturation == saturation && self.annotation_value == value {
+            return false;
+        }
+        self.annotation_saturation = saturation;
+        self.annotation_value = value;
+        self.annotation_color = hsv_to_argb(self.annotation_hue, saturation, value);
+        self.update_selected_annotation_style();
+        true
+    }
+
+    fn apply_hue_bar(&mut self, point: PointI) -> bool {
+        let hue_track = match self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.toolbar.as_ref())
+            .and_then(|toolbar| toolbar.panel.as_ref())
+            .and_then(|panel| panel.color_picker.as_ref())
+        {
+            Some(picker) => picker.hue,
+            None => return false,
+        };
+        let hue = color_picker_hue(hue_track, point);
+        if self.annotation_hue == hue {
+            return false;
+        }
+        self.annotation_hue = hue;
+        self.annotation_color = hsv_to_argb(hue, self.annotation_saturation, self.annotation_value);
+        self.update_selected_annotation_style();
+        true
+    }
+
+    fn active_overlay_handle(&self) -> Option<WindowHandle> {
+        let capture = self.capture.as_ref()?;
+        let active = capture.active_monitor?;
+        capture.slots.get(active).map(|slot| slot.handle)
+    }
+
+    fn hide_toolbar(&mut self) {
+        if let Some(handle) = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.toolbar.as_ref())
+            .map(|toolbar| toolbar.handle)
+        {
+            handle.hide();
+        }
+    }
+
+    fn focus_active_overlay(&self) {
+        if let Some(handle) = self.active_overlay_handle() {
+            let _ = handle.activate();
+            let _ = handle.focus();
+        }
+    }
+
+    fn final_image(&self) -> Result<Bitmap, String> {
+        self.selection_image(None)
+    }
+
+    fn selection_image_excluding(&self, excluded: usize) -> Result<Bitmap, String> {
+        self.selection_image(Some(excluded))
+    }
+
+    fn selection_image(&self, excluded: Option<usize>) -> Result<Bitmap, String> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| "GPU 上下文不可用".to_owned())?;
+        let capture = self
+            .capture
+            .as_ref()
+            .ok_or_else(|| "截图会话不可用".to_owned())?;
+        let selection = capture.selection.ok_or_else(|| "没有选区".to_owned())?;
+        let active = capture
+            .active_monitor
+            .ok_or_else(|| "没有活动显示器".to_owned())?;
+        let slot = capture
+            .slots
+            .get(active)
+            .ok_or_else(|| "截图遮罩不可用".to_owned())?;
+        let base = slot
+            .frame
+            .crop(selection)
+            .map_err(|error| format!("无法截取选区：{error}"))?;
+        if let Some(excluded) = excluded {
+            let remaining: Vec<Annotation> = capture
+                .annotations
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != excluded)
+                .map(|(_, annotation)| annotation.clone())
+                .collect();
+            if remaining.is_empty() {
+                return Ok(base);
+            }
+            return rasterize_annotations(gpu, &base, &remaining)
+                .map_err(|error| format!("无法生成马赛克编辑源图：{error}"));
+        }
+        if capture.annotations.is_empty() {
+            return Ok(base);
+        }
+        rasterize_annotations(gpu, &base, &capture.annotations)
+            .map_err(|error| format!("无法生成最终图片：{error}"))
+    }
+
+    fn toolbar_layout(&self) -> Option<ToolbarLayout> {
+        if self.phase != Phase::Editing {
+            return None;
+        }
+        let capture = self.capture.as_ref()?;
+        let selection = capture.selection?;
+        let active = capture.active_monitor?;
+        let slot = capture.slots.get(active)?;
+        let selection_screen = selection.offset(slot.bounds.left, slot.bounds.top);
+        Some(build_toolbar_layout(
+            !capture.undo_edits.is_empty(),
+            !capture.redo_edits.is_empty(),
+            capture.selected_annotation.is_some(),
+            capture.style_panel,
+            selection_screen,
+            slot.work_area,
+            slot.dpi,
+        ))
+    }
+
+    fn show_toolbar(&mut self) {
+        if self.phase != Phase::Editing {
+            return;
+        }
+        let Some(layout) = self.toolbar_layout() else {
+            return;
+        };
+        if let Err(error) = self.show_toolbar_layout(layout) {
+            log::warn!("toolbar unavailable: {error}");
+            self.show_capture_hint("无法显示工具栏；可使用快捷键操作。".to_owned());
+        }
+    }
+
+    fn show_toolbar_layout(&mut self, layout: ToolbarLayout) -> Result<(), String> {
+        let active_tool = self.annotation_tool;
+        let color = self.current_annotation_color();
+        let width_dip = self.current_annotation_width_dip();
+        let panel_kind = layout.panel.as_ref().map(|panel| panel.kind);
+        let existing = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.toolbar.as_ref());
+        let existing_handle = existing.map(|toolbar| toolbar.handle);
+        let existing_panel_kind =
+            existing.and_then(|toolbar| toolbar.panel.as_ref().map(|p| p.kind));
+        let existing_hovered = existing.and_then(|toolbar| toolbar.hovered);
+        let existing_pressed = existing.and_then(|toolbar| toolbar.pressed);
+        let preserve_pointer = existing_panel_kind == panel_kind;
+        let hovered = if preserve_pointer {
+            existing_hovered
+        } else {
+            None
+        };
+        let pressed = if preserve_pointer {
+            existing_pressed
+        } else {
+            None
+        };
+        let items: Vec<ToolbarItem<'_>> = layout
+            .buttons
+            .iter()
+            .enumerate()
+            .map(|(index, button)| {
+                let active = match button.command {
+                    ToolbarCommand::Selection => active_tool.is_none(),
+                    ToolbarCommand::Tool(tool) => active_tool == Some(tool),
+                    _ => false,
+                };
+                let open = matches!(
+                    button.command,
+                    ToolbarCommand::ToggleStylePanel(kind) if Some(kind) == panel_kind
+                );
+                ToolbarItem {
+                    bounds: button.bounds,
+                    icon: button.icon,
+                    label: button.show_label.then_some(button.label),
+                    active,
+                    enabled: button.enabled,
+                    hovered: hovered == Some(ToolbarHit::Main(index)),
+                    pressed: pressed == Some(ToolbarHit::Main(index)),
+                    open,
+                    primary: button.primary,
+                    starts_group: button.starts_group,
+                    color: matches!(
+                        button.command,
+                        ToolbarCommand::ToggleStylePanel(StylePanelKind::Color)
+                    )
+                    .then_some(color),
+                }
+            })
+            .collect();
+        let panel_items: Vec<ToolbarPanelItem> = layout
+            .panel
+            .as_ref()
+            .map(|panel| {
+                panel
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        let entry = match item.entry {
+                            ToolbarPanelEntryLayout::Swatch(color) => {
+                                ToolbarPanelEntry::Swatch { color }
+                            }
+                            ToolbarPanelEntryLayout::Stroke(width_dip) => {
+                                ToolbarPanelEntry::Stroke { width_dip }
+                            }
+                        };
+                        let selected = match item.command {
+                            ToolbarCommand::SelectColor(swatch) => swatch == color,
+                            ToolbarCommand::SelectStrokeWidth(option) => option == width_dip,
+                            _ => false,
+                        };
+                        ToolbarPanelItem {
+                            bounds: item.bounds,
+                            entry,
+                            selected,
+                            hovered: hovered == Some(ToolbarHit::Panel(index)),
+                            pressed: pressed == Some(ToolbarHit::Panel(index)),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let panel_value = layout.panel.as_ref().map(|panel| match panel.kind {
+            StylePanelKind::Color => format!("#{:06X}", color & 0x00FF_FFFF),
+            StylePanelKind::StrokeWidth => format!("{width_dip} px"),
+        });
+        let panel_surface = layout.panel.as_ref().map(|panel| ToolbarPanel {
+            bounds: panel.bounds,
+            title: panel.title,
+            value: panel_value.as_deref(),
+            items: &panel_items,
+            slider: panel.slider.as_ref().map(|slider| ToolbarSlider {
+                track: slider.track,
+                fraction: stroke_slider_fraction(slider, width_dip),
+                hovered: hovered == Some(ToolbarHit::Slider),
+                pressed: pressed == Some(ToolbarHit::Slider),
+            }),
+            color_picker: panel
+                .color_picker
+                .as_ref()
+                .map(|picker| ToolbarColorPicker {
+                    area: picker.area,
+                    hue_track: picker.hue,
+                    hue: self.annotation_hue,
+                    saturation: self.annotation_saturation,
+                    value: self.annotation_value,
+                    area_hovered: hovered == Some(ToolbarHit::ColorArea),
+                    area_pressed: pressed == Some(ToolbarHit::ColorArea),
+                    hue_hovered: hovered == Some(ToolbarHit::HueBar),
+                    hue_pressed: pressed == Some(ToolbarHit::HueBar),
+                }),
+        });
+        let bitmap = render_toolbar(&ToolbarSurface {
+            width: layout.width,
+            height: layout.height,
+            dpi: layout.dpi,
+            row: layout.row_bounds,
+            items: &items,
+            panel: panel_surface,
+        })
+        .map_err(|error| format!("无法渲染工具栏：{error}"))?;
+        let (handle, new_window) = if let Some(handle) = existing_handle {
+            (handle, None)
+        } else {
+            let weak = self.this.clone();
+            let owner = self
+                .active_overlay_handle()
+                .ok_or_else(|| "截图遮罩不可用".to_owned())?;
+            let window = Window::create_owned(
+                &WindowConfig {
+                    title: TOOLBAR_TITLE,
+                    bounds: layout.bounds,
+                    kind: WindowKind::Toolbar,
+                    visible: false,
+                },
+                owner,
+                move |event| {
+                    if let Some(app) = weak.upgrade() {
+                        let effects = {
+                            let mut state = app.borrow_mut();
+                            state.on_toolbar_event(event);
+                            state.take_effects()
+                        };
+                        for effect in effects {
+                            run_effect(&app, effect);
+                        }
+                    }
+                },
+            )
+            .map_err(|error| format!("创建工具栏失败：{error}"))?;
+            let handle = window.handle();
+            (handle, Some(window))
+        };
+        update_layered_window(
+            handle,
+            &bitmap,
+            PointI::new(layout.bounds.left, layout.bounds.top),
+        )
+        .map_err(|error| format!("更新工具栏窗口失败：{error}"))?;
+        handle.show_inactive();
+
+        let Some(capture) = self.capture.as_mut() else {
+            return Err("截图会话不可用".to_owned());
+        };
+        if let Some(window) = new_window {
+            capture.toolbar = Some(ToolbarUi {
+                _window: window,
+                handle,
+                buttons: layout.buttons,
+                panel: layout.panel,
+                pressed,
+                hovered,
+                width: layout.width,
+                height: layout.height,
+            });
+        } else if let Some(toolbar) = capture.toolbar.as_mut() {
+            toolbar.buttons = layout.buttons;
+            toolbar.panel = layout.panel;
+            toolbar.hovered = hovered;
+            toolbar.pressed = pressed;
+            toolbar.width = layout.width;
+            toolbar.height = layout.height;
+        }
+        Ok(())
+    }
+
+    /// Moves the toolbar to follow the selection without re-rendering its
+    /// bitmap; used during selection move/resize gestures.
+    fn reposition_toolbar(&self) {
+        let Some(toolbar) = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.toolbar.as_ref())
+        else {
+            return;
+        };
+        let Some(layout) = self.toolbar_layout() else {
+            return;
+        };
+        if let Err(error) = toolbar.handle.move_to(layout.bounds) {
+            log::warn!("failed to follow selection with toolbar: {error}");
+        }
+    }
+
+    fn invalidate_preview_change(&self, old_preview_monitor: Option<usize>, current: usize) {
+        if let Some(old) = old_preview_monitor {
+            if old != current {
+                self.invalidate_capture_monitor(old);
+            }
+        }
+        self.invalidate_capture_monitor(current);
+    }
+
+    fn invalidate_capture_monitor(&self, index: usize) {
+        if let Some(slot) = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.slots.get(index))
+        {
+            let _ = slot.handle.invalidate();
+        }
+    }
+
+    fn begin_copy(&mut self) {
+        if self.phase != Phase::Editing {
+            return;
+        }
+        self.clear_style_panel();
+        let Some(main_handle) = self.main_handle else {
+            return;
+        };
+        let cropped = match self.final_image() {
+            Ok(image) => image,
+            Err(error) => {
+                log::warn!("cannot rasterize final image for copy: {error}");
+                self.show_capture_hint("无法生成最终图片，请重试。".to_owned());
+                return;
+            }
+        };
+        self.phase = Phase::Copying;
+        self.hide_toolbar();
+        self.focus_active_overlay();
+        self.copy_sequence = clipboard::sequence_number();
+        let (sender, receiver) = mpsc::channel();
+        self.pending_copy = Some(receiver);
+        if let Some(capture) = self.capture.as_mut() {
+            capture.hint = "正在复制…".to_owned();
+        }
+        self.invalidate_overlays();
+
+        thread::spawn(move || {
+            let result = (|| -> Result<CopyPayload, String> {
+                // WIC and COM are initialized on this worker thread; the UI
+                // thread only opens the clipboard once both formats are ready.
+                let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+                let dib = clipboard::dibv5_bytes(&cropped).map_err(|error| error.to_string())?;
+                let png = encode_png(&cropped).map_err(|error| error.to_string())?;
+                Ok(CopyPayload { dib, png })
+            })();
+            if sender.send(result).is_ok() {
+                if let Err(error) = main_handle.post_app_message(MSG_COPY_READY, 0, 0) {
+                    log::warn!("failed to wake UI after clipboard encoding: {error}");
+                }
+            }
+        });
+    }
+
+    fn on_copy_ready(&mut self) {
+        if self.phase != Phase::Copying {
+            return;
+        }
+        let Some(receiver) = self.pending_copy.take() else {
+            return;
+        };
+        let payload = match receiver.try_recv() {
+            Ok(Ok(payload)) => payload,
+            Ok(Err(error)) => {
+                self.copy_failed(
+                    &format!("复制准备失败：{error}"),
+                    "复制失败，按 Enter 重试，Esc 取消。",
+                );
+                return;
+            }
+            Err(TryRecvError::Empty) => {
+                self.copy_failed(
+                    "复制工作线程已发出完成消息，但结果尚未到达",
+                    "复制失败，按 Enter 重试，Esc 取消。",
+                );
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.copy_failed(
+                    "复制工作线程提前终止",
+                    "复制失败，按 Enter 重试，Esc 取消。",
+                );
+                return;
+            }
+        };
+
+        if clipboard::sequence_number() != self.copy_sequence {
+            self.copy_failed(
+                "剪贴板已被其他程序修改，未覆盖用户新内容",
+                "剪贴板已变化，未覆盖；按 Enter 重试，Esc 取消。",
+            );
+            return;
+        }
+        let Some(main_handle) = self.main_handle else {
+            self.copy_failed("主窗口不可用", "复制失败，按 Enter 重试，Esc 取消。");
+            return;
+        };
+        if let Err(error) = clipboard::publish_image(main_handle, &payload.dib, &payload.png) {
+            self.copy_failed(
+                &format!("写入剪贴板失败：{error}"),
+                "写入剪贴板失败，按 Enter 重试，Esc 取消。",
+            );
+            return;
+        }
+
+        let dimensions = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.selection)
+            .map(|selection| (selection.width(), selection.height()));
+        let hotkey = self.capture_hotkey.to_string();
+        let status = match dimensions {
+            Some((width, height)) => {
+                format!("已复制 {width}×{height} 到剪贴板。按 {hotkey} 可再次截图。")
+            }
+            None => "已复制到剪贴板。".to_owned(),
+        };
+        self.finish_capture(&status);
+    }
+
+    fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    fn queue_save_dialog(&mut self) {
+        if self.phase != Phase::Editing {
+            return;
+        }
+        self.clear_style_panel();
+        let Some(owner) = self.active_overlay_handle() else {
+            return;
+        };
+        if !self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.selection.is_some())
+        {
+            return;
+        }
+        self.effects.push(Effect::SaveDialog { owner });
+    }
+
+    fn start_save(&mut self, path: PathBuf) {
+        if self.phase != Phase::Editing {
+            return;
+        }
+        let destination = match normalize_png_destination(path) {
+            Ok(destination) => destination,
+            Err(summary) => {
+                self.show_capture_hint(format!("{summary}；按 Ctrl+S 重试。"));
+                self.show_toolbar();
+                return;
+            }
+        };
+        let Some(main_handle) = self.main_handle else {
+            return;
+        };
+        let cropped = match self.final_image() {
+            Ok(image) => image,
+            Err(error) => {
+                log::warn!("cannot rasterize final image for save: {error}");
+                self.show_capture_hint("无法生成最终图片；按 Ctrl+S 重试。".to_owned());
+                self.show_toolbar();
+                return;
+            }
+        };
+
+        self.phase = Phase::Saving;
+        self.hide_toolbar();
+        let worker_destination = destination.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.pending_save = Some(SavingState {
+            receiver,
+            destination,
+            cancel_requested: false,
+            close_after_save: false,
+        });
+        if let Some(capture) = self.capture.as_mut() {
+            capture.hint = "正在保存…".to_owned();
+        }
+        self.invalidate_overlays();
+        log::info!("save requested");
+
+        thread::spawn(move || {
+            let result = save_image_to_temp(&cropped, &worker_destination);
+            let temporary = result.as_ref().ok().cloned();
+            if sender.send(result).is_ok() {
+                if let Err(error) = main_handle.post_app_message(MSG_SAVE_READY, 0, 0) {
+                    log::warn!("failed to wake UI after saving: {error}");
+                }
+            } else if let Some(temporary) = temporary {
+                // The UI abandoned this save before receiving the result.
+                let _ = fs::remove_file(temporary);
+            }
+        });
+    }
+
+    fn on_save_ready(&mut self) {
+        if self.phase != Phase::Saving {
+            return;
+        }
+        let Some(saving) = self.pending_save.take() else {
+            return;
+        };
+        let SavingState {
+            receiver,
+            destination,
+            cancel_requested,
+            close_after_save,
+        } = saving;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => Err(SaveFailure::new(
+                "保存结果尚未返回",
+                "save worker posted a completion message before its channel send",
+            )),
+            Err(TryRecvError::Disconnected) => Err(SaveFailure::new(
+                "保存任务提前终止",
+                "save worker disconnected before sending a result",
+            )),
+        };
+
+        if cancel_requested {
+            match result {
+                Ok(temporary) => {
+                    let _ = fs::remove_file(&temporary);
+                }
+                Err(failure) => log::info!("save ended while canceling: {}", failure.detail),
+            }
+            if close_after_save {
+                self.cancel_capture();
+            } else {
+                self.return_to_editing();
+            }
+            return;
+        }
+
+        match result {
+            Ok(temporary) => {
+                if let Err(error) = fs::rename(&temporary, &destination) {
+                    let _ = fs::remove_file(&temporary);
+                    let summary = io_error_summary(&error).to_owned();
+                    let detail = format!(
+                        "failed to commit save {} -> {}: {error}",
+                        temporary.display(),
+                        destination.display()
+                    );
+                    self.save_failed(SaveFailure::new(summary, detail));
+                    return;
+                }
+                self.last_save_dir = destination.parent().map(Path::to_path_buf);
+                let file_name = destination
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| destination.display().to_string());
+                let hotkey = self.capture_hotkey.to_string();
+                let status = format!("已保存 {file_name}。按 {hotkey} 可再次截图。");
+                self.finish_capture(&status);
+            }
+            Err(failure) => self.save_failed(failure),
+        }
+    }
+
+    fn request_save_cancel(&mut self) {
+        if self.phase != Phase::Saving {
+            return;
+        }
+        let Some(saving) = self.pending_save.as_mut() else {
+            return;
+        };
+        if saving.cancel_requested {
+            return;
+        }
+        saving.cancel_requested = true;
+        if let Some(capture) = self.capture.as_mut() {
+            capture.hint = "正在取消保存…".to_owned();
+        }
+        self.invalidate_overlays();
+        log::info!("save cancellation requested");
+    }
+
+    fn return_to_editing(&mut self) {
+        if self.phase != Phase::Saving {
+            return;
+        }
+        self.phase = Phase::Editing;
+        let hint = self.current_editing_hint();
+        if let Some(capture) = self.capture.as_mut() {
+            capture.hint = hint;
+        }
+        self.invalidate_overlays();
+        log::info!("save canceled; returned to editing");
+        self.show_toolbar();
+    }
+
+    fn refresh_selection_hint(&mut self) {
+        if !matches!(self.phase, Phase::Selecting | Phase::Editing) {
+            return;
+        }
+        let hint = self.current_editing_hint();
+        self.show_capture_hint(hint);
+    }
+
+    fn show_capture_hint(&mut self, hint: String) {
+        if let Some(capture) = self.capture.as_mut() {
+            capture.hint = hint;
+        }
+        self.invalidate_overlays();
+    }
+
+    fn save_failed(&mut self, failure: SaveFailure) {
+        log::warn!("save failed: {}", failure.detail);
+        if self.phase == Phase::Saving {
+            self.phase = Phase::Editing;
+        }
+        self.pending_save = None;
+        self.show_capture_hint(format!(
+            "保存失败：{}。按 Ctrl+S 重试，Esc 取消。",
+            failure.summary
+        ));
+        self.show_toolbar();
+    }
+
+    fn cancel_capture(&mut self) {
+        if self.phase == Phase::Idle {
+            return;
+        }
+        self.finish_capture("已取消截图。");
+    }
+
+    /// Keeps the capture session alive when clipboard publication fails, so the
+    /// selected region is not discarded and the user can retry with Enter.
+    fn copy_failed(&mut self, log_message: &str, hint: &str) {
+        log::warn!("copy failed: {log_message}");
+        self.pending_copy = None;
+        if !matches!(self.phase, Phase::Copying | Phase::Editing) {
+            return;
+        }
+        self.phase = Phase::Editing;
+        if let Some(capture) = self.capture.as_mut() {
+            capture.hint = hint.to_owned();
+        }
+        self.invalidate_overlays();
+        self.show_toolbar();
+    }
+
+    fn invalidate_overlays(&self) {
+        if let Some(capture) = self.capture.as_ref() {
+            for slot in &capture.slots {
+                let _ = slot.handle.invalidate();
+            }
+        }
+    }
+
+    fn finish_capture(&mut self, status: &str) {
+        let restore_main = self.restore_main;
+        self.pending_capture = None;
+        self.pending_copy = None;
+        self.pending_save = None;
+        self.capture = None;
+        self.gpu = None;
+        self.phase = Phase::Idle;
+        self.restore_main = false;
+        if restore_main {
+            self.show_main();
+        }
+        self.set_status(status);
+    }
+
+    fn report_failure(&mut self, message: String) {
+        log::error!("{message}");
+        let restore_main = self.restore_main;
+        self.pending_capture = None;
+        self.pending_copy = None;
+        self.pending_save = None;
+        self.capture = None;
+        self.gpu = None;
+        self.phase = Phase::Idle;
+        self.restore_main = false;
+        if restore_main || self.active_tab == MainTab::Home {
+            self.show_main();
+        }
+        self.set_status(&message);
+    }
+
+    fn show_main(&mut self) {
+        if self.phase != Phase::Idle || self.exiting {
+            return;
+        }
+        if let Some(handle) = self.main_handle {
+            // show_restored: SW_SHOW alone cannot bring back a minimized
+            // window, which made the window appear unrecoverable from the tray.
+            handle.show_restored();
+            if !handle.activate() {
+                // The visible tray-menu helper can take foreground even while
+                // the hidden control window cannot; once this thread owns the
+                // foreground, handing it to the main window succeeds.
+                if let Some(host) = self.tray_menu_host.as_ref().map(Window::handle) {
+                    let _ = host.activate();
+                    let _ = handle.activate();
+                }
+            }
+            let _ = handle.focus();
+            self.main_visible = true;
+            self.main_hovered = None;
+            self.main_pressed = None;
+            self.invalidate_main();
+        }
+    }
+
+    fn hide_main(&mut self) {
+        if let Some(handle) = self.main_handle {
+            handle.hide();
+            self.main_visible = false;
+            self.main_hovered = None;
+            self.main_pressed = None;
+        }
+    }
+
+    fn set_status(&mut self, text: &str) {
+        self.main_status = text.to_owned();
+        self.invalidate_main();
+    }
+
+    fn request_exit(&mut self) {
+        if self.exiting {
+            return;
+        }
+        self.exiting = true;
+        self.pending_capture = None;
+        self.pending_copy = None;
+        self.pending_save = None;
+        self.pending_pin_clipboard = None;
+        self.pending_pin_copy = None;
+        self.pending_pin_save = None;
+        self.pins.clear();
+        self.effects.clear();
+        self.capture = None;
+        self.gpu = None;
+        self.settings = None;
+        self.active_tab = MainTab::Home;
+        self.phase = Phase::Idle;
+        self.restore_main = false;
+        self.unregister_hotkeys(true);
+        self.tray = None;
+        self.tray_menu_host = None;
+        log::info!("Dimple exit requested");
+        request_quit();
+    }
+
+    fn shutdown(&mut self) {
+        self.pending_capture = None;
+        self.pending_copy = None;
+        self.pending_save = None;
+        self.pending_pin_clipboard = None;
+        self.pending_pin_copy = None;
+        self.pending_pin_save = None;
+        self.pins.clear();
+        self.effects.clear();
+        self.capture = None;
+        self.gpu = None;
+        self.settings = None;
+        self.active_tab = MainTab::Home;
+        self.restore_main = false;
+        self.unregister_hotkeys(false);
+        self.tray = None;
+        self.tray_menu_host = None;
+    }
+
+    fn unregister_hotkeys(&mut self, log_errors: bool) {
+        let Some(handle) = self.main_handle else {
+            self.hotkey_registered = false;
+            self.pin_hotkey_registered = false;
+            return;
+        };
+        if self.hotkey_registered {
+            if let Err(error) = hotkey::unregister(handle, HOTKEY_CAPTURE) {
+                if log_errors {
+                    log::warn!("failed to unregister capture hotkey: {error}");
+                }
+            }
+            self.hotkey_registered = false;
+        }
+        if self.pin_hotkey_registered {
+            if let Err(error) = hotkey::unregister(handle, HOTKEY_PIN) {
+                if log_errors {
+                    log::warn!("failed to unregister pin hotkey: {error}");
+                }
+            }
+            self.pin_hotkey_registered = false;
+        }
+    }
+}
+
+/// Starts the interactive application and blocks until it exits.
+impl App {
+    fn open_settings(&mut self) {
+        if self.exiting || self.phase != Phase::Idle || self.main_handle.is_none() {
+            return;
+        }
+        if self.active_tab == MainTab::Settings && self.settings.is_some() {
+            self.cancel_recording_if_active("已取消录制，仍使用当前生效的热键。");
+            self.show_main();
+            if let Some(handle) = self.main_handle {
+                let _ = handle.focus();
+            }
+            return;
+        }
+        self.cancel_recording_if_active("已取消录制，仍使用当前生效的热键。");
+        if self.settings.is_none() {
+            self.settings = Some(self.build_settings_ui());
+        }
+        self.active_tab = MainTab::Settings;
+        self.main_hovered = None;
+        self.main_pressed = None;
+        self.main_focused = Some(MainControl::Tab(MainTab::Settings));
+        self.show_main();
+        if let Some(handle) = self.main_handle {
+            let _ = handle.focus();
+        }
+        self.invalidate_main();
+        log::info!("settings tab opened");
+    }
+
+    fn build_settings_ui(&self) -> SettingsUi {
+        SettingsUi {
+            autostart: self.context.config.autostart,
+            hide_ui: self.context.config.hide_ui_on_capture,
+            status: String::new(),
+            status_tone: SettingsStatusTone::Info,
+            recording: false,
+            pending_capture: self.capture_hotkey,
+            recording_target: None,
+            pending_pin: self.pin_hotkey,
+            recording_restore_capture: false,
+            recording_restore_pin: false,
+        }
+    }
+
+    fn invoke_hotkey_control(&mut self, control: HotkeyControl) {
+        match control {
+            HotkeyControl::Hotkey => self.begin_hotkey_recording(HotkeyField::Capture),
+            HotkeyControl::PinHotkey => self.begin_hotkey_recording(HotkeyField::Pin),
+            HotkeyControl::Cancel => self.cancel_settings(),
+            HotkeyControl::Save => self.save_settings(),
+        }
+    }
+
+    fn invoke_settings_control(&mut self, control: SettingsControl) {
+        match control {
+            SettingsControl::Autostart => {
+                if let Some(settings) = self.settings.as_mut() {
+                    settings.autostart = !settings.autostart;
+                }
+                self.invalidate_main();
+            }
+            SettingsControl::HideUi => {
+                if let Some(settings) = self.settings.as_mut() {
+                    settings.hide_ui = !settings.hide_ui;
+                }
+                self.invalidate_main();
+            }
+            SettingsControl::Cancel => self.cancel_settings(),
+            SettingsControl::Save => self.save_settings(),
+        }
+    }
+
+    fn begin_hotkey_recording(&mut self, target: HotkeyField) {
+        if self.phase != Phase::Idle
+            || self.active_tab != MainTab::Hotkey
+            || self.settings.is_none()
+        {
+            return;
+        }
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.recording)
+        {
+            if let Some(handle) = self.main_handle {
+                let _ = handle.focus();
+            }
+            return;
+        }
+        let Some(main_handle) = self.main_handle else {
+            return;
+        };
+        let was_capture = self.hotkey_registered;
+        let was_pin = self.pin_hotkey_registered;
+        if was_capture {
+            if let Err(error) = hotkey::unregister(main_handle, HOTKEY_CAPTURE) {
+                self.set_settings_status(&format!("无法暂停当前热键：{error}"));
+                return;
+            }
+            self.hotkey_registered = false;
+        }
+        if was_pin {
+            if let Err(error) = hotkey::unregister(main_handle, HOTKEY_PIN) {
+                if was_capture
+                    && self
+                        .capture_hotkey
+                        .register(main_handle, HOTKEY_CAPTURE)
+                        .is_ok()
+                {
+                    self.hotkey_registered = true;
+                }
+                self.set_settings_status(&format!("无法暂停当前贴图热键：{error}"));
+                return;
+            }
+            self.pin_hotkey_registered = false;
+        }
+        if let Some(settings) = self.settings.as_mut() {
+            settings.recording = true;
+            settings.recording_target = Some(target);
+            settings.recording_restore_capture = was_capture;
+            settings.recording_restore_pin = was_pin;
+            settings.status = match target {
+                HotkeyField::Capture => "请按下新的快捷键；按 Esc 取消录制。".to_owned(),
+                HotkeyField::Pin => {
+                    "请按下新的贴图快捷键，按 Backspace/Delete 清空；按 Esc 取消录制。".to_owned()
+                }
+            };
+            settings.status_tone = SettingsStatusTone::Info;
+        }
+        self.invalidate_main();
+        if let Err(error) = main_handle.focus() {
+            log::warn!("failed to focus main window during recording: {error}");
+        }
+        log::info!("hotkey recording started for {target:?}");
+    }
+
+    fn cancel_recording(&mut self, message: &str) {
+        let restore = {
+            let Some(settings) = self.settings.as_mut() else {
+                return;
+            };
+            if !settings.recording {
+                return;
+            }
+            settings.recording = false;
+            settings.recording_target = None;
+            settings.status = message.to_owned();
+            settings.status_tone = status_tone_for_text(message);
+            (
+                settings.recording_restore_capture,
+                settings.recording_restore_pin,
+            )
+        };
+        self.invalidate_main();
+        if let Err(error) = self.restore_active_hotkeys(restore.0, restore.1) {
+            self.set_settings_status(&format!("{message} 但恢复原热键失败：{error}"));
+        }
+    }
+
+    fn restore_active_hotkeys(
+        &mut self,
+        restore_capture: bool,
+        restore_pin: bool,
+    ) -> Result<(), String> {
+        let Some(handle) = self.main_handle else {
+            if (restore_capture && !self.hotkey_registered)
+                || (restore_pin && self.pin_hotkey.is_some() && !self.pin_hotkey_registered)
+            {
+                return Err("主窗口不可用".to_owned());
+            }
+            return Ok(());
+        };
+        if restore_capture && !self.hotkey_registered {
+            self.capture_hotkey
+                .register(handle, HOTKEY_CAPTURE)
+                .map_err(|error| error.to_string())?;
+            self.hotkey_registered = true;
+        }
+        if restore_pin && !self.pin_hotkey_registered {
+            if let Some(pin) = self.pin_hotkey {
+                pin.register(handle, HOTKEY_PIN)
+                    .map_err(|error| error.to_string())?;
+                self.pin_hotkey_registered = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn save_settings(&mut self) {
+        if self.phase != Phase::Idle {
+            return;
+        }
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.recording)
+        {
+            self.set_settings_status("请先完成录制，或按 Esc 取消录制。");
+            if let Some(handle) = self.main_handle {
+                let _ = handle.focus();
+            }
+            return;
+        }
+        let Some((candidate, candidate_pin, autostart_target, hide_ui_target)) =
+            self.settings.as_ref().map(|settings| {
+                (
+                    settings.pending_capture,
+                    settings.pending_pin,
+                    settings.autostart,
+                    settings.hide_ui,
+                )
+            })
+        else {
+            return;
+        };
+        if candidate_pin == Some(candidate) {
+            self.set_settings_status("截图热键与贴图热键不能相同，请修改后再保存。");
+            return;
+        }
+
+        let old_hotkey = self.capture_hotkey;
+        let old_registered = self.hotkey_registered;
+        let old_pin = self.pin_hotkey;
+        let old_pin_registered = self.pin_hotkey_registered;
+        let old_autostart = self.context.config.autostart;
+        let Some(main_handle) = self.main_handle else {
+            self.set_settings_status("主窗口不可用，无法保存设置。");
+            return;
+        };
+
+        if candidate != old_hotkey || !old_registered {
+            if old_registered {
+                if let Err(error) = hotkey::unregister(main_handle, HOTKEY_CAPTURE) {
+                    self.set_settings_status(&format!("无法更新截图热键：{error}"));
+                    return;
+                }
+                self.hotkey_registered = false;
+            }
+            if let Err(error) = candidate.register(main_handle, HOTKEY_CAPTURE) {
+                let mut message = format!("无法注册截图热键 {candidate}：{error}");
+                if old_registered {
+                    match old_hotkey.register(main_handle, HOTKEY_CAPTURE) {
+                        Ok(()) => {
+                            self.hotkey_registered = true;
+                            message.push_str("；已恢复原热键。");
+                        }
+                        Err(restore_error) => {
+                            self.hotkey_registered = false;
+                            message.push_str(&format!("；恢复原热键失败：{restore_error}"));
+                        }
+                    }
+                } else {
+                    self.hotkey_registered = false;
+                    message.push_str("；新热键未启用。");
+                }
+                self.set_settings_status(&message);
+                self.notify_tray("Dimple 热键", &message);
+                return;
+            }
+            self.hotkey_registered = true;
+        }
+
+        let pin_changed = candidate_pin != old_pin;
+        let pin_needs_enable = candidate_pin.is_some() && !old_pin_registered;
+        if pin_changed || pin_needs_enable {
+            if old_pin_registered {
+                if let Err(error) = hotkey::unregister(main_handle, HOTKEY_PIN) {
+                    self.pin_hotkey_registered = false;
+                    let message = format!("无法更新贴图热键：{error}");
+                    self.rollback_hotkeys(old_hotkey, old_registered, old_pin, true);
+                    self.set_settings_status(&message);
+                    return;
+                }
+                self.pin_hotkey_registered = false;
+            }
+            if let Some(pin) = candidate_pin {
+                if let Err(error) = pin.register(main_handle, HOTKEY_PIN) {
+                    self.rollback_hotkeys(old_hotkey, old_registered, old_pin, old_pin_registered);
+                    let mut message = format!("无法注册贴图热键 {pin}：{error}");
+                    if old_pin_registered {
+                        message.push_str("；已恢复原热键。");
+                    } else {
+                        message.push_str("；新热键未启用。");
+                    }
+                    self.set_settings_status(&message);
+                    self.notify_tray("Dimple 热键", &message);
+                    return;
+                }
+                self.pin_hotkey_registered = true;
+            }
+        }
+
+        // Only touch the Run key when enabling autostart or when the state
+        // actually changes. This keeps a restricted registry from blocking a
+        // hotkey-only save.
+        let apply_autostart = autostart_target || autostart_target != old_autostart;
+        let exe = if apply_autostart {
+            match std::env::current_exe() {
+                Ok(exe) => Some(exe),
+                Err(error) => {
+                    self.rollback_hotkeys(old_hotkey, old_registered, old_pin, old_pin_registered);
+                    self.set_settings_status(&format!(
+                        "无法读取程序路径：{error}；已回滚热键更改。"
+                    ));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(exe) = exe.as_ref() {
+            if let Err(error) = autostart::set_enabled(autostart_target, exe) {
+                self.rollback_hotkeys(old_hotkey, old_registered, old_pin, old_pin_registered);
+                let message = format!("应用开机自启失败：{error}；已回滚热键更改。");
+                self.set_settings_status(&message);
+                self.notify_tray("Dimple 设置", &message);
+                return;
+            }
+        }
+
+        let mut new_config = self.context.config.clone();
+        new_config.hotkeys.capture = candidate.to_string();
+        new_config.hotkeys.pin_clipboard = candidate_pin.map(|binding| binding.to_string());
+        new_config.autostart = autostart_target;
+        new_config.hide_ui_on_capture = hide_ui_target;
+        if let Err(error) = new_config.save(&self.context.paths.settings_file) {
+            let autostart_rollback = exe
+                .as_ref()
+                .and_then(|exe| autostart::set_enabled(old_autostart, exe).err());
+            self.rollback_hotkeys(old_hotkey, old_registered, old_pin, old_pin_registered);
+            let message = match (&exe, autostart_rollback) {
+                (_, Some(rollback_error)) => format!(
+                    "保存设置失败：{error}；已回滚热键，但开机自启回滚失败：{rollback_error}"
+                ),
+                (Some(_), None) => {
+                    format!("保存设置失败：{error}；已回滚热键和开机自启。")
+                }
+                (None, None) => format!("保存设置失败：{error}；已回滚热键更改。"),
+            };
+            self.set_settings_status(&message);
+            self.notify_tray("Dimple 设置", &message);
+            return;
+        }
+
+        self.context.config = new_config;
+        self.capture_hotkey = candidate;
+        self.pin_hotkey = candidate_pin;
+        self.refresh_hotkey_ui();
+        self.close_settings_view();
+        let autostart_text = if autostart_target {
+            "已开启"
+        } else {
+            "已关闭"
+        };
+        let hide_ui_text = if hide_ui_target {
+            "已开启"
+        } else {
+            "已关闭"
+        };
+        let pin_text = candidate_pin
+            .map(|binding| binding.to_string())
+            .unwrap_or_else(|| "未设置".to_owned());
+        self.set_status(&format!(
+            "设置已保存：截图热键 {candidate}，贴图热键 {pin_text}，开机自启{autostart_text}，截图前自动隐藏窗口{hide_ui_text}。"
+        ));
+        log::info!("settings saved");
+    }
+
+    fn rollback_hotkeys(
+        &mut self,
+        old_hotkey: HotkeyBinding,
+        old_registered: bool,
+        old_pin: Option<HotkeyBinding>,
+        old_pin_registered: bool,
+    ) {
+        let Some(handle) = self.main_handle else {
+            self.hotkey_registered = false;
+            self.pin_hotkey_registered = false;
+            return;
+        };
+        if self.hotkey_registered {
+            if let Err(error) = hotkey::unregister(handle, HOTKEY_CAPTURE) {
+                log::warn!("failed to unregister candidate hotkey during rollback: {error}");
+            }
+            self.hotkey_registered = false;
+        }
+        if self.pin_hotkey_registered {
+            if let Err(error) = hotkey::unregister(handle, HOTKEY_PIN) {
+                log::warn!("failed to unregister candidate pin hotkey during rollback: {error}");
+            }
+            self.pin_hotkey_registered = false;
+        }
+        if old_registered {
+            match old_hotkey.register(handle, HOTKEY_CAPTURE) {
+                Ok(()) => self.hotkey_registered = true,
+                Err(error) => {
+                    self.hotkey_registered = false;
+                    log::warn!("failed to restore old hotkey: {error}");
+                }
+            }
+        }
+        if old_pin_registered {
+            if let Some(pin) = old_pin {
+                match pin.register(handle, HOTKEY_PIN) {
+                    Ok(()) => self.pin_hotkey_registered = true,
+                    Err(error) => {
+                        self.pin_hotkey_registered = false;
+                        log::warn!("failed to restore old pin hotkey: {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn cancel_settings(&mut self) {
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.recording)
+        {
+            self.cancel_recording("已取消录制。");
+        }
+        self.close_settings_view();
+        self.set_status("设置已取消。");
+        log::info!("settings canceled");
+    }
+
+    fn close_settings_view(&mut self) {
+        self.settings = None;
+        self.active_tab = MainTab::Home;
+        self.main_hovered = None;
+        self.main_pressed = None;
+        self.main_focused = None;
+        self.invalidate_main();
+    }
+
+    fn set_settings_status(&mut self, message: &str) {
+        log::warn!("settings: {message}");
+        let changed = if let Some(settings) = self.settings.as_mut() {
+            settings.status = message.to_owned();
+            settings.status_tone = status_tone_for_text(message);
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.invalidate_main();
+        }
+    }
+
+    fn notify_tray(&self, title: &str, message: &str) {
+        if let Some(tray) = self.tray.as_ref() {
+            if let Err(error) = tray.notify(title, message) {
+                log::warn!("failed to show tray notification: {error}");
+            }
+        }
+    }
+
+    fn refresh_hotkey_ui(&mut self) {
+        let capture = self.capture_hotkey.to_string();
+        let pin = self.pin_hotkey.map(|binding| binding.to_string());
+        self.invalidate_main();
+        if let Some(tray) = self.tray.as_mut() {
+            if let Err(error) = tray.set_tooltip(&tray_tooltip(&capture, pin.as_deref())) {
+                log::warn!("failed to update tray tooltip: {error}");
+            }
+        }
+    }
+
+    fn on_pin_hotkey(&mut self) {
+        match pin_hotkey_action(self.phase, self.editing_gesture_in_progress()) {
+            PinHotkeyAction::Ignore => {}
+            PinHotkeyAction::PinCapture => {
+                self.clear_style_panel();
+                self.pin_capture(true);
+            }
+            PinHotkeyAction::PinClipboard => self.try_pin_from_clipboard(),
+        }
+    }
+
+    fn try_pin_from_clipboard(&mut self) {
+        if self.exiting
+            || self.phase != Phase::Idle
+            || self
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.recording)
+            || self.pending_pin_clipboard.is_some()
+        {
+            return;
+        }
+        let Some(main_handle) = self.main_handle else {
+            return;
+        };
+        if let Some(copy) = self.pending_pin_copy.as_mut() {
+            if clipboard::sequence_number() == copy.sequence {
+                copy.pending_clipboard_pin = true;
+                self.set_status("正在准备剪贴板图片…");
+                return;
+            }
+        }
+        let image = match clipboard::read_image(main_handle) {
+            Ok(Some(image)) => image,
+            Ok(None) => {
+                log::info!("pin clipboard requested but clipboard has no image");
+                self.notify_tray("Dimple 贴图", "剪贴板中没有图片。");
+                self.set_status("剪贴板中没有图片。");
+                return;
+            }
+            Err(error) => {
+                self.pin_operation_failed(&format!("读取剪贴板图片失败：{error}"));
+                return;
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.pending_pin_clipboard = Some(receiver);
+        thread::spawn(move || {
+            let result = (|| -> Result<Bitmap, String> {
+                let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+                match image {
+                    ClipboardImageData::Png(bytes) => {
+                        decode_png_scaled(&bytes, 0).map_err(|error| error.to_string())
+                    }
+                    ClipboardImageData::Dib(bytes) => {
+                        decode_dib(&bytes).map_err(|error| error.to_string())
+                    }
+                }
+            })();
+            if sender.send(result).is_ok() {
+                if let Err(error) = main_handle.post_app_message(MSG_PIN_CLIPBOARD_READY, 0, 0) {
+                    log::warn!("failed to wake UI after clipboard image decode: {error}");
+                }
+            }
+        });
+    }
+
+    fn on_pin_clipboard_ready(&mut self) {
+        let Some(receiver) = self.pending_pin_clipboard.take() else {
+            return;
+        };
+        let image = match receiver.try_recv() {
+            Ok(Ok(bitmap)) => bitmap,
+            Ok(Err(error)) => {
+                self.pin_operation_failed(&format!("无法读取剪贴板图片：{error}"));
+                return;
+            }
+            Err(TryRecvError::Empty) => {
+                self.pin_operation_failed("无法读取剪贴板图片：结果尚未返回，请重试。");
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.pin_operation_failed("无法读取剪贴板图片：工作线程提前结束，请重试。");
+                return;
+            }
+        };
+        if let Err(error) = self.create_pin_from_clipboard(image) {
+            self.pin_operation_failed(&format!("无法创建贴图：{error}"));
+        }
+    }
+
+    fn create_pin_from_clipboard(&mut self, source: Bitmap) -> Result<(), String> {
+        let source = Arc::new(source);
+        let monitors = enumerate_monitors().unwrap_or_default();
+        let cursor = cursor_position().ok();
+        let monitor = cursor
+            .and_then(|point| pin_monitor_at(point, &monitors))
+            .or_else(|| monitors.iter().find(|monitor| monitor.is_primary))
+            .or_else(|| monitors.first());
+        let (work_area, dpi) = match monitor {
+            Some(monitor) => (monitor.work_area, monitor.dpi.max(96)),
+            None => (RectI::from_xywh(0, 0, 1920, 1080), 96),
+        };
+        let zoom = pin_auto_fit_zoom(&source, work_area);
+        let (width, height) = pin_display_dimensions(&source, zoom)?;
+        let display_size = SizeU::new(width, height);
+        let offset = scale_dip(PIN_PLACEMENT_OFFSET_DIP, dpi);
+        let base = cursor.unwrap_or(PointI::new(work_area.left, work_area.top));
+        let raw_position =
+            PointI::new(base.x.saturating_add(offset), base.y.saturating_add(offset));
+        let position = clamp_pin_position(raw_position, display_size, work_area);
+        let outcome = self.create_pin(source, zoom, position)?;
+        match outcome {
+            PinCreateOutcome::Created(id) => {
+                log::info!("pin created from clipboard (id {id}, zoom {zoom}%)");
+            }
+            PinCreateOutcome::AlreadyExists(id) => {
+                log::info!("clipboard image already pinned (id {id})");
+                let message = "该图片已在贴图中。";
+                self.notify_tray("Dimple 贴图", message);
+                self.set_status(message);
+            }
+        }
+        Ok(())
+    }
+
+    fn create_pin(
+        &mut self,
+        source: Arc<Bitmap>,
+        zoom_percent: i32,
+        position: PointI,
+    ) -> Result<PinCreateOutcome, String> {
+        if self.exiting {
+            return Err("程序正在退出".to_owned());
+        }
+        if let Some(id) =
+            find_pin_with_source(self.pins.iter().map(|pin| (pin.id, &pin.source)), &source)
+        {
+            return Ok(PinCreateOutcome::AlreadyExists(id));
+        }
+        let zoom = zoom_percent.clamp(PIN_ZOOM_MIN, PIN_ZOOM_MAX);
+        let (width, height) = pin_display_dimensions(&source, zoom)?;
+        let monitors = enumerate_monitors().unwrap_or_default();
+        let monitor = pin_monitor_at(position, &monitors)
+            .or_else(|| monitors.iter().find(|monitor| monitor.is_primary))
+            .or_else(|| monitors.first());
+        let dpi = monitor.map(|monitor| monitor.dpi.max(96)).unwrap_or(96);
+        let padding = pin_shadow_padding(dpi);
+        let scaled = if width == source.width() && height == source.height() {
+            source.as_ref().clone()
+        } else {
+            scale_bitmap(source.as_ref(), width, height)
+                .map_err(|error| format!("无法缩放贴图：{error}"))?
+        };
+        let (frame, padding) =
+            pin::render_pin_frame(&scaled, padding).map_err(|error| error.to_string())?;
+        let display_size = SizeU::new(width, height);
+        let frame_pos = PointI::new(
+            position.x.saturating_sub(padding),
+            position.y.saturating_sub(padding),
+        );
+        let id = self.next_pin_id;
+        self.next_pin_id = self.next_pin_id.wrapping_add(1).max(1);
+        let weak = self.this.clone();
+        let window = Window::create(
+            &WindowConfig {
+                title: "Dimple 贴图",
+                bounds: pin_frame_bounds(position, display_size, padding),
+                kind: WindowKind::Pin,
+                visible: false,
+            },
+            move |event| {
+                if let Some(app) = weak.upgrade() {
+                    let effects = {
+                        let mut state = app.borrow_mut();
+                        state.on_pin_event(id, event);
+                        state.take_effects()
+                    };
+                    for effect in effects {
+                        run_effect(&app, effect);
+                    }
+                }
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let handle = window.handle();
+        update_layered_window(handle, &frame, frame_pos).map_err(|error| error.to_string())?;
+        handle.show_inactive();
+        self.pins.push(PinState {
+            id,
+            _window: window,
+            handle,
+            source,
+            zoom_percent: zoom,
+            display_size,
+            position,
+            dpi,
+            shadow_padding: padding,
+            drag: None,
+        });
+        log::info!("pin created (id {id}, zoom {zoom}%, dpi {dpi})");
+        Ok(PinCreateOutcome::Created(id))
+    }
+
+    fn close_pin(&mut self, pin_id: u64) {
+        let before = self.pins.len();
+        self.pins.retain(|pin| pin.id != pin_id);
+        if self.pins.len() != before {
+            log::info!("pin closed (id {pin_id})");
+        }
+    }
+
+    fn on_pin_event(&mut self, pin_id: u64, event: WindowEvent) {
+        if self.exiting {
+            return;
+        }
+        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+            return;
+        };
+        match event.kind {
+            WindowEventKind::MouseDown { .. } => {
+                let cursor = cursor_position().ok();
+                let pin = &mut self.pins[index];
+                let _ = pin.handle.activate();
+                let _ = pin.handle.focus();
+                pin.drag = cursor.map(|cursor| PinDrag {
+                    cursor_origin: cursor,
+                    position_origin: pin.position,
+                });
+            }
+            WindowEventKind::MouseMove { .. } => {
+                let Some(cursor) = cursor_position().ok() else {
+                    return;
+                };
+                let pin = &mut self.pins[index];
+                let Some(drag) = pin.drag else {
+                    return;
+                };
+                let new_position = PointI::new(
+                    drag.position_origin
+                        .x
+                        .saturating_add(cursor.x.saturating_sub(drag.cursor_origin.x)),
+                    drag.position_origin
+                        .y
+                        .saturating_add(cursor.y.saturating_sub(drag.cursor_origin.y)),
+                );
+                pin.position = new_position;
+                let bounds = pin_frame_bounds(new_position, pin.display_size, pin.shadow_padding);
+                let _ = pin.handle.move_to(bounds);
+            }
+            WindowEventKind::MouseUp { .. } => {
+                self.pins[index].drag = None;
+            }
+            WindowEventKind::MouseDoubleClick { .. } => self.close_pin(pin_id),
+            WindowEventKind::MouseRightUp { .. } => {
+                let pin = &self.pins[index];
+                self.effects.push(Effect::PinMenu {
+                    pin_id,
+                    owner: pin.handle,
+                    allow_reset: pin.zoom_percent != PIN_DEFAULT_ZOOM,
+                });
+            }
+            WindowEventKind::MouseWheel { delta, modifiers } => {
+                if !modifiers.control || delta == 0 {
+                    return;
+                }
+                let pin = &self.pins[index];
+                if !pin.handle.is_foreground() {
+                    return;
+                }
+                let steps = delta / 120;
+                if steps == 0 {
+                    return;
+                }
+                let zoom = pin
+                    .zoom_percent
+                    .saturating_add(steps.saturating_mul(PIN_ZOOM_STEP))
+                    .clamp(PIN_ZOOM_MIN, PIN_ZOOM_MAX);
+                if zoom != pin.zoom_percent {
+                    if let Err(error) = self.set_pin_zoom(pin_id, zoom) {
+                        self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
+                    }
+                }
+            }
+            WindowEventKind::Close => self.close_pin(pin_id),
+            WindowEventKind::DisplayChanged => self.refresh_pins_after_display_change(),
+            WindowEventKind::DpiChanged { dpi } => {
+                self.refresh_pin_geometry(pin_id, Some(dpi));
+            }
+            _ => {}
+        }
+    }
+
+    fn set_pin_zoom(&mut self, pin_id: u64, zoom_percent: i32) -> Result<(), String> {
+        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+            return Err("贴图已不存在".to_owned());
+        };
+        let zoom = zoom_percent.clamp(PIN_ZOOM_MIN, PIN_ZOOM_MAX);
+        let (source, current_zoom, position, padding) = {
+            let pin = &self.pins[index];
+            (
+                Arc::clone(&pin.source),
+                pin.zoom_percent,
+                pin.position,
+                pin.shadow_padding,
+            )
+        };
+        if zoom == current_zoom {
+            return Ok(());
+        }
+        let (width, height) = pin_display_dimensions(&source, zoom)?;
+        let display_size = SizeU::new(width, height);
+        let scaled = if width == source.width() && height == source.height() {
+            source.as_ref().clone()
+        } else {
+            scale_bitmap(source.as_ref(), width, height)
+                .map_err(|error| format!("无法缩放贴图：{error}"))?
+        };
+        let (frame, padding) =
+            pin::render_pin_frame(&scaled, padding).map_err(|error| error.to_string())?;
+        let monitors = enumerate_monitors().unwrap_or_default();
+        let new_position = nearest_pin_work_area(position, display_size, &monitors)
+            .map(|work_area| clamp_pin_position(position, display_size, work_area))
+            .unwrap_or(position);
+        let frame_pos = PointI::new(
+            new_position.x.saturating_sub(padding),
+            new_position.y.saturating_sub(padding),
+        );
+        let handle = self.pins[index].handle;
+        update_layered_window(handle, &frame, frame_pos).map_err(|error| error.to_string())?;
+        let pin = &mut self.pins[index];
+        pin.zoom_percent = zoom;
+        pin.display_size = display_size;
+        pin.shadow_padding = padding;
+        pin.position = new_position;
+        Ok(())
+    }
+
+    fn refresh_pins_after_display_change(&mut self) {
+        let ids: Vec<u64> = self.pins.iter().map(|pin| pin.id).collect();
+        for id in ids {
+            self.refresh_pin_geometry(id, None);
+        }
+    }
+
+    fn refresh_pin_geometry(&mut self, pin_id: u64, dpi_override: Option<u32>) {
+        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+            return;
+        };
+        let monitors = enumerate_monitors().unwrap_or_default();
+        let dpi = dpi_override
+            .map(|dpi| dpi.max(96))
+            .unwrap_or_else(|| self.pins[index].handle.dpi().max(96));
+        let current_padding = self.pins[index].shadow_padding;
+        let new_padding = pin_shadow_padding(dpi);
+        let position = self.pins[index].position;
+        let display_size = self.pins[index].display_size;
+        let new_position = nearest_pin_work_area(position, display_size, &monitors)
+            .map(|work_area| clamp_pin_position(position, display_size, work_area))
+            .unwrap_or(position);
+        if new_padding == current_padding {
+            let pin = &mut self.pins[index];
+            pin.dpi = dpi;
+            pin.position = new_position;
+            pin.drag = None;
+            let _ = pin.handle.move_to(pin_frame_bounds(
+                new_position,
+                pin.display_size,
+                pin.shadow_padding,
+            ));
+            return;
+        }
+        let source = Arc::clone(&self.pins[index].source);
+        let zoom = self.pins[index].zoom_percent;
+        let (width, height) = match pin_display_dimensions(&source, zoom) {
+            Ok(dimensions) => dimensions,
+            Err(error) => {
+                log::warn!("pin geometry refresh failed: {error}");
+                return;
+            }
+        };
+        let scaled = if width == source.width() && height == source.height() {
+            source.as_ref().clone()
+        } else {
+            match scale_bitmap(source.as_ref(), width, height) {
+                Ok(bitmap) => bitmap,
+                Err(error) => {
+                    log::warn!("pin geometry refresh failed to scale: {error}");
+                    return;
+                }
+            }
+        };
+        let (frame, padding) = match pin::render_pin_frame(&scaled, new_padding) {
+            Ok(frame) => frame,
+            Err(error) => {
+                log::warn!("pin geometry refresh failed to render frame: {error}");
+                return;
+            }
+        };
+        let frame_pos = PointI::new(
+            new_position.x.saturating_sub(padding),
+            new_position.y.saturating_sub(padding),
+        );
+        let handle = self.pins[index].handle;
+        if let Err(error) = update_layered_window(handle, &frame, frame_pos) {
+            log::warn!("pin geometry refresh failed to update layered window: {error}");
+            let _ = handle.move_to(pin_frame_bounds(
+                new_position,
+                display_size,
+                current_padding,
+            ));
+            return;
+        }
+        let pin = &mut self.pins[index];
+        pin.dpi = dpi;
+        pin.position = new_position;
+        pin.display_size = SizeU::new(width, height);
+        pin.shadow_padding = padding;
+        pin.drag = None;
+    }
+
+    fn pin_capture(&mut self, copy_to_clipboard: bool) {
+        if self.phase != Phase::Editing || self.exiting {
+            return;
+        }
+        let position = {
+            let Some(capture) = self.capture.as_ref() else {
+                return;
+            };
+            let Some(selection) = capture.selection else {
+                return;
+            };
+            let Some(active) = capture.active_monitor else {
+                return;
+            };
+            let Some(slot) = capture.slots.get(active) else {
+                return;
+            };
+            PointI::new(
+                selection.left.saturating_add(slot.bounds.left),
+                selection.top.saturating_add(slot.bounds.top),
+            )
+        };
+        let image = match self.final_image() {
+            Ok(image) => image,
+            Err(error) => {
+                log::warn!("cannot rasterize final image for pin: {error}");
+                self.show_capture_hint("无法生成最终图片，请重试。".to_owned());
+                return;
+            }
+        };
+        match self.create_pin(Arc::new(image), PIN_DEFAULT_ZOOM, position) {
+            Ok(outcome) => {
+                let hotkey = self.capture_hotkey.to_string();
+                let message = match outcome {
+                    PinCreateOutcome::Created(_) => {
+                        format!("已创建贴图。按 {hotkey} 可再次截图。")
+                    }
+                    PinCreateOutcome::AlreadyExists(_) => {
+                        format!("该图片已在贴图中。按 {hotkey} 可再次截图。")
+                    }
+                };
+                if copy_to_clipboard {
+                    self.begin_pin_copy(outcome.pin_id());
+                }
+                self.finish_capture(&message);
+            }
+            Err(error) => {
+                log::warn!("pin capture creation failed: {error}");
+                self.show_capture_hint(format!("无法创建贴图：{error}。按 Ctrl+T 重试。"));
+                self.show_toolbar();
+            }
+        }
+    }
+
+    fn begin_pin_copy(&mut self, pin_id: u64) {
+        if self.exiting || self.pending_pin_copy.is_some() {
+            return;
+        }
+        let Some(source) = self
+            .pins
+            .iter()
+            .find(|pin| pin.id == pin_id)
+            .map(|pin| Arc::clone(&pin.source))
+        else {
+            return;
+        };
+        let Some(main_handle) = self.main_handle else {
+            self.pin_operation_failed("主窗口不可用，无法复制贴图。");
+            return;
+        };
+        let sequence = clipboard::sequence_number();
+        let (sender, receiver) = mpsc::channel();
+        self.pending_pin_copy = Some(PinCopyState {
+            receiver,
+            sequence,
+            pending_clipboard_pin: false,
+        });
+        thread::spawn(move || {
+            let result = (|| -> Result<CopyPayload, String> {
+                let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+                let dib =
+                    clipboard::dibv5_bytes(source.as_ref()).map_err(|error| error.to_string())?;
+                let png = encode_png(source.as_ref()).map_err(|error| error.to_string())?;
+                Ok(CopyPayload { dib, png })
+            })();
+            if sender.send(result).is_ok() {
+                if let Err(error) = main_handle.post_app_message(MSG_PIN_COPY_READY, 0, 0) {
+                    log::warn!("failed to wake UI after pin copy encoding: {error}");
+                }
+            }
+        });
+    }
+
+    fn on_pin_copy_ready(&mut self) {
+        let Some(state) = self.pending_pin_copy.take() else {
+            return;
+        };
+        let pending_clipboard_pin = state.pending_clipboard_pin;
+        let payload = match state.receiver.try_recv() {
+            Ok(Ok(payload)) => payload,
+            Ok(Err(error)) => {
+                self.pin_operation_failed(&format!("复制贴图失败：{error}"));
+                return;
+            }
+            Err(TryRecvError::Empty) => {
+                self.pin_operation_failed("复制贴图失败：结果尚未返回，请重试。");
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.pin_operation_failed("复制贴图失败：工作线程提前结束，请重试。");
+                return;
+            }
+        };
+        if clipboard::sequence_number() != state.sequence {
+            self.pin_operation_failed("剪贴板已变化，未覆盖；请重试复制贴图。");
+            return;
+        }
+        let Some(main_handle) = self.main_handle else {
+            self.pin_operation_failed("主窗口不可用，无法复制贴图。");
+            return;
+        };
+        if let Err(error) = clipboard::publish_image(main_handle, &payload.dib, &payload.png) {
+            self.pin_operation_failed(&format!("写入剪贴板失败：{error}"));
+            return;
+        }
+        self.set_status("已复制贴图到剪贴板。");
+        log::info!("pin image copied to clipboard");
+        if pending_clipboard_pin {
+            self.try_pin_from_clipboard();
+        }
+    }
+
+    fn queue_pin_save_dialog(&mut self, pin_id: u64, owner: WindowHandle) {
+        if self.exiting || !self.pins.iter().any(|pin| pin.id == pin_id) {
+            return;
+        }
+        self.effects.push(Effect::PinSaveDialog { pin_id, owner });
+    }
+
+    fn start_pin_save(&mut self, pin_id: u64, path: PathBuf) {
+        if self.exiting || self.pending_pin_save.is_some() {
+            return;
+        }
+        let destination = match normalize_png_destination(path) {
+            Ok(destination) => destination,
+            Err(summary) => {
+                self.pin_operation_failed(&format!("保存贴图失败：{summary}"));
+                return;
+            }
+        };
+        let Some(source) = self
+            .pins
+            .iter()
+            .find(|pin| pin.id == pin_id)
+            .map(|pin| Arc::clone(&pin.source))
+        else {
+            return;
+        };
+        let Some(main_handle) = self.main_handle else {
+            self.pin_operation_failed("保存贴图失败：主窗口不可用。");
+            return;
+        };
+        let worker_destination = destination.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.pending_pin_save = Some(PendingPinSave {
+            receiver,
+            destination,
+        });
+        thread::spawn(move || {
+            let result = save_image_to_temp(source.as_ref(), &worker_destination);
+            let temporary = result.as_ref().ok().cloned();
+            if sender.send(result).is_ok() {
+                if let Err(error) = main_handle.post_app_message(MSG_PIN_SAVE_READY, 0, 0) {
+                    log::warn!("failed to wake UI after saving pin image: {error}");
+                }
+            } else if let Some(temporary) = temporary {
+                let _ = fs::remove_file(temporary);
+            }
+        });
+    }
+
+    fn on_pin_save_ready(&mut self) {
+        let Some(saving) = self.pending_pin_save.take() else {
+            return;
+        };
+        let PendingPinSave {
+            receiver,
+            destination,
+        } = saving;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => Err(SaveFailure::new(
+                "保存结果尚未返回",
+                "pin save worker posted a completion message before its channel send",
+            )),
+            Err(TryRecvError::Disconnected) => Err(SaveFailure::new(
+                "保存任务提前终止",
+                "pin save worker disconnected before sending a result",
+            )),
+        };
+        match result {
+            Ok(temporary) => {
+                if let Err(error) = fs::rename(&temporary, &destination) {
+                    let _ = fs::remove_file(&temporary);
+                    let summary = io_error_summary(&error);
+                    self.pin_operation_failed(&format!("保存贴图失败：{summary}"));
+                    return;
+                }
+                self.last_save_dir = destination.parent().map(Path::to_path_buf);
+                let file_name = destination
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| destination.display().to_string());
+                self.set_status(&format!("已保存贴图 {file_name}。"));
+                log::info!("pin image saved");
+            }
+            Err(failure) => {
+                self.pin_operation_failed(&format!("保存贴图失败：{}", failure.summary));
+            }
+        }
+    }
+
+    fn pin_operation_failed(&mut self, message: &str) {
+        log::warn!("{message}");
+        self.notify_tray("Dimple 贴图", message);
+        self.set_status(message);
+    }
+
+    fn show_primary_window(&mut self) {
+        self.show_main();
+    }
+}
+
+fn tab_of(control: Option<MainControl>) -> Option<MainTab> {
+    match control {
+        Some(MainControl::Tab(tab)) => Some(tab),
+        _ => None,
+    }
+}
+
+fn home_action_of(control: Option<MainControl>) -> Option<MainAction> {
+    match control {
+        Some(MainControl::Home(action)) => Some(action),
+        _ => None,
+    }
+}
+
+fn window_action_of(control: Option<MainControl>) -> Option<WindowAction> {
+    match control {
+        Some(MainControl::Window(action)) => Some(action),
+        _ => None,
+    }
+}
+
+fn hotkey_control_of(control: Option<MainControl>) -> Option<HotkeyControl> {
+    match control {
+        Some(MainControl::Hotkey(control)) => Some(control),
+        _ => None,
+    }
+}
+
+fn setting_control_of(control: Option<MainControl>) -> Option<SettingsControl> {
+    match control {
+        Some(MainControl::Setting(control)) => Some(control),
+        _ => None,
+    }
+}
+
+fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
+    match effect {
+        Effect::TrayMenu { anchor } => {
+            let prepared = {
+                let state = app.borrow();
+                if state.exiting || state.phase != Phase::Idle {
+                    None
+                } else {
+                    state
+                        .tray_menu_host
+                        .as_ref()
+                        .map(Window::handle)
+                        .or(state.main_handle)
+                        .map(|owner| {
+                            (
+                                owner,
+                                state.capture_hotkey.to_string(),
+                                state.pin_hotkey.map(|binding| binding.to_string()),
+                            )
+                        })
+                }
+            };
+            let Some((owner, hotkey, pin_hotkey)) = prepared else {
+                return;
+            };
+            match tray::show_menu(owner, anchor, &hotkey, pin_hotkey.as_deref()) {
+                Ok(Some(choice)) => {
+                    let effects = {
+                        let mut state = app.borrow_mut();
+                        state.apply_tray_menu_choice(choice);
+                        state.take_effects()
+                    };
+                    for effect in effects {
+                        run_effect(app, effect);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => log::warn!("tray menu failed: {error}"),
+            }
+        }
+        Effect::SaveDialog { owner } => {
+            let (initial_directory, initial_file_name) = {
+                let mut state = app.borrow_mut();
+                state.hide_toolbar();
+                let directory = state
+                    .last_save_dir
+                    .clone()
+                    .filter(|path| path.is_dir())
+                    .or_else(|| pictures_dir().ok());
+                (directory, format!("Dimple_{}.png", local_file_timestamp()))
+            };
+
+            if owner.is_valid() {
+                let _ = owner.activate();
+                let _ = owner.focus();
+            }
+            let result = filedialog::save_png_dialog(
+                owner,
+                initial_directory.as_deref(),
+                &initial_file_name,
+            );
+            discard_pending_events();
+            if owner.is_valid() {
+                let _ = owner.focus();
+            }
+
+            let mut state = app.borrow_mut();
+            match result {
+                Ok(Some(path)) => state.start_save(path),
+                Ok(None) => {
+                    state.refresh_selection_hint();
+                    state.show_toolbar();
+                }
+                Err(error) => {
+                    log::warn!("save dialog failed: {error}");
+                    state.show_capture_hint("无法打开保存对话框；按 Ctrl+S 重试。".to_owned());
+                    state.show_toolbar();
+                }
+            }
+        }
+        Effect::PinMenu {
+            pin_id,
+            owner,
+            allow_reset,
+        } => {
+            let exists = {
+                let state = app.borrow();
+                !state.exiting && state.pins.iter().any(|pin| pin.id == pin_id)
+            };
+            if !exists {
+                return;
+            }
+            match pin::show_pin_menu(owner, allow_reset) {
+                Ok(Some(choice)) => {
+                    let effects = {
+                        let mut state = app.borrow_mut();
+                        if state.exiting {
+                            Vec::new()
+                        } else {
+                            match choice {
+                                pin::PinMenuChoice::Copy => {
+                                    state.begin_pin_copy(pin_id);
+                                    Vec::new()
+                                }
+                                pin::PinMenuChoice::SaveAs => {
+                                    state.queue_pin_save_dialog(pin_id, owner);
+                                    state.take_effects()
+                                }
+                                pin::PinMenuChoice::ResetZoom => {
+                                    if let Err(error) = state.set_pin_zoom(pin_id, PIN_DEFAULT_ZOOM)
+                                    {
+                                        state.pin_operation_failed(&format!(
+                                            "无法重置贴图缩放：{error}"
+                                        ));
+                                    }
+                                    Vec::new()
+                                }
+                                pin::PinMenuChoice::Close => {
+                                    state.close_pin(pin_id);
+                                    Vec::new()
+                                }
+                            }
+                        }
+                    };
+                    for effect in effects {
+                        run_effect(app, effect);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => log::warn!("pin menu failed: {error}"),
+            }
+        }
+        Effect::PinSaveDialog { pin_id, owner } => {
+            let prepared = {
+                let state = app.borrow();
+                if state.exiting {
+                    None
+                } else {
+                    state.pins.iter().find(|pin| pin.id == pin_id).map(|_| {
+                        let directory = state
+                            .last_save_dir
+                            .clone()
+                            .filter(|path| path.is_dir())
+                            .or_else(|| pictures_dir().ok());
+                        (directory, format!("Dimple_{}.png", local_file_timestamp()))
+                    })
+                }
+            };
+            let Some((initial_directory, initial_file_name)) = prepared else {
+                return;
+            };
+            if owner.is_valid() {
+                let _ = owner.activate();
+                let _ = owner.focus();
+            }
+            let result = filedialog::save_png_dialog(
+                owner,
+                initial_directory.as_deref(),
+                &initial_file_name,
+            );
+            discard_pending_events();
+            if owner.is_valid() {
+                let _ = owner.focus();
+            }
+            let mut state = app.borrow_mut();
+            match result {
+                Ok(Some(path)) => state.start_pin_save(pin_id, path),
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!("pin save dialog failed: {error}");
+                    state.pin_operation_failed("无法打开保存对话框；请重试。");
+                }
+            }
+        }
+    }
+}
+
+fn save_image_to_temp(image: &Bitmap, destination: &Path) -> SaveResult {
+    let _com = ComApartment::initialize().map_err(|error| {
+        SaveFailure::new(
+            "PNG 编码不可用",
+            format!("save worker COM initialization failed: {error}"),
+        )
+    })?;
+    let png = encode_png(image)
+        .map_err(|error| SaveFailure::new("PNG 编码失败", format!("PNG encode failed: {error}")))?;
+    let temporary = temp_save_path(destination);
+    if let Err(error) = fs::write(&temporary, &png) {
+        let _ = fs::remove_file(&temporary);
+        return Err(SaveFailure::new(
+            io_error_summary(&error),
+            format!("failed to write {}: {error}", temporary.display()),
+        ));
+    }
+    Ok(temporary)
+}
+
+fn temp_save_path(destination: &Path) -> PathBuf {
+    let mut name = destination.as_os_str().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    PathBuf::from(name)
+}
+
+fn io_error_summary(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => "没有写入权限",
+        std::io::ErrorKind::NotFound => "目标文件夹不存在",
+        std::io::ErrorKind::AlreadyExists => "目标文件已存在",
+        std::io::ErrorKind::InvalidInput => "保存路径无效",
+        _ => "无法写入文件",
+    }
+}
+
+fn normalize_png_destination(path: PathBuf) -> Result<PathBuf, &'static str> {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) if extension.eq_ignore_ascii_case("png") => return Ok(path),
+        Some(_) => return Err("仅支持保存为 .png 文件"),
+        None => {}
+    }
+
+    let Some(file_name) = path.file_name() else {
+        return Err("保存路径无效");
+    };
+    let mut name = file_name.to_os_string();
+    name.push(".png");
+    let mut path = path;
+    path.set_file_name(name);
+    Ok(path)
+}
+
+fn annotation_style(tool: AnnotationTool, color: u32, width_dip: i32, dpi: u32) -> AnnotationStyle {
+    let base_width = scale_dip(width_dip.max(1), dpi).max(1);
+    match tool {
+        AnnotationTool::Highlighter => AnnotationStyle::new(
+            (color & 0x00FF_FFFF) | (HIGHLIGHTER_ALPHA << 24),
+            scale_dip(width_dip.max(1).saturating_mul(4), dpi).max(1),
+        ),
+        _ => AnnotationStyle::new(color, base_width),
+    }
+}
+
+fn opaque_annotation_color(color: u32) -> u32 {
+    (color & 0x00FF_FFFF) | 0xFF00_0000
+}
+
+fn style_width_dip_from_stroke(tool: AnnotationTool, stroke_width: i32, dpi: u32) -> i32 {
+    let dpi = i64::from(dpi.max(96));
+    let multiplier = if tool == AnnotationTool::Highlighter {
+        4
+    } else {
+        1
+    };
+    let denominator = dpi * multiplier;
+    let numerator = i64::from(stroke_width.max(1)) * 96;
+    let width_dip = ((numerator + denominator / 2) / denominator).clamp(
+        i64::from(ANNOTATION_STROKE_WIDTH_MIN_DIP),
+        i64::from(ANNOTATION_STROKE_WIDTH_MAX_DIP),
+    );
+    width_dip as i32
+}
+
+fn mosaic_block_size(dpi: u32) -> i32 {
+    scale_dip(MOSAIC_BLOCK_DIP, dpi).max(2)
+}
+
+fn scale_dip(value: i32, dpi: u32) -> i32 {
+    let scaled = i64::from(value) * i64::from(dpi.max(96)) + 48;
+    i32::try_from(scaled / 96).unwrap_or(i32::MAX)
+}
+
+fn clamp_point(point: PointI, bounds: RectI) -> PointI {
+    let max_x = (bounds.right.saturating_sub(1)).max(bounds.left);
+    let max_y = (bounds.bottom.saturating_sub(1)).max(bounds.top);
+    PointI::new(
+        point.x.clamp(bounds.left, max_x),
+        point.y.clamp(bounds.top, max_y),
+    )
+}
+
+fn update_draft_shape(
+    draft: &mut Annotation,
+    anchor: PointI,
+    point: PointI,
+    bounds: RectI,
+    mosaic_source: Option<&Bitmap>,
+    constrain: bool,
+    line_angle_lock: &mut Option<(f32, f32)>,
+) {
+    if !constrain {
+        *line_angle_lock = None;
+    }
+    match &mut draft.shape {
+        AnnotationShape::Rectangle { bounds: rect } | AnnotationShape::Ellipse { bounds: rect } => {
+            let end = if constrain {
+                square_endpoint(anchor, point, bounds)
+            } else {
+                point
+            };
+            if let Some(updated) = RectI::from_inclusive_points(anchor, end, bounds) {
+                *rect = updated;
+            }
+        }
+        AnnotationShape::Line { end, .. } | AnnotationShape::Arrow { end, .. } => {
+            let previous = *end;
+            *end = if constrain {
+                locked_line_endpoint(anchor, previous, point, bounds, line_angle_lock)
+            } else {
+                point
+            };
+        }
+        AnnotationShape::Pen { points } | AnnotationShape::Highlight { points } => {
+            if constrain {
+                points.clear();
+                points.push(anchor);
+                if point != anchor {
+                    points.push(point);
+                }
+            } else if points.last() != Some(&point) {
+                points.push(point);
+            }
+        }
+        AnnotationShape::Mosaic {
+            bounds: rect,
+            block_size,
+            blocks,
+        } => {
+            if let Some(updated) = RectI::from_inclusive_points(anchor, point, bounds) {
+                *rect = updated;
+                if let Some(source) = mosaic_source {
+                    *blocks = sample_mosaic_blocks(source, updated, *block_size);
+                }
+            }
+        }
+    }
+}
+
+fn square_endpoint(anchor: PointI, point: PointI, bounds: RectI) -> PointI {
+    let dx = point.x.saturating_sub(anchor.x);
+    let dy = point.y.saturating_sub(anchor.y);
+    let side = dx.saturating_abs().max(dy.saturating_abs());
+    let max_x = bounds.right.saturating_sub(1).max(bounds.left);
+    let max_y = bounds.bottom.saturating_sub(1).max(bounds.top);
+    let horizontal: i32 = if dx < 0 {
+        -1
+    } else if dx > 0 {
+        1
+    } else {
+        let right_room = max_x.saturating_sub(anchor.x);
+        let left_room = anchor.x.saturating_sub(bounds.left);
+        if right_room >= left_room && right_room > 0 {
+            1
+        } else if left_room > 0 {
+            -1
+        } else {
+            1
+        }
+    };
+    let vertical: i32 = if dy < 0 {
+        -1
+    } else if dy > 0 {
+        1
+    } else {
+        let down_room = max_y.saturating_sub(anchor.y);
+        let up_room = anchor.y.saturating_sub(bounds.top);
+        if down_room >= up_room && down_room > 0 {
+            1
+        } else if up_room > 0 {
+            -1
+        } else {
+            1
+        }
+    };
+    let available_x = if horizontal > 0 {
+        max_x.saturating_sub(anchor.x)
+    } else {
+        anchor.x.saturating_sub(bounds.left)
+    }
+    .max(0);
+    let available_y = if vertical > 0 {
+        max_y.saturating_sub(anchor.y)
+    } else {
+        anchor.y.saturating_sub(bounds.top)
+    }
+    .max(0);
+    let side = side.min(available_x).min(available_y).max(0);
+    PointI::new(
+        anchor.x.saturating_add(horizontal.saturating_mul(side)),
+        anchor.y.saturating_add(vertical.saturating_mul(side)),
+    )
+}
+
+fn locked_line_endpoint(
+    anchor: PointI,
+    previous: PointI,
+    point: PointI,
+    bounds: RectI,
+    line_angle_lock: &mut Option<(f32, f32)>,
+) -> PointI {
+    let direction = match *line_angle_lock {
+        Some(direction) => direction,
+        None => {
+            // Freeze the visible line's angle on the first constrained sample.
+            let source = if previous != anchor { previous } else { point };
+            let dx = source.x.saturating_sub(anchor.x) as f32;
+            let dy = source.y.saturating_sub(anchor.y) as f32;
+            let length = (dx * dx + dy * dy).sqrt();
+            if length <= f32::EPSILON {
+                return anchor;
+            }
+            let direction = (dx / length, dy / length);
+            *line_angle_lock = Some(direction);
+            direction
+        }
+    };
+    let dx = point.x.saturating_sub(anchor.x) as f32;
+    let dy = point.y.saturating_sub(anchor.y) as f32;
+    let mut along = (dx * direction.0 + dy * direction.1).max(0.0);
+    let max_x = bounds
+        .right
+        .saturating_sub(1)
+        .saturating_sub(anchor.x)
+        .max(0);
+    let max_y = bounds
+        .bottom
+        .saturating_sub(1)
+        .saturating_sub(anchor.y)
+        .max(0);
+    let min_x = anchor.x.saturating_sub(bounds.left).max(0);
+    let min_y = anchor.y.saturating_sub(bounds.top).max(0);
+    if direction.0 > 0.0 {
+        along = along.min(max_x as f32 / direction.0);
+    } else if direction.0 < 0.0 {
+        along = along.min(min_x as f32 / -direction.0);
+    }
+    if direction.1 > 0.0 {
+        along = along.min(max_y as f32 / direction.1);
+    } else if direction.1 < 0.0 {
+        along = along.min(min_y as f32 / -direction.1);
+    }
+    let along = along.max(0.0);
+    let end = PointI::new(
+        anchor
+            .x
+            .saturating_add((direction.0 * along).round() as i32),
+        anchor
+            .y
+            .saturating_add((direction.1 * along).round() as i32),
+    );
+    clamp_point(end, bounds)
+}
+
+/// Clicking the selected tool deselects it and returns to selection
+/// adjustment; clicking another tool switches to it.
+fn next_annotation_tool(
+    current: Option<AnnotationTool>,
+    clicked: AnnotationTool,
+) -> Option<AnnotationTool> {
+    if current == Some(clicked) {
+        None
+    } else {
+        Some(clicked)
+    }
+}
+
+/// Side length of a selection resize handle and its hit radius, in physical
+/// pixels scaled from DIP with a small-screen floor.
+fn selection_handle_size(dpi: u32) -> i32 {
+    scale_dip(SELECTION_HANDLE_SIZE_DIP, dpi).max(SELECTION_HANDLE_MIN_HIT)
+}
+
+fn handle_center(selection: RectI, handle: SelectionHandle) -> PointI {
+    let mid_x = selection.left + (selection.width().saturating_sub(1)) / 2;
+    let mid_y = selection.top + (selection.height().saturating_sub(1)) / 2;
+    let right = selection.right.saturating_sub(1).max(selection.left);
+    let bottom = selection.bottom.saturating_sub(1).max(selection.top);
+    match handle {
+        SelectionHandle::TopLeft => PointI::new(selection.left, selection.top),
+        SelectionHandle::Top => PointI::new(mid_x, selection.top),
+        SelectionHandle::TopRight => PointI::new(right, selection.top),
+        SelectionHandle::Right => PointI::new(right, mid_y),
+        SelectionHandle::BottomRight => PointI::new(right, bottom),
+        SelectionHandle::Bottom => PointI::new(mid_x, bottom),
+        SelectionHandle::BottomLeft => PointI::new(selection.left, bottom),
+        SelectionHandle::Left => PointI::new(selection.left, mid_y),
+    }
+}
+
+/// The 8 handle rectangles centered on the selection border points.
+fn selection_handle_rects(selection: RectI, size: i32) -> [(SelectionHandle, RectI); 8] {
+    let half = size / 2;
+    SelectionHandle::ALL.map(|handle| {
+        let center = handle_center(selection, handle);
+        (
+            handle,
+            RectI::from_xywh(center.x - half, center.y - half, size, size),
+        )
+    })
+}
+
+/// Returns the handle whose center is nearest to `point` within `radius`
+/// (Chebyshev distance). Corner handles win distance ties.
+fn hit_test_selection_handle(
+    selection: RectI,
+    point: PointI,
+    radius: i32,
+) -> Option<SelectionHandle> {
+    let mut best: Option<(i32, SelectionHandle)> = None;
+    for handle in SelectionHandle::ALL {
+        let center = handle_center(selection, handle);
+        let distance = (point.x - center.x).abs().max((point.y - center.y).abs());
+        if distance > radius {
+            continue;
+        }
+        if best.is_none_or(|(best_distance, _)| distance < best_distance) {
+            best = Some((distance, handle));
+        }
+    }
+    best.map(|(_, handle)| handle)
+}
+
+/// Computes the updated selection for a move/resize gesture from its snapshot,
+/// clamped to the monitor canvas with a minimum size of 1×1 physical pixels.
+/// The result is always recomputed from `start` so dragging past the opposite
+/// edge and back cannot drift or collapse the gesture.
+fn adjust_selection_rect(start: RectI, kind: AdjustKind, delta: PointI, canvas: RectI) -> RectI {
+    match kind {
+        AdjustKind::Move => {
+            let dx = delta
+                .x
+                .clamp(canvas.left - start.left, canvas.right - start.right);
+            let dy = delta
+                .y
+                .clamp(canvas.top - start.top, canvas.bottom - start.bottom);
+            start.offset(dx, dy)
+        }
+        AdjustKind::Resize(handle) => {
+            let mut left = start.left;
+            let mut top = start.top;
+            let mut right = start.right;
+            let mut bottom = start.bottom;
+            match handle {
+                SelectionHandle::TopLeft | SelectionHandle::Left | SelectionHandle::BottomLeft => {
+                    left = (start.left.saturating_add(delta.x))
+                        .clamp(canvas.left, start.right.saturating_sub(1));
+                }
+                SelectionHandle::TopRight
+                | SelectionHandle::Right
+                | SelectionHandle::BottomRight => {
+                    right = (start.right.saturating_add(delta.x))
+                        .clamp(start.left.saturating_add(1), canvas.right);
+                }
+                _ => {}
+            }
+            match handle {
+                SelectionHandle::TopLeft | SelectionHandle::Top | SelectionHandle::TopRight => {
+                    top = (start.top.saturating_add(delta.y))
+                        .clamp(canvas.top, start.bottom.saturating_sub(1));
+                }
+                SelectionHandle::BottomLeft
+                | SelectionHandle::Bottom
+                | SelectionHandle::BottomRight => {
+                    bottom = (start.bottom.saturating_add(delta.y))
+                        .clamp(start.top.saturating_add(1), canvas.bottom);
+                }
+                _ => {}
+            }
+            RectI::new(left, top, right, bottom)
+        }
+    }
+}
+
+/// Clones annotation stacks with their selection-local geometry shifted so the
+/// primitives stay anchored to the same frozen screenshot pixels.
+fn translated_annotations(annotations: &[Annotation], dx: i32, dy: i32) -> Vec<Annotation> {
+    annotations
+        .iter()
+        .cloned()
+        .map(|mut annotation| {
+            annotation.translate(dx, dy);
+            annotation
+        })
+        .collect()
+}
+
+fn translated_edits(edits: &[AnnotationEdit], dx: i32, dy: i32) -> Vec<AnnotationEdit> {
+    edits
+        .iter()
+        .cloned()
+        .map(|mut edit| {
+            edit.translate(dx, dy);
+            edit
+        })
+        .collect()
+}
+
+fn apply_annotation_edit(
+    annotations: &mut Vec<Annotation>,
+    edit: &AnnotationEdit,
+    forward: bool,
+) -> bool {
+    match edit {
+        AnnotationEdit::Add { index, annotation } => {
+            if forward {
+                if *index > annotations.len() {
+                    return false;
+                }
+                annotations.insert(*index, annotation.clone());
+            } else {
+                if annotations.get(*index) != Some(annotation) {
+                    return false;
+                }
+                annotations.remove(*index);
+            }
+        }
+        AnnotationEdit::Delete { index, annotation } => {
+            if forward {
+                if annotations.get(*index) != Some(annotation) {
+                    return false;
+                }
+                annotations.remove(*index);
+            } else {
+                if *index > annotations.len() {
+                    return false;
+                }
+                annotations.insert(*index, annotation.clone());
+            }
+        }
+        AnnotationEdit::Replace {
+            index,
+            before,
+            after,
+        } => {
+            let (expected, replacement) = if forward {
+                (before, after)
+            } else {
+                (after, before)
+            };
+            if annotations.get(*index) != Some(expected) {
+                return false;
+            }
+            annotations[*index] = replacement.clone();
+        }
+    }
+    true
+}
+
+fn annotation_tool_for_shape(shape: &AnnotationShape) -> Option<AnnotationTool> {
+    match shape {
+        AnnotationShape::Rectangle { .. } => Some(AnnotationTool::Rectangle),
+        AnnotationShape::Ellipse { .. } => Some(AnnotationTool::Ellipse),
+        AnnotationShape::Line { .. } => Some(AnnotationTool::Line),
+        AnnotationShape::Arrow { .. } => Some(AnnotationTool::Arrow),
+        AnnotationShape::Pen { .. } => Some(AnnotationTool::Pen),
+        AnnotationShape::Highlight { .. } => Some(AnnotationTool::Highlighter),
+        AnnotationShape::Mosaic { .. } => Some(AnnotationTool::Mosaic),
+    }
+}
+
+fn point_handle_rect(center: PointI, size: i32) -> RectI {
+    let half = size / 2;
+    RectI::from_xywh(center.x - half, center.y - half, size, size)
+}
+
+fn annotation_handle_rects(annotation: &Annotation, size: i32) -> Vec<RectI> {
+    match &annotation.shape {
+        AnnotationShape::Line { start, end } | AnnotationShape::Arrow { start, end } => {
+            vec![
+                point_handle_rect(*start, size),
+                point_handle_rect(*end, size),
+            ]
+        }
+        _ => annotation
+            .bounds()
+            .map(|bounds| {
+                selection_handle_rects(bounds, size)
+                    .iter()
+                    .map(|(_, rect)| *rect)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn hit_test_annotation_handle(
+    annotation: &Annotation,
+    point: PointI,
+    radius: i32,
+) -> Option<AnnotationHandle> {
+    match &annotation.shape {
+        AnnotationShape::Line { start, end } | AnnotationShape::Arrow { start, end } => {
+            let mut best: Option<(i32, AnnotationHandle)> = None;
+            for (handle, center) in [
+                (AnnotationHandle::LineStart, *start),
+                (AnnotationHandle::LineEnd, *end),
+            ] {
+                let distance = (point.x - center.x).abs().max((point.y - center.y).abs());
+                if distance > radius {
+                    continue;
+                }
+                if best.is_none_or(|(best_distance, _)| distance < best_distance) {
+                    best = Some((distance, handle));
+                }
+            }
+            best.map(|(_, handle)| handle)
+        }
+        _ => {
+            let bounds = annotation.bounds()?;
+            hit_test_selection_handle(bounds, point, radius).map(AnnotationHandle::Box)
+        }
+    }
+}
+
+fn annotation_hit_tolerance(style: &AnnotationStyle, dpi: u32) -> i32 {
+    style
+        .effective_stroke_width()
+        .saturating_add(1)
+        .saturating_div(2)
+        .saturating_add(scale_dip(4, dpi).max(2))
+}
+
+fn hit_test_annotation(annotations: &[Annotation], point: PointI, dpi: u32) -> Option<usize> {
+    annotations
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, annotation)| {
+            annotation.hit_test(point, annotation_hit_tolerance(&annotation.style, dpi))
+        })
+        .map(|(index, _)| index)
+}
+
+fn clamp_translation(delta: PointI, bounds: RectI, canvas: RectI) -> PointI {
+    let dx = if bounds.width() > canvas.width() {
+        0
+    } else {
+        let min = canvas.left.saturating_sub(bounds.left);
+        let max = canvas.right.saturating_sub(bounds.right);
+        delta.x.clamp(min, max.max(min))
+    };
+    let dy = if bounds.height() > canvas.height() {
+        0
+    } else {
+        let min = canvas.top.saturating_sub(bounds.top);
+        let max = canvas.bottom.saturating_sub(bounds.bottom);
+        delta.y.clamp(min, max.max(min))
+    };
+    PointI::new(dx, dy)
+}
+
+fn resize_stroke_points(points: &mut [PointI], start: RectI, updated: RectI) {
+    let map_axis = |value: i32, start_min: i32, start_len: i32, new_min: i32, new_len: i32| {
+        if start_len <= 1 {
+            return new_min;
+        }
+        let start_span = i64::from(start_len - 1);
+        let new_span = i64::from(new_len - 1);
+        let offset = i64::from(value.saturating_sub(start_min));
+        let scaled = (offset * new_span + start_span / 2) / start_span;
+        new_min.saturating_add(i32::try_from(scaled).unwrap_or(i32::MAX))
+    };
+    for point in points.iter_mut() {
+        *point = PointI::new(
+            map_axis(
+                point.x,
+                start.left,
+                start.width(),
+                updated.left,
+                updated.width(),
+            ),
+            map_axis(
+                point.y,
+                start.top,
+                start.height(),
+                updated.top,
+                updated.height(),
+            ),
+        );
+    }
+}
+
+fn adjust_annotation(
+    start: &Annotation,
+    kind: AnnotationAdjustKind,
+    delta: PointI,
+    canvas: RectI,
+    mosaic_source: Option<&Bitmap>,
+) -> Annotation {
+    match kind {
+        AnnotationAdjustKind::Move => {
+            let Some(bounds) = start.bounds() else {
+                return start.clone();
+            };
+            let delta = clamp_translation(delta, bounds, canvas);
+            let mut annotation = start.clone();
+            annotation.translate(delta.x, delta.y);
+            if let AnnotationShape::Mosaic {
+                bounds,
+                block_size,
+                blocks,
+            } = &mut annotation.shape
+            {
+                if let Some(source) = mosaic_source {
+                    let block_size = *block_size;
+                    *blocks = sample_mosaic_blocks(source, *bounds, block_size);
+                }
+            }
+            annotation
+        }
+        AnnotationAdjustKind::Resize(AnnotationHandle::LineStart) => {
+            let mut annotation = start.clone();
+            match &mut annotation.shape {
+                AnnotationShape::Line {
+                    start: line_start, ..
+                }
+                | AnnotationShape::Arrow {
+                    start: line_start, ..
+                } => {
+                    *line_start = clamp_point(line_start.offset(delta.x, delta.y), canvas);
+                }
+                _ => return start.clone(),
+            }
+            annotation
+        }
+        AnnotationAdjustKind::Resize(AnnotationHandle::LineEnd) => {
+            let mut annotation = start.clone();
+            match &mut annotation.shape {
+                AnnotationShape::Line { end, .. } | AnnotationShape::Arrow { end, .. } => {
+                    *end = clamp_point(end.offset(delta.x, delta.y), canvas);
+                }
+                _ => return start.clone(),
+            }
+            annotation
+        }
+        AnnotationAdjustKind::Resize(AnnotationHandle::Box(handle)) => {
+            let Some(start_bounds) = start.bounds() else {
+                return start.clone();
+            };
+            let updated_bounds =
+                adjust_selection_rect(start_bounds, AdjustKind::Resize(handle), delta, canvas);
+            let mut annotation = start.clone();
+            match &mut annotation.shape {
+                AnnotationShape::Rectangle { bounds } | AnnotationShape::Ellipse { bounds } => {
+                    *bounds = updated_bounds;
+                }
+                AnnotationShape::Pen { points } | AnnotationShape::Highlight { points } => {
+                    resize_stroke_points(points, start_bounds, updated_bounds);
+                }
+                AnnotationShape::Mosaic {
+                    bounds,
+                    block_size,
+                    blocks,
+                } => {
+                    *bounds = updated_bounds;
+                    if let Some(source) = mosaic_source {
+                        let block_size = *block_size;
+                        *blocks = sample_mosaic_blocks(source, updated_bounds, block_size);
+                    }
+                }
+                AnnotationShape::Line { .. } | AnnotationShape::Arrow { .. } => {
+                    return start.clone();
+                }
+            }
+            annotation
+        }
+    }
+}
+
+fn style_edit_from_origin(
+    origin: StyleEditOrigin,
+    annotations: &[Annotation],
+) -> Option<AnnotationEdit> {
+    let after = annotations.get(origin.index)?.clone();
+    if after == origin.before {
+        None
+    } else {
+        Some(AnnotationEdit::Replace {
+            index: origin.index,
+            before: origin.before,
+            after,
+        })
+    }
+}
+
+fn editing_hint(selection: Option<RectI>, selected: bool) -> String {
+    if selected && selection.is_some() {
+        "已选中标注 · 拖动移动，拖动手柄调整 · 修改样式后同步选中标注 · Delete 删除 · 点击空白或 Esc 取消选中"
+            .to_owned()
+    } else {
+        selection_hint(selection)
+    }
+}
+
+type ToolbarButtonSpec = (
+    ToolbarCommand,
+    ToolbarIcon,
+    &'static str,
+    i32,
+    bool,
+    bool,
+    bool,
+    bool,
+);
+
+fn toolbar_buttons(
+    can_undo: bool,
+    can_redo: bool,
+    can_delete: bool,
+    dpi: u32,
+) -> (Vec<ToolbarButton>, u32, u32) {
+    let height = scale_dip(TOOLBAR_HEIGHT_DIP, dpi).max(1);
+    let padding = scale_dip(TOOLBAR_PADDING_DIP, dpi).max(0);
+    let gap = scale_dip(TOOLBAR_GAP_DIP, dpi).max(0);
+    let group_gap = scale_dip(TOOLBAR_GROUP_GAP_DIP, dpi).max(0);
+    let button_height = (height - padding * 2).max(1);
+    let top = padding;
+    let mut x = padding;
+    let mut buttons = Vec::new();
+    let specs: [ToolbarButtonSpec; 17] = [
+        (
+            ToolbarCommand::Selection,
+            ToolbarIcon::Selection,
+            "选区调整",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Tool(AnnotationTool::Rectangle),
+            ToolbarIcon::Rectangle,
+            "矩形",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            true,
+            true,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Tool(AnnotationTool::Ellipse),
+            ToolbarIcon::Ellipse,
+            "椭圆",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Tool(AnnotationTool::Line),
+            ToolbarIcon::Line,
+            "直线",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Tool(AnnotationTool::Arrow),
+            ToolbarIcon::Arrow,
+            "箭头",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Tool(AnnotationTool::Pen),
+            ToolbarIcon::Pen,
+            "画笔",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Tool(AnnotationTool::Highlighter),
+            ToolbarIcon::Highlighter,
+            "荧光笔",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Tool(AnnotationTool::Mosaic),
+            ToolbarIcon::Mosaic,
+            "马赛克",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::ToggleStylePanel(StylePanelKind::Color),
+            ToolbarIcon::Color,
+            "颜色",
+            TOOLBAR_COLOR_WIDTH_DIP,
+            true,
+            true,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::ToggleStylePanel(StylePanelKind::StrokeWidth),
+            ToolbarIcon::StrokeWidth,
+            "线宽",
+            TOOLBAR_STROKE_WIDTH_DIP,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Undo,
+            ToolbarIcon::Undo,
+            "撤销",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            can_undo,
+            true,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Redo,
+            ToolbarIcon::Redo,
+            "重做",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            can_redo,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Delete,
+            ToolbarIcon::Delete,
+            "删除",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            can_delete,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Copy,
+            ToolbarIcon::Copy,
+            "复制",
+            TOOLBAR_COPY_WIDTH_DIP,
+            true,
+            true,
+            true,
+            true,
+        ),
+        (
+            ToolbarCommand::Pin,
+            ToolbarIcon::Pin,
+            "贴图",
+            TOOLBAR_PIN_WIDTH_DIP,
+            true,
+            false,
+            true,
+            true,
+        ),
+        (
+            ToolbarCommand::Save,
+            ToolbarIcon::Save,
+            "保存",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Cancel,
+            ToolbarIcon::Cancel,
+            "取消",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            true,
+            false,
+            false,
+            false,
+        ),
+    ];
+
+    for (index, (command, icon, label, width_dip, enabled, starts_group, primary, show_label)) in
+        specs.into_iter().enumerate()
+    {
+        if index > 0 {
+            x = x.saturating_add(if starts_group { group_gap } else { gap });
+        }
+        let button_width = scale_dip(width_dip, dpi).max(1);
+        let bounds = RectI::new(x, top, x.saturating_add(button_width), top + button_height);
+        buttons.push(ToolbarButton {
+            command,
+            icon,
+            label,
+            bounds,
+            enabled,
+            starts_group,
+            primary,
+            show_label,
+        });
+        x = x.saturating_add(button_width);
+    }
+    x = x.saturating_add(padding);
+    (
+        buttons,
+        u32::try_from(x.max(1)).unwrap_or(u32::MAX),
+        u32::try_from(height.max(1)).unwrap_or(u32::MAX),
+    )
+}
+
+fn build_panel_layout(kind: StylePanelKind, dpi: u32) -> BuiltPanelLayout {
+    let padding = scale_dip(TOOLBAR_PANEL_PADDING_DIP, dpi).max(0);
+    let top_padding = scale_dip(TOOLBAR_PANEL_TOP_PADDING_DIP, dpi).max(0);
+    let title_height = scale_dip(TOOLBAR_PANEL_TITLE_HEIGHT_DIP, dpi).max(0);
+    let title_gap = scale_dip(TOOLBAR_PANEL_TITLE_GAP_DIP, dpi).max(0);
+    let item_height = scale_dip(TOOLBAR_PANEL_ITEM_HEIGHT_DIP, dpi).max(1);
+    let bottom_padding = scale_dip(TOOLBAR_PANEL_BOTTOM_PADDING_DIP, dpi).max(0);
+    let items_top = top_padding
+        .saturating_add(title_height)
+        .saturating_add(title_gap);
+    let width = scale_dip(TOOLBAR_STYLE_PANEL_WIDTH_DIP, dpi).max(1);
+    let content_right = width
+        .saturating_sub(padding)
+        .max(padding.saturating_add(1))
+        .min(width);
+
+    match kind {
+        StylePanelKind::Color => {
+            let cell = scale_dip(TOOLBAR_SWATCH_CELL_DIP, dpi).max(1);
+            let gap = scale_dip(TOOLBAR_SWATCH_GAP_DIP, dpi).max(0);
+            let items = ANNOTATION_PRESET_COLORS
+                .iter()
+                .enumerate()
+                .map(|(index, color)| {
+                    let x = padding
+                        .saturating_add((index as i32).saturating_mul(cell.saturating_add(gap)));
+                    ToolbarPanelItemLayout {
+                        command: ToolbarCommand::SelectColor(*color),
+                        bounds: RectI::new(
+                            x,
+                            items_top,
+                            x.saturating_add(cell),
+                            items_top.saturating_add(cell),
+                        ),
+                        entry: ToolbarPanelEntryLayout::Swatch(*color),
+                    }
+                })
+                .collect();
+            let picker_gap = scale_dip(TOOLBAR_COLOR_PICKER_GAP_DIP, dpi).max(0);
+            let area_top = items_top.saturating_add(cell).saturating_add(picker_gap);
+            let area_height = scale_dip(TOOLBAR_COLOR_AREA_HEIGHT_DIP, dpi).max(1);
+            let area = RectI::new(
+                padding,
+                area_top,
+                content_right,
+                area_top.saturating_add(area_height),
+            );
+            let hue_gap = scale_dip(TOOLBAR_COLOR_HUE_GAP_DIP, dpi).max(0);
+            let hue_top = area.bottom.saturating_add(hue_gap);
+            let hue_height = scale_dip(TOOLBAR_COLOR_HUE_HEIGHT_DIP, dpi).max(1);
+            let hue = RectI::new(
+                padding,
+                hue_top,
+                content_right,
+                hue_top.saturating_add(hue_height),
+            );
+            let height = hue.bottom.saturating_add(bottom_padding).max(1);
+            let hit_padding = scale_dip(TOOLBAR_COLOR_HUE_HIT_PADDING_DIP, dpi).max(0);
+            let hue_hit = RectI::new(
+                padding,
+                hue_top.saturating_sub(hit_padding).max(area.bottom),
+                content_right,
+                hue.bottom.saturating_add(hit_padding).min(height),
+            );
+            BuiltPanelLayout {
+                title: "颜色",
+                items,
+                slider: None,
+                color_picker: Some(ToolbarColorPickerLayout { area, hue, hue_hit }),
+                width,
+                height,
+            }
+        }
+        StylePanelKind::StrokeWidth => {
+            let cell = scale_dip(TOOLBAR_STROKE_CELL_DIP, dpi).max(1);
+            let gap = scale_dip(TOOLBAR_STROKE_GAP_DIP, dpi).max(0);
+            let items = ANNOTATION_STROKE_WIDTH_PRESETS_DIP
+                .iter()
+                .enumerate()
+                .map(|(index, width_dip)| {
+                    let x = padding
+                        .saturating_add((index as i32).saturating_mul(cell.saturating_add(gap)));
+                    ToolbarPanelItemLayout {
+                        command: ToolbarCommand::SelectStrokeWidth(*width_dip),
+                        bounds: RectI::new(
+                            x,
+                            items_top,
+                            x.saturating_add(cell),
+                            items_top.saturating_add(item_height),
+                        ),
+                        entry: ToolbarPanelEntryLayout::Stroke(*width_dip),
+                    }
+                })
+                .collect();
+            let slider_gap = scale_dip(TOOLBAR_STROKE_SLIDER_GAP_DIP, dpi).max(0);
+            let track_top = items_top
+                .saturating_add(item_height)
+                .saturating_add(slider_gap);
+            let track_bottom = track_top.saturating_add(item_height);
+            let height = track_bottom.saturating_add(bottom_padding).max(1);
+            let inset = scale_dip(TOOLBAR_SLIDER_TRACK_INSET_DIP, dpi).max(0);
+            let track_left = padding.saturating_add(inset);
+            let track_right = content_right.saturating_sub(inset).max(track_left);
+            let hit_padding = scale_dip(TOOLBAR_SLIDER_HIT_PADDING_DIP, dpi).max(0);
+            BuiltPanelLayout {
+                title: "线条粗细",
+                items,
+                slider: Some(ToolbarSliderLayout {
+                    track: RectI::new(track_left, track_top, track_right, track_bottom),
+                    hit_bounds: RectI::new(
+                        track_left.saturating_sub(hit_padding).max(0),
+                        track_top,
+                        track_right.saturating_add(hit_padding).min(width),
+                        track_bottom,
+                    ),
+                    min_dip: ANNOTATION_STROKE_WIDTH_MIN_DIP,
+                    max_dip: ANNOTATION_STROKE_WIDTH_MAX_DIP,
+                }),
+                color_picker: None,
+                width,
+                height,
+            }
+        }
+    }
+}
+
+fn stroke_slider_fraction(slider: &ToolbarSliderLayout, width_dip: i32) -> f32 {
+    let span = slider.max_dip.saturating_sub(slider.min_dip).max(1);
+    ((width_dip - slider.min_dip) as f32 / span as f32).clamp(0.0, 1.0)
+}
+
+fn stroke_slider_width(slider: &ToolbarSliderLayout, point: PointI) -> i32 {
+    let min = slider.min_dip.min(slider.max_dip);
+    let max = slider.min_dip.max(slider.max_dip);
+    let span = slider.track.right.saturating_sub(slider.track.left);
+    let fraction = if span <= 0 {
+        0.0
+    } else {
+        (point.x.saturating_sub(slider.track.left) as f32 / span as f32).clamp(0.0, 1.0)
+    };
+    let width = min.saturating_add(((max - min) as f32 * fraction).round() as i32);
+    width.clamp(min, max)
+}
+
+fn color_picker_sv(area: RectI, point: PointI) -> (f32, f32) {
+    let width = area.width().max(1) as f32;
+    let height = area.height().max(1) as f32;
+    let saturation = (point.x.saturating_sub(area.left) as f32 / width).clamp(0.0, 1.0);
+    let value = (1.0 - point.y.saturating_sub(area.top) as f32 / height).clamp(0.0, 1.0);
+    (saturation, value)
+}
+
+fn color_picker_hue(track: RectI, point: PointI) -> f32 {
+    let width = track.width().max(1) as f32;
+    let fraction = (point.x.saturating_sub(track.left) as f32 / width).clamp(0.0, 1.0);
+    fraction * 360.0
+}
+
+fn argb_to_hsv(color: u32) -> (f32, f32, f32) {
+    let red = ((color >> 16) & 0xFF) as f32 / 255.0;
+    let green = ((color >> 8) & 0xFF) as f32 / 255.0;
+    let blue = (color & 0xFF) as f32 / 255.0;
+    let max = red.max(green).max(blue);
+    let min = red.min(green).min(blue);
+    let delta = max - min;
+    let hue = if delta <= f32::EPSILON {
+        0.0
+    } else if max == red {
+        60.0 * (((green - blue) / delta).rem_euclid(6.0))
+    } else if max == green {
+        60.0 * ((blue - red) / delta + 2.0)
+    } else {
+        60.0 * ((red - green) / delta + 4.0)
+    };
+    let hue = hue.rem_euclid(360.0);
+    let saturation = if max <= f32::EPSILON {
+        0.0
+    } else {
+        delta / max
+    };
+    (hue, saturation, max)
+}
+
+fn build_toolbar_layout(
+    can_undo: bool,
+    can_redo: bool,
+    can_delete: bool,
+    panel_kind: Option<StylePanelKind>,
+    selection_screen: RectI,
+    work_area: RectI,
+    dpi: u32,
+) -> ToolbarLayout {
+    let (mut buttons, row_width, row_height) = toolbar_buttons(can_undo, can_redo, can_delete, dpi);
+    let row_screen = toolbar_position(selection_screen, work_area, row_width, row_height, dpi);
+    let row_width_i = i32::try_from(row_width).unwrap_or(i32::MAX);
+    let row_height_i = i32::try_from(row_height).unwrap_or(i32::MAX);
+    let Some(kind) = panel_kind else {
+        return ToolbarLayout {
+            buttons,
+            panel: None,
+            row_bounds: RectI::new(0, 0, row_width_i, row_height_i),
+            width: row_width,
+            height: row_height,
+            dpi,
+            bounds: row_screen,
+        };
+    };
+
+    let built = build_panel_layout(kind, dpi);
+    let BuiltPanelLayout {
+        title,
+        items: mut panel_items,
+        slider: panel_slider,
+        color_picker: panel_color_picker,
+        width: panel_width,
+        height: panel_height,
+    } = built;
+    let panel_gap = scale_dip(TOOLBAR_PANEL_GAP_DIP, dpi).max(0);
+    let work_gap = scale_dip(TOOLBAR_GAP_FROM_SELECTION_DIP, dpi).max(0);
+    let below_available = work_area
+        .bottom
+        .saturating_sub(work_gap)
+        .saturating_sub(row_screen.bottom)
+        .saturating_sub(panel_gap);
+    let above_available = row_screen
+        .top
+        .saturating_sub(panel_gap)
+        .saturating_sub(work_area.top.saturating_add(work_gap));
+    let place_above = below_available < panel_height
+        && (above_available >= panel_height || above_available > below_available);
+    let surface_height = row_height_i
+        .saturating_add(panel_gap)
+        .saturating_add(panel_height);
+    let (row_in_block, panel_in_block) = if place_above {
+        (panel_height.saturating_add(panel_gap), 0)
+    } else {
+        (0, row_height_i.saturating_add(panel_gap))
+    };
+    let desired_top = row_screen.top.saturating_sub(row_in_block);
+    let min_top = work_area.top.saturating_add(work_gap);
+    let max_top = work_area
+        .bottom
+        .saturating_sub(work_gap)
+        .saturating_sub(surface_height)
+        .max(min_top);
+    let surface_top = desired_top.clamp(min_top, max_top);
+    let surface_left = row_screen.left;
+    let trigger_center_x = buttons
+        .iter()
+        .find(|button| matches!(button.command, ToolbarCommand::ToggleStylePanel(k) if k == kind))
+        .map(|button| button.bounds.left.saturating_add(button.bounds.width() / 2))
+        .unwrap_or(row_width_i / 2);
+    let panel_left = (trigger_center_x - panel_width / 2)
+        .clamp(0, row_width_i.saturating_sub(panel_width).max(0));
+
+    for button in &mut buttons {
+        button.bounds = button.bounds.offset(0, row_in_block);
+    }
+    for item in &mut panel_items {
+        item.bounds = item.bounds.offset(panel_left, panel_in_block);
+    }
+    let panel_slider = panel_slider.map(|mut slider| {
+        slider.track = slider.track.offset(panel_left, panel_in_block);
+        slider.hit_bounds = slider.hit_bounds.offset(panel_left, panel_in_block);
+        slider
+    });
+    let panel_color_picker = panel_color_picker.map(|mut picker| {
+        picker.area = picker.area.offset(panel_left, panel_in_block);
+        picker.hue = picker.hue.offset(panel_left, panel_in_block);
+        picker.hue_hit = picker.hue_hit.offset(panel_left, panel_in_block);
+        picker
+    });
+    let panel_bounds = RectI::new(
+        panel_left,
+        panel_in_block,
+        panel_left.saturating_add(panel_width),
+        panel_in_block.saturating_add(panel_height),
+    );
+    ToolbarLayout {
+        buttons,
+        panel: Some(ToolbarPanelLayout {
+            kind,
+            title,
+            bounds: panel_bounds,
+            items: panel_items,
+            slider: panel_slider,
+            color_picker: panel_color_picker,
+        }),
+        row_bounds: RectI::new(
+            0,
+            row_in_block,
+            row_width_i,
+            row_in_block.saturating_add(row_height_i),
+        ),
+        width: row_width,
+        height: u32::try_from(surface_height.max(1)).unwrap_or(u32::MAX),
+        dpi,
+        bounds: RectI::new(
+            surface_left,
+            surface_top,
+            surface_left.saturating_add(row_width_i),
+            surface_top.saturating_add(surface_height),
+        ),
+    }
+}
+
+fn hit_test_toolbar_controls(
+    buttons: &[ToolbarButton],
+    panel: Option<&ToolbarPanelLayout>,
+    point: PointI,
+) -> Option<ToolbarHit> {
+    if let Some(panel) = panel {
+        if panel.bounds.contains_point(point) {
+            if panel
+                .slider
+                .as_ref()
+                .is_some_and(|slider| slider.hit_bounds.contains_point(point))
+            {
+                return Some(ToolbarHit::Slider);
+            }
+            if let Some(picker) = panel.color_picker.as_ref() {
+                if picker.hue_hit.contains_point(point) {
+                    return Some(ToolbarHit::HueBar);
+                }
+                if picker.area.contains_point(point) {
+                    return Some(ToolbarHit::ColorArea);
+                }
+            }
+            return panel
+                .items
+                .iter()
+                .position(|item| item.bounds.contains_point(point))
+                .map(ToolbarHit::Panel);
+        }
+    }
+    buttons
+        .iter()
+        .position(|button| button.enabled && button.bounds.contains_point(point))
+        .map(ToolbarHit::Main)
+}
+
+fn toolbar_position(
+    selection_screen: RectI,
+    work_area: RectI,
+    width: u32,
+    height: u32,
+    dpi: u32,
+) -> RectI {
+    let width_i32 = i32::try_from(width).unwrap_or(i32::MAX);
+    let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
+    let gap = scale_dip(TOOLBAR_GAP_FROM_SELECTION_DIP, dpi).max(0);
+
+    let min_x = work_area.left.saturating_add(gap);
+    let max_x = work_area
+        .right
+        .saturating_sub(gap)
+        .saturating_sub(width_i32)
+        .max(min_x);
+    let x = selection_screen.left.clamp(min_x, max_x);
+
+    let min_y = work_area.top.saturating_add(gap);
+    let max_y = work_area
+        .bottom
+        .saturating_sub(gap)
+        .saturating_sub(height_i32)
+        .max(min_y);
+    let below = selection_screen.bottom.saturating_add(gap);
+    let above = selection_screen
+        .top
+        .saturating_sub(gap)
+        .saturating_sub(height_i32);
+    let y = if below <= max_y {
+        below
+    } else if above >= min_y {
+        above
+    } else {
+        below.clamp(min_y, max_y)
+    };
+    RectI::new(
+        x,
+        y,
+        x.saturating_add(width_i32),
+        y.saturating_add(height_i32),
+    )
+}
+
+fn selection_hint(selection: Option<RectI>) -> String {
+    match selection {
+        Some(selection) => format!(
+            "{}×{} · 拖动调整选区，工具栏选择工具标注 · Enter/Ctrl+C 复制 · Ctrl+S 保存 · Esc 取消",
+            selection.width(),
+            selection.height()
+        ),
+        None => DEFAULT_OVERLAY_HINT.to_owned(),
+    }
+}
+
+pub(crate) fn run() -> Result<(), StartupError> {
+    let command = StartupCommand::parse(std::env::args().skip(1))
+        .map_err(|error| StartupError::Arguments(error.to_string()))?;
+    let instance = SingleInstance::acquire()?;
+    if !instance.is_primary() {
+        if let Some(forwarded) = command.forwarded_command() {
+            let message = single_instance::command_message()?;
+            single_instance::broadcast_command(message, forwarded)?;
+        }
+        return Ok(());
+    }
+
+    let context = initialize()?;
+    let command_message = match single_instance::command_message() {
+        Ok(message) => message,
+        Err(error) => {
+            log::warn!("single-instance command message unavailable: {error}");
+            0
+        }
+    };
+    let app = Rc::new(RefCell::new(App::new(context)?));
+    {
+        let mut app_state = app.borrow_mut();
+        app_state._instance = Some(instance);
+        app_state.command_message = command_message;
+        app_state.this = Rc::downgrade(&app);
+    }
+    app.borrow_mut().create_ui(!command.starts_hidden())?;
+    app.borrow_mut().apply_startup_command(command);
+    let loop_result = run_message_loop();
+    app.borrow_mut().shutdown();
+    loop_result.map_err(StartupError::Platform)
+}
+
+impl App {
+    fn apply_startup_command(&mut self, command: StartupCommand) {
+        match command {
+            StartupCommand::Show | StartupCommand::Background => {}
+            StartupCommand::Capture => self.start_capture(),
+            StartupCommand::Settings => self.open_settings(),
+            StartupCommand::PinClipboard => self.try_pin_from_clipboard(),
+        }
+    }
+}
+
+fn overlay_canvas(capture: &CaptureState, index: usize) -> Option<RectI> {
+    let slot = capture.slots.get(index)?;
+    Some(RectI::from_origin_size(
+        PointI::new(0, 0),
+        SizeU::new(slot.frame.width(), slot.frame.height()),
+    ))
+}
+
+/// Returns the topmost snapshot window under `pointer`, clipped to `monitor`
+/// and converted to overlay-local physical pixels.
+fn window_region_at(regions: &[WindowRegion], monitor: RectI, pointer: PointI) -> Option<RectI> {
+    if !monitor.contains_point(pointer) {
+        return None;
+    }
+    for region in regions {
+        if !region.bounds.contains_point(pointer) {
+            continue;
+        }
+        match region.kind {
+            WindowRegionKind::Candidate => {
+                let clipped = region.bounds.intersect(&monitor)?;
+                return Some(clipped.offset(-monitor.left, -monitor.top));
+            }
+            WindowRegionKind::Blocker => return None,
+            WindowRegionKind::Ignored => {}
+        }
+    }
+    None
+}
+
+fn drag_threshold_crossed(anchor: PointI, current: PointI, threshold: PointI) -> bool {
+    let dx = (current.x - anchor.x).unsigned_abs();
+    let dy = (current.y - anchor.y).unsigned_abs();
+    dx >= threshold.x as u32 || dy >= threshold.y as u32
+}
+
+fn find_pin_with_source<'a>(
+    pins: impl IntoIterator<Item = (u64, &'a Arc<Bitmap>)>,
+    source: &Arc<Bitmap>,
+) -> Option<u64> {
+    pins.into_iter()
+        .find(|(_, existing)| Arc::ptr_eq(existing, source) || existing.as_ref() == source.as_ref())
+        .map(|(id, _)| id)
+}
+
+fn pin_shadow_padding(dpi: u32) -> i32 {
+    scale_dip(PIN_SHADOW_PADDING_DIP, dpi).max(2)
+}
+
+/// Computes displayed physical pixel dimensions for a pin at `zoom_percent`,
+/// rejecting sizes above the safety limits before allocating bitmaps.
+fn pin_display_dimensions(source: &Bitmap, zoom_percent: i32) -> Result<(u32, u32), String> {
+    let zoom = i64::from(zoom_percent.clamp(PIN_ZOOM_MIN, PIN_ZOOM_MAX));
+    let width = ((i64::from(source.width()) * zoom + 50) / 100).max(1);
+    let height = ((i64::from(source.height()) * zoom + 50) / 100).max(1);
+    if width > i64::from(PIN_MAX_DIMENSION)
+        || height > i64::from(PIN_MAX_DIMENSION)
+        || width.saturating_mul(height) > PIN_MAX_PIXEL_COUNT
+    {
+        return Err(format!("缩放后尺寸 {width}×{height} 超过贴图上限"));
+    }
+    Ok((width as u32, height as u32))
+}
+
+fn pin_auto_fit_zoom(source: &Bitmap, work_area: RectI) -> i32 {
+    let work_width = i64::from(work_area.width().max(1));
+    let work_height = i64::from(work_area.height().max(1));
+    let source_width = i64::from(source.width().max(1));
+    let source_height = i64::from(source.height().max(1));
+    if source_width <= work_width && source_height <= work_height {
+        return PIN_DEFAULT_ZOOM;
+    }
+    let fit = ((work_width * 100) / source_width).min((work_height * 100) / source_height);
+    fit.clamp(i64::from(PIN_ZOOM_MIN), i64::from(PIN_DEFAULT_ZOOM)) as i32
+}
+
+fn pin_hotkey_action(phase: Phase, gesture_in_progress: bool) -> PinHotkeyAction {
+    match phase {
+        Phase::Idle => PinHotkeyAction::PinClipboard,
+        Phase::Editing if !gesture_in_progress => PinHotkeyAction::PinCapture,
+        _ => PinHotkeyAction::Ignore,
+    }
+}
+
+fn pin_frame_bounds(position: PointI, display_size: SizeU, padding: i32) -> RectI {
+    let width = i32::try_from(display_size.width).unwrap_or(i32::MAX);
+    let height = i32::try_from(display_size.height).unwrap_or(i32::MAX);
+    RectI::from_xywh(
+        position.x.saturating_sub(padding),
+        position.y.saturating_sub(padding),
+        width.saturating_add(padding.saturating_mul(2)),
+        height.saturating_add(padding.saturating_mul(2)),
+    )
+}
+
+fn clamp_pin_position(position: PointI, display_size: SizeU, work_area: RectI) -> PointI {
+    let width = i32::try_from(display_size.width).unwrap_or(i32::MAX);
+    let height = i32::try_from(display_size.height).unwrap_or(i32::MAX);
+    let max_x = work_area.right.saturating_sub(width).max(work_area.left);
+    let max_y = work_area.bottom.saturating_sub(height).max(work_area.top);
+    PointI::new(
+        position.x.clamp(work_area.left, max_x),
+        position.y.clamp(work_area.top, max_y),
+    )
+}
+
+fn pin_monitor_at(point: PointI, monitors: &[MonitorInfo]) -> Option<&MonitorInfo> {
+    monitors
+        .iter()
+        .find(|monitor| {
+            monitor.bounds.contains_point(point) || monitor.work_area.contains_point(point)
+        })
+        .or_else(|| monitors.iter().find(|monitor| monitor.is_primary))
+        .or_else(|| monitors.first())
+}
+
+fn nearest_pin_work_area(
+    position: PointI,
+    display_size: SizeU,
+    monitors: &[MonitorInfo],
+) -> Option<RectI> {
+    let width = i64::from(display_size.width);
+    let height = i64::from(display_size.height);
+    let left = i64::from(position.x);
+    let top = i64::from(position.y);
+    let right = left + width;
+    let bottom = top + height;
+    monitors
+        .iter()
+        .min_by_key(|monitor| {
+            let work = monitor.work_area;
+            let work_left = i64::from(work.left);
+            let work_top = i64::from(work.top);
+            let work_right = i64::from(work.right);
+            let work_bottom = i64::from(work.bottom);
+            let dx = if right <= work_left {
+                work_left - right
+            } else if left >= work_right {
+                left - work_right
+            } else {
+                0
+            };
+            let dy = if bottom <= work_top {
+                work_top - bottom
+            } else if top >= work_bottom {
+                top - work_bottom
+            } else {
+                0
+            };
+            dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+        })
+        .map(|monitor| monitor.work_area)
+}
+
+fn tray_tooltip(hotkey: &str, pin_hotkey: Option<&str>) -> String {
+    match pin_hotkey {
+        Some(pin) => format!("Dimple — {hotkey} 截图，{pin} 贴图"),
+        None => format!("Dimple — {hotkey} 截图"),
+    }
+}
+
+fn scale_dip_to_px(dip: i32, dpi: u32) -> i32 {
+    let scaled = i64::from(dip) * i64::from(dpi.max(96));
+    ((scaled + 48) / 96) as i32
+}
+
+fn canvas_window_bounds(client_width_dip: i32, client_height_dip: i32) -> RectI {
+    if let Ok(monitors) = enumerate_monitors() {
+        if let Some(primary) = monitors.into_iter().find(|monitor| monitor.is_primary) {
+            let dpi = primary.dpi.max(96);
+            let client_width = scale_dip_to_px(client_width_dip, dpi);
+            let client_height = scale_dip_to_px(client_height_dip, dpi);
+            let (outer_width, outer_height) =
+                match outer_size_for_client(WindowKind::Canvas, client_width, client_height, dpi) {
+                    Ok(size) => size,
+                    Err(error) => {
+                        log::warn!("failed to measure window frame: {error}");
+                        (client_width, client_height)
+                    }
+                };
+            let work = primary.work_area;
+            let max_x = (work.right - outer_width).max(work.left);
+            let max_y = (work.bottom - outer_height).max(work.top);
+            let x = (work.left + (work.width() - outer_width) / 2).clamp(work.left, max_x);
+            let y = (work.top + (work.height() - outer_height) / 2).clamp(work.top, max_y);
+            return RectI::from_xywh(x, y, outer_width, outer_height);
+        }
+    }
+    RectI::from_xywh(
+        160,
+        160,
+        scale_dip_to_px(client_width_dip, 96),
+        scale_dip_to_px(client_height_dip, 96),
+    )
+}
+
+fn main_window_bounds() -> RectI {
+    canvas_window_bounds(MAIN_CLIENT_WIDTH_DIP, MAIN_CLIENT_HEIGHT_DIP)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn test_dir(name: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join("..")
+                    .join("target")
+                    .join("test-tmp")
+            });
+        let path = root.join(format!(
+            "dimple-save-test-{}-{id}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create save test directory");
+        path
+    }
+
+    fn region(left: i32, top: i32, right: i32, bottom: i32) -> WindowRegion {
+        WindowRegion {
+            bounds: RectI::new(left, top, right, bottom),
+            kind: WindowRegionKind::Candidate,
+        }
+    }
+
+    fn blocker(left: i32, top: i32, right: i32, bottom: i32) -> WindowRegion {
+        WindowRegion {
+            bounds: RectI::new(left, top, right, bottom),
+            kind: WindowRegionKind::Blocker,
+        }
+    }
+
+    fn ignored(left: i32, top: i32, right: i32, bottom: i32) -> WindowRegion {
+        WindowRegion {
+            bounds: RectI::new(left, top, right, bottom),
+            kind: WindowRegionKind::Ignored,
+        }
+    }
+
+    #[test]
+    fn hover_region_picks_the_topmost_window_under_the_pointer() {
+        let monitor = RectI::new(0, 0, 100, 100);
+        let regions = [region(10, 10, 80, 80), region(20, 20, 60, 60)];
+
+        assert_eq!(
+            window_region_at(&regions, monitor, PointI::new(30, 30)),
+            Some(RectI::new(10, 10, 80, 80))
+        );
+        assert_eq!(
+            window_region_at(&regions, monitor, PointI::new(70, 70)),
+            Some(RectI::new(10, 10, 80, 80))
+        );
+        assert_eq!(
+            window_region_at(&regions, monitor, PointI::new(90, 90)),
+            None
+        );
+    }
+
+    #[test]
+    fn hover_region_skips_ignored_surfaces_but_respects_blockers() {
+        let monitor = RectI::new(0, 0, 100, 100);
+        let ignored_overlay = ignored(0, 0, 100, 100);
+        let candidate = region(10, 10, 50, 50);
+        let blocker = blocker(0, 0, 100, 100);
+
+        assert_eq!(
+            window_region_at(&[ignored_overlay, candidate], monitor, PointI::new(20, 20)),
+            Some(RectI::new(10, 10, 50, 50))
+        );
+        assert_eq!(
+            window_region_at(&[blocker, candidate], monitor, PointI::new(20, 20)),
+            None
+        );
+        assert_eq!(
+            window_region_at(
+                &[ignored_overlay, candidate, blocker],
+                monitor,
+                PointI::new(20, 20)
+            ),
+            Some(RectI::new(10, 10, 50, 50))
+        );
+    }
+
+    #[test]
+    fn hover_region_clips_to_the_monitor_and_converts_to_local_pixels() {
+        let monitor = RectI::new(100, 200, 300, 400);
+        let regions = [region(80, 180, 350, 450)];
+
+        assert_eq!(
+            window_region_at(&regions, monitor, PointI::new(150, 250)),
+            Some(RectI::new(0, 0, 200, 200))
+        );
+    }
+
+    #[test]
+    fn hover_region_handles_negative_monitor_origins_and_outside_points() {
+        let monitor = RectI::new(-1920, 0, 0, 1080);
+        let regions = [region(-1900, 100, -100, 500)];
+
+        assert_eq!(
+            window_region_at(&regions, monitor, PointI::new(-1800, 200)),
+            Some(RectI::new(20, 100, 1820, 500))
+        );
+        assert_eq!(
+            window_region_at(&regions, monitor, PointI::new(10, 200)),
+            None
+        );
+    }
+
+    #[test]
+    fn drag_threshold_requires_movement_in_either_axis() {
+        let threshold = PointI::new(4, 4);
+        let anchor = PointI::new(10, 10);
+
+        assert!(!drag_threshold_crossed(
+            anchor,
+            PointI::new(13, 13),
+            threshold
+        ));
+        assert!(drag_threshold_crossed(
+            anchor,
+            PointI::new(14, 10),
+            threshold
+        ));
+        assert!(drag_threshold_crossed(
+            anchor,
+            PointI::new(10, 14),
+            threshold
+        ));
+        assert!(drag_threshold_crossed(
+            anchor,
+            PointI::new(5, 10),
+            threshold
+        ));
+    }
+
+    #[test]
+    fn selection_hint_shows_dimensions_and_save_action() {
+        assert_eq!(selection_hint(None), DEFAULT_OVERLAY_HINT);
+        assert_eq!(
+            selection_hint(Some(RectI::new(10, 20, 110, 70))),
+            "100×50 · 拖动调整选区，工具栏选择工具标注 · Enter/Ctrl+C 复制 · Ctrl+S 保存 · Esc 取消"
+        );
+    }
+
+    #[test]
+    fn selection_handles_are_hit_by_the_nearest_center() {
+        let selection = RectI::new(10, 10, 50, 40);
+
+        assert_eq!(
+            hit_test_selection_handle(selection, PointI::new(49, 39), 6),
+            Some(SelectionHandle::BottomRight)
+        );
+        assert_eq!(
+            hit_test_selection_handle(selection, PointI::new(52, 42), 6),
+            Some(SelectionHandle::BottomRight)
+        );
+        assert_eq!(
+            hit_test_selection_handle(selection, PointI::new(29, 8), 6),
+            Some(SelectionHandle::Top)
+        );
+        // A corner point near both the corner and the top edge picks the
+        // nearer center (and corners win ties).
+        assert_eq!(
+            hit_test_selection_handle(selection, PointI::new(13, 10), 6),
+            Some(SelectionHandle::TopLeft)
+        );
+        assert_eq!(
+            hit_test_selection_handle(selection, PointI::new(30, 25), 6),
+            None
+        );
+        assert_eq!(
+            hit_test_selection_handle(selection, PointI::new(49, 39), 2),
+            Some(SelectionHandle::BottomRight)
+        );
+        assert_eq!(
+            hit_test_selection_handle(selection, PointI::new(45, 35), 2),
+            None
+        );
+
+        // Degenerate selections resolve overlapping centers to a corner.
+        let tiny = RectI::new(0, 0, 2, 2);
+        assert_eq!(
+            hit_test_selection_handle(tiny, PointI::new(0, 0), 8),
+            Some(SelectionHandle::TopLeft)
+        );
+    }
+
+    #[test]
+    fn adjust_selection_rect_moves_within_the_canvas() {
+        let canvas = RectI::new(0, 0, 100, 80);
+        let start = RectI::new(10, 10, 50, 40);
+
+        assert_eq!(
+            adjust_selection_rect(start, AdjustKind::Move, PointI::new(5, -3), canvas),
+            RectI::new(15, 7, 55, 37)
+        );
+        assert_eq!(
+            adjust_selection_rect(start, AdjustKind::Move, PointI::new(-100, -100), canvas),
+            RectI::new(0, 0, 40, 30)
+        );
+        assert_eq!(
+            adjust_selection_rect(start, AdjustKind::Move, PointI::new(100, 100), canvas),
+            RectI::new(60, 50, 100, 80)
+        );
+    }
+
+    #[test]
+    fn adjust_selection_rect_resizes_each_edge_with_a_minimum_size() {
+        let canvas = RectI::new(0, 0, 100, 80);
+        let start = RectI::new(20, 20, 60, 50);
+
+        assert_eq!(
+            adjust_selection_rect(
+                start,
+                AdjustKind::Resize(SelectionHandle::TopLeft),
+                PointI::new(10, 5),
+                canvas
+            ),
+            RectI::new(30, 25, 60, 50)
+        );
+        assert_eq!(
+            adjust_selection_rect(
+                start,
+                AdjustKind::Resize(SelectionHandle::BottomRight),
+                PointI::new(100, 100),
+                canvas
+            ),
+            RectI::new(20, 20, 100, 80)
+        );
+        assert_eq!(
+            adjust_selection_rect(
+                start,
+                AdjustKind::Resize(SelectionHandle::Left),
+                PointI::new(-100, 0),
+                canvas
+            ),
+            RectI::new(0, 20, 60, 50)
+        );
+        // Dragging past the opposite edge clamps to 1×1 instead of inverting.
+        assert_eq!(
+            adjust_selection_rect(
+                start,
+                AdjustKind::Resize(SelectionHandle::Right),
+                PointI::new(-1000, 0),
+                canvas
+            ),
+            RectI::new(20, 20, 21, 50)
+        );
+        assert_eq!(
+            adjust_selection_rect(
+                start,
+                AdjustKind::Resize(SelectionHandle::Top),
+                PointI::new(0, -1000),
+                canvas
+            ),
+            RectI::new(20, 0, 60, 50)
+        );
+        // The gesture is recomputed from the snapshot, so it recovers after
+        // overshooting.
+        assert_eq!(
+            adjust_selection_rect(
+                start,
+                AdjustKind::Resize(SelectionHandle::Right),
+                PointI::new(5, 0),
+                canvas
+            ),
+            RectI::new(20, 20, 65, 50)
+        );
+    }
+
+    #[test]
+    fn tool_toggle_returns_to_adjust_mode() {
+        assert_eq!(
+            next_annotation_tool(None, AnnotationTool::Rectangle),
+            Some(AnnotationTool::Rectangle)
+        );
+        assert_eq!(
+            next_annotation_tool(Some(AnnotationTool::Rectangle), AnnotationTool::Rectangle),
+            None
+        );
+        assert_eq!(
+            next_annotation_tool(Some(AnnotationTool::Rectangle), AnnotationTool::Ellipse),
+            Some(AnnotationTool::Ellipse)
+        );
+    }
+
+    #[test]
+    fn translated_annotations_keep_primitives_anchored() {
+        let style = annotation_style(
+            AnnotationTool::Rectangle,
+            DEFAULT_ANNOTATION_COLOR,
+            DEFAULT_ANNOTATION_WIDTH_DIP,
+            96,
+        );
+        let annotations = vec![
+            Annotation::rectangle(RectI::new(5, 5, 10, 10), style),
+            Annotation::pen(vec![PointI::new(1, 1), PointI::new(2, 2)], style),
+        ];
+
+        let shifted = translated_annotations(&annotations, -2, 3);
+        assert_eq!(
+            shifted[0].shape,
+            AnnotationShape::Rectangle {
+                bounds: RectI::new(3, 8, 8, 13)
+            }
+        );
+        assert_eq!(
+            shifted[1].shape,
+            AnnotationShape::Pen {
+                points: vec![PointI::new(-1, 4), PointI::new(0, 5)]
+            }
+        );
+        // The snapshot source is not modified.
+        assert_eq!(
+            annotations[0].shape,
+            AnnotationShape::Rectangle {
+                bounds: RectI::new(5, 5, 10, 10)
+            }
+        );
+    }
+
+    #[test]
+    fn save_destination_requires_a_png_extension() {
+        let dir = PathBuf::from(r"C:\screenshots");
+
+        assert_eq!(
+            normalize_png_destination(dir.join("shot.png")).expect("png path"),
+            dir.join("shot.png")
+        );
+        assert_eq!(
+            normalize_png_destination(dir.join("shot.PNG")).expect("uppercase png path"),
+            dir.join("shot.PNG")
+        );
+        assert_eq!(
+            normalize_png_destination(dir.join("shot")).expect("extensionless path"),
+            dir.join("shot.png")
+        );
+        assert!(normalize_png_destination(dir.join("shot.jpg")).is_err());
+        assert!(normalize_png_destination(PathBuf::from(r"C:\")).is_err());
+    }
+
+    #[test]
+    fn save_worker_writes_a_png_temporary_file() {
+        let dir = test_dir("worker-success");
+        let destination = dir.join("shot.png");
+        let image = Bitmap::from_bgra8(2, 2, vec![255; 16]).expect("test image");
+
+        let temporary = save_image_to_temp(&image, &destination).expect("write temporary png");
+        assert_eq!(temporary, temp_save_path(&destination));
+        let bytes = fs::read(&temporary).expect("read temporary png");
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        assert!(!destination.exists());
+        fs::remove_dir_all(dir).expect("remove save test directory");
+    }
+
+    #[test]
+    fn toolbar_layout_lists_all_actions_and_tracks_history_enablement() {
+        let (buttons, width, height) = toolbar_buttons(false, false, false, 96);
+        assert_eq!(buttons.len(), 17);
+        assert_eq!(width, 708);
+        assert_eq!(height, 44);
+        assert_eq!(
+            buttons.first().map(|button| button.command),
+            Some(ToolbarCommand::Selection)
+        );
+        assert_eq!(
+            buttons.last().map(|button| button.command),
+            Some(ToolbarCommand::Cancel)
+        );
+        assert!(
+            buttons
+                .iter()
+                .any(|button| button.command == ToolbarCommand::Tool(AnnotationTool::Highlighter))
+        );
+        assert!(
+            buttons
+                .iter()
+                .any(|button| button.command == ToolbarCommand::Tool(AnnotationTool::Mosaic))
+        );
+        assert!(buttons.iter().any(
+            |button| button.command == ToolbarCommand::ToggleStylePanel(StylePanelKind::Color)
+        ));
+        assert!(buttons.iter().any(|button| {
+            button.command == ToolbarCommand::ToggleStylePanel(StylePanelKind::StrokeWidth)
+        }));
+        let delete = buttons
+            .iter()
+            .find(|button| button.command == ToolbarCommand::Delete)
+            .expect("delete button");
+        assert_eq!(delete.label, "删除");
+        assert!(!delete.enabled);
+        assert!(!delete.starts_group);
+        let copy = buttons
+            .iter()
+            .find(|button| button.command == ToolbarCommand::Copy)
+            .expect("copy button");
+        assert!(copy.primary);
+        assert!(copy.show_label);
+        assert_eq!(copy.label, "复制");
+        assert_eq!(
+            buttons.iter().filter(|button| button.starts_group).count(),
+            4
+        );
+        assert_eq!(buttons[0].bounds, RectI::new(6, 6, 38, 38));
+        assert_eq!(buttons[8].bounds, RectI::new(294, 6, 328, 38));
+        assert_eq!(buttons[12].bounds, RectI::new(446, 6, 478, 38));
+        assert_eq!(buttons[13].bounds, RectI::new(488, 6, 560, 38));
+        assert_eq!(buttons[14].bounds, RectI::new(562, 6, 634, 38));
+        assert_eq!(buttons[15].bounds, RectI::new(636, 6, 668, 38));
+        assert_eq!(buttons[16].bounds, RectI::new(670, 6, 702, 38));
+        let pin = buttons
+            .iter()
+            .find(|button| button.command == ToolbarCommand::Pin)
+            .expect("pin button");
+        assert!(pin.primary);
+        assert!(pin.show_label);
+        assert_eq!(pin.label, "贴图");
+
+        let undo = buttons
+            .iter()
+            .find(|button| button.command == ToolbarCommand::Undo)
+            .expect("undo button");
+        let redo = buttons
+            .iter()
+            .find(|button| button.command == ToolbarCommand::Redo)
+            .expect("redo button");
+        assert!(!undo.enabled);
+        assert!(!redo.enabled);
+
+        let (buttons, width, height) = toolbar_buttons(true, true, true, 192);
+        assert_eq!(width, 1416);
+        assert_eq!(height, 88);
+        assert!(
+            buttons
+                .iter()
+                .find(|button| button.command == ToolbarCommand::Undo)
+                .is_some_and(|button| button.enabled)
+        );
+        assert!(
+            buttons
+                .iter()
+                .find(|button| button.command == ToolbarCommand::Redo)
+                .is_some_and(|button| button.enabled)
+        );
+        assert!(
+            buttons
+                .iter()
+                .find(|button| button.command == ToolbarCommand::Delete)
+                .is_some_and(|button| button.enabled)
+        );
+        assert!(buttons.iter().all(|button| !button.bounds.is_empty()));
+    }
+
+    #[test]
+    fn style_panel_layout_lists_presets_picker_and_stroke_options() {
+        let color_panel = build_panel_layout(StylePanelKind::Color, 96);
+        assert_eq!(color_panel.title, "颜色");
+        assert_eq!(color_panel.width, 300);
+        assert_eq!(color_panel.height, 214);
+        assert_eq!(color_panel.items.len(), 5);
+        assert!(color_panel.slider.is_none());
+        assert_eq!(color_panel.items.len(), ANNOTATION_PRESET_COLORS.len());
+        for (index, item) in color_panel.items.iter().enumerate() {
+            let color = ANNOTATION_PRESET_COLORS[index];
+            assert_eq!(item.command, ToolbarCommand::SelectColor(color));
+            assert_eq!(item.entry, ToolbarPanelEntryLayout::Swatch(color));
+            let left = 10 + index as i32 * 32;
+            assert_eq!(item.bounds, RectI::new(left, 28, left + 26, 54));
+        }
+        let picker = color_panel.color_picker.expect("color picker");
+        assert_eq!(picker.area, RectI::new(10, 64, 290, 184));
+        assert_eq!(picker.hue, RectI::new(10, 192, 290, 206));
+        assert_eq!(picker.hue_hit, RectI::new(10, 185, 290, 213));
+
+        let stroke_panel = build_panel_layout(StylePanelKind::StrokeWidth, 96);
+        assert_eq!(stroke_panel.title, "线条粗细");
+        assert_eq!(stroke_panel.width, 300);
+        assert_eq!(stroke_panel.height, 104);
+        assert!(stroke_panel.color_picker.is_none());
+        assert_eq!(
+            stroke_panel.items.len(),
+            ANNOTATION_STROKE_WIDTH_PRESETS_DIP.len()
+        );
+        for (index, item) in stroke_panel.items.iter().enumerate() {
+            let width_dip = ANNOTATION_STROKE_WIDTH_PRESETS_DIP[index];
+            assert_eq!(item.command, ToolbarCommand::SelectStrokeWidth(width_dip));
+            assert_eq!(item.entry, ToolbarPanelEntryLayout::Stroke(width_dip));
+            let left = 10 + index as i32 * 72;
+            assert_eq!(item.bounds, RectI::new(left, 28, left + 64, 56));
+        }
+        let slider = stroke_panel.slider.expect("stroke slider");
+        assert_eq!(slider.track, RectI::new(19, 68, 281, 96));
+        assert_eq!(slider.min_dip, 1);
+        assert_eq!(slider.max_dip, 24);
+    }
+
+    #[test]
+    fn hsv_conversion_and_picker_mapping_stay_clamped() {
+        let (hue, saturation, value) = argb_to_hsv(DEFAULT_ANNOTATION_COLOR);
+        assert!((hue - 3.188).abs() < 0.01, "hue = {hue}");
+        assert!((saturation - 207.0 / 255.0).abs() < 0.001);
+        assert!((value - 1.0).abs() < 0.001);
+        assert_eq!(
+            hsv_to_argb(hue, saturation, value),
+            DEFAULT_ANNOTATION_COLOR
+        );
+        assert_eq!(argb_to_hsv(0xFFFF0000), (0.0, 1.0, 1.0));
+        assert_eq!(argb_to_hsv(0xFF00FF00), (120.0, 1.0, 1.0));
+        assert_eq!(argb_to_hsv(0xFF0000FF), (240.0, 1.0, 1.0));
+        let (gray_hue, gray_saturation, gray_value) = argb_to_hsv(0xFF808080);
+        assert_eq!(gray_hue, 0.0);
+        assert_eq!(gray_saturation, 0.0);
+        assert!((gray_value - 128.0 / 255.0).abs() < 0.001);
+        assert_eq!(argb_to_hsv(0xFF000000), (0.0, 0.0, 0.0));
+
+        let panel = build_panel_layout(StylePanelKind::Color, 96);
+        let picker = panel.color_picker.expect("color picker");
+        assert_eq!(
+            color_picker_sv(picker.area, PointI::new(picker.area.left, picker.area.top)),
+            (0.0, 1.0)
+        );
+        assert_eq!(
+            color_picker_sv(
+                picker.area,
+                PointI::new(picker.area.right, picker.area.bottom)
+            ),
+            (1.0, 0.0)
+        );
+        assert_eq!(
+            color_picker_sv(
+                picker.area,
+                PointI::new(picker.area.left - 50, picker.area.top - 50)
+            ),
+            (0.0, 1.0)
+        );
+        assert_eq!(
+            color_picker_sv(
+                picker.area,
+                PointI::new(picker.area.right + 50, picker.area.bottom + 50)
+            ),
+            (1.0, 0.0)
+        );
+        let center = PointI::new(
+            picker.area.left + picker.area.width() / 2,
+            picker.area.top + picker.area.height() / 2,
+        );
+        let (mid_saturation, mid_value) = color_picker_sv(picker.area, center);
+        assert!((mid_saturation - 0.5).abs() < 0.001);
+        assert!((mid_value - 0.5).abs() < 0.001);
+
+        assert_eq!(
+            color_picker_hue(picker.hue, PointI::new(picker.hue.left, 0)),
+            0.0
+        );
+        assert_eq!(
+            color_picker_hue(picker.hue, PointI::new(picker.hue.right, 0)),
+            360.0
+        );
+        let hue_mid = picker.hue.left + picker.hue.width() / 2;
+        assert!((color_picker_hue(picker.hue, PointI::new(hue_mid, 0)) - 180.0).abs() < 0.001);
+        assert_eq!(
+            color_picker_hue(picker.hue, PointI::new(picker.hue.left - 50, 0)),
+            0.0
+        );
+        assert_eq!(
+            color_picker_hue(picker.hue, PointI::new(picker.hue.right + 50, 0)),
+            360.0
+        );
+    }
+
+    #[test]
+    fn stroke_slider_maps_pointer_x_to_a_clamped_width() {
+        let panel = build_panel_layout(StylePanelKind::StrokeWidth, 96);
+        let slider = panel.slider.expect("stroke slider");
+        let y = slider.track.top + 2;
+        assert_eq!(
+            stroke_slider_width(&slider, PointI::new(slider.track.left, y)),
+            1
+        );
+        assert_eq!(
+            stroke_slider_width(&slider, PointI::new(slider.track.right, y)),
+            24
+        );
+        assert_eq!(
+            stroke_slider_width(&slider, PointI::new(slider.track.left - 40, y)),
+            1
+        );
+        assert_eq!(
+            stroke_slider_width(&slider, PointI::new(slider.track.right + 40, y)),
+            24
+        );
+        let midpoint = slider.track.left + (slider.track.right - slider.track.left) / 2;
+        let mid_width = stroke_slider_width(&slider, PointI::new(midpoint, y));
+        assert!((12..=13).contains(&mid_width), "mid width = {mid_width}");
+        assert_eq!(stroke_slider_fraction(&slider, 1), 0.0);
+        assert_eq!(stroke_slider_fraction(&slider, 24), 1.0);
+        assert!((stroke_slider_fraction(&slider, 12) - 11.0 / 23.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn toolbar_layout_expands_style_panels_within_the_work_area() {
+        let work = RectI::new(0, 0, 1000, 800);
+        let selection = RectI::new(100, 100, 300, 200);
+
+        let without_panel = build_toolbar_layout(false, false, false, None, selection, work, 96);
+        assert!(without_panel.panel.is_none());
+        assert_eq!(without_panel.width, 708);
+        assert_eq!(without_panel.height, 44);
+        assert_eq!(without_panel.bounds, RectI::new(100, 208, 808, 252));
+        assert_eq!(without_panel.row_bounds, RectI::new(0, 0, 708, 44));
+        assert_eq!(without_panel.buttons[0].bounds, RectI::new(6, 6, 38, 38));
+
+        let with_panel = build_toolbar_layout(
+            false,
+            false,
+            false,
+            Some(StylePanelKind::Color),
+            selection,
+            work,
+            96,
+        );
+        let panel = with_panel.panel.as_ref().expect("color panel");
+        assert_eq!(with_panel.width, 708);
+        assert_eq!(with_panel.height, 264);
+        assert_eq!(with_panel.bounds, RectI::new(100, 208, 808, 472));
+        assert_eq!(with_panel.row_bounds, RectI::new(0, 0, 708, 44));
+        assert_eq!(panel.kind, StylePanelKind::Color);
+        assert_eq!(panel.title, "颜色");
+        assert_eq!(panel.bounds, RectI::new(161, 50, 461, 264));
+        assert_eq!(panel.items[0].bounds, RectI::new(171, 78, 197, 104));
+        let picker = panel.color_picker.as_ref().expect("color picker");
+        assert_eq!(picker.area, RectI::new(171, 114, 451, 234));
+        assert_eq!(picker.hue, RectI::new(171, 242, 451, 256));
+        assert_eq!(picker.hue_hit, RectI::new(171, 235, 451, 263));
+        assert_eq!(with_panel.buttons[0].bounds, RectI::new(6, 6, 38, 38));
+
+        let low_selection = RectI::new(100, 740, 300, 790);
+        let above = build_toolbar_layout(
+            false,
+            false,
+            false,
+            Some(StylePanelKind::StrokeWidth),
+            low_selection,
+            work,
+            96,
+        );
+        let panel = above.panel.as_ref().expect("stroke panel");
+        assert_eq!(above.height, 154);
+        assert_eq!(above.bounds, RectI::new(100, 578, 808, 732));
+        assert_eq!(above.row_bounds, RectI::new(0, 110, 708, 154));
+        assert_eq!(above.buttons[0].bounds, RectI::new(6, 116, 38, 148));
+        assert_eq!(panel.bounds, RectI::new(199, 0, 499, 104));
+        assert_eq!(
+            panel.slider.as_ref().expect("slider").track,
+            RectI::new(218, 68, 480, 96)
+        );
+    }
+
+    #[test]
+    fn toolbar_hit_testing_respects_enablement_and_panel_bounds() {
+        let (buttons, _, _) = toolbar_buttons(false, false, false, 96);
+        assert_eq!(
+            hit_test_toolbar_controls(&buttons, None, PointI::new(6, 6)),
+            Some(ToolbarHit::Main(0))
+        );
+        assert_eq!(
+            hit_test_toolbar_controls(&buttons, None, PointI::new(378, 10)),
+            None
+        );
+
+        let work = RectI::new(0, 0, 1000, 800);
+        let selection = RectI::new(100, 100, 300, 200);
+        let layout = build_toolbar_layout(
+            false,
+            false,
+            false,
+            Some(StylePanelKind::Color),
+            selection,
+            work,
+            96,
+        );
+        let panel = layout.panel.as_ref().expect("panel");
+        let item_point = PointI::new(
+            panel.items[2].bounds.left + 1,
+            panel.items[2].bounds.top + 1,
+        );
+        assert_eq!(
+            hit_test_toolbar_controls(&layout.buttons, layout.panel.as_ref(), item_point),
+            Some(ToolbarHit::Panel(2))
+        );
+        let picker = panel.color_picker.as_ref().expect("color picker");
+        assert_eq!(
+            hit_test_toolbar_controls(
+                &layout.buttons,
+                layout.panel.as_ref(),
+                PointI::new(picker.area.left + 5, picker.area.top + 5)
+            ),
+            Some(ToolbarHit::ColorArea)
+        );
+        assert_eq!(
+            hit_test_toolbar_controls(
+                &layout.buttons,
+                layout.panel.as_ref(),
+                PointI::new(picker.hue.left + 5, picker.hue.top + 2)
+            ),
+            Some(ToolbarHit::HueBar)
+        );
+        assert_eq!(
+            hit_test_toolbar_controls(
+                &layout.buttons,
+                layout.panel.as_ref(),
+                PointI::new(picker.hue.left + 5, picker.hue.top - 3)
+            ),
+            Some(ToolbarHit::HueBar)
+        );
+        assert_eq!(
+            hit_test_toolbar_controls(
+                &layout.buttons,
+                layout.panel.as_ref(),
+                PointI::new(panel.bounds.left + 1, panel.bounds.top + 1)
+            ),
+            None
+        );
+        assert_eq!(
+            hit_test_toolbar_controls(&layout.buttons, layout.panel.as_ref(), PointI::new(7, 7)),
+            Some(ToolbarHit::Main(0))
+        );
+        assert_eq!(
+            hit_test_toolbar_controls(&layout.buttons, layout.panel.as_ref(), PointI::new(300, 47)),
+            None
+        );
+
+        let stroke = build_toolbar_layout(
+            false,
+            false,
+            false,
+            Some(StylePanelKind::StrokeWidth),
+            selection,
+            work,
+            96,
+        );
+        let stroke_panel = stroke.panel.as_ref().expect("stroke panel");
+        let option_point = PointI::new(
+            stroke_panel.items[0].bounds.left + 2,
+            stroke_panel.items[0].bounds.top + 2,
+        );
+        assert_eq!(
+            hit_test_toolbar_controls(&stroke.buttons, stroke.panel.as_ref(), option_point),
+            Some(ToolbarHit::Panel(0))
+        );
+        let track = stroke_panel.slider.as_ref().expect("slider").track;
+        assert_eq!(
+            hit_test_toolbar_controls(
+                &stroke.buttons,
+                stroke.panel.as_ref(),
+                PointI::new(track.left + 10, track.top + 2)
+            ),
+            Some(ToolbarHit::Slider)
+        );
+        assert_eq!(
+            hit_test_toolbar_controls(
+                &stroke.buttons,
+                stroke.panel.as_ref(),
+                PointI::new(track.left - 2, track.top + 2)
+            ),
+            Some(ToolbarHit::Slider)
+        );
+        assert_eq!(
+            hit_test_toolbar_controls(
+                &stroke.buttons,
+                stroke.panel.as_ref(),
+                PointI::new(stroke_panel.bounds.left + 1, stroke_panel.bounds.top + 1)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn toolbar_prefers_below_then_above_and_stays_in_the_work_area() {
+        let work = RectI::new(0, 0, 1000, 800);
+        let selection = RectI::new(100, 100, 300, 200);
+        assert_eq!(
+            toolbar_position(selection, work, 200, 40, 96),
+            RectI::new(100, 208, 300, 248)
+        );
+
+        let low_selection = RectI::new(100, 740, 300, 790);
+        assert_eq!(
+            toolbar_position(low_selection, work, 200, 40, 96),
+            RectI::new(100, 692, 300, 732)
+        );
+
+        let full_selection = RectI::new(0, 0, 1000, 800);
+        assert_eq!(
+            toolbar_position(full_selection, work, 200, 40, 96),
+            RectI::new(8, 752, 208, 792)
+        );
+    }
+
+    #[test]
+    fn annotation_style_scales_stroke_and_drafts_clamp_to_the_selection() {
+        let red = DEFAULT_ANNOTATION_COLOR;
+        assert_eq!(
+            annotation_style(AnnotationTool::Rectangle, red, 3, 96).stroke_width,
+            3
+        );
+        assert_eq!(
+            annotation_style(AnnotationTool::Rectangle, red, 3, 192).stroke_width,
+            6
+        );
+        let highlight = annotation_style(AnnotationTool::Highlighter, red, 3, 96);
+        assert_eq!(highlight.stroke_width, 12);
+        assert_eq!(highlight.color, 0x66FF3B30);
+        assert_eq!(mosaic_block_size(96), 12);
+        assert_eq!(mosaic_block_size(192), 24);
+
+        let selection = RectI::new(0, 0, 50, 40);
+        assert_eq!(
+            clamp_point(PointI::new(-5, 100), selection),
+            PointI::new(0, 39)
+        );
+
+        let mut draft = Annotation::rectangle(
+            RectI::new(0, 0, 0, 0),
+            annotation_style(AnnotationTool::Rectangle, red, 3, 96),
+        );
+        update_draft_shape(
+            &mut draft,
+            PointI::new(5, 5),
+            PointI::new(60, 60),
+            selection,
+            None,
+            false,
+            &mut None,
+        );
+        assert_eq!(
+            draft.shape,
+            AnnotationShape::Rectangle {
+                bounds: RectI::new(5, 5, 50, 40)
+            }
+        );
+
+        let source = Bitmap::from_bgra8(4, 4, vec![255; 64]).expect("mosaic source");
+        let mut mosaic = Annotation::mosaic(RectI::new(0, 0, 2, 2), 2, vec![0xFF000000]);
+        update_draft_shape(
+            &mut mosaic,
+            PointI::new(1, 1),
+            PointI::new(3, 3),
+            selection,
+            Some(&source),
+            false,
+            &mut None,
+        );
+        assert_eq!(
+            mosaic.shape,
+            AnnotationShape::Mosaic {
+                bounds: RectI::new(1, 1, 4, 4),
+                block_size: 2,
+                blocks: vec![0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF],
+            }
+        );
+    }
+
+    #[test]
+    fn shift_constrains_rectangles_and_ellipses_to_squares() {
+        let style = annotation_style(AnnotationTool::Rectangle, DEFAULT_ANNOTATION_COLOR, 3, 96);
+        let bounds = RectI::new(0, 0, 100, 80);
+
+        let mut rectangle = Annotation::rectangle(RectI::new(10, 10, 10, 10), style);
+        update_draft_shape(
+            &mut rectangle,
+            PointI::new(10, 10),
+            PointI::new(40, 25),
+            bounds,
+            None,
+            true,
+            &mut None,
+        );
+        assert_eq!(
+            rectangle.shape,
+            AnnotationShape::Rectangle {
+                bounds: RectI::new(10, 10, 41, 41)
+            }
+        );
+
+        let mut ellipse = Annotation::ellipse(RectI::new(10, 10, 10, 10), style);
+        update_draft_shape(
+            &mut ellipse,
+            PointI::new(80, 60),
+            PointI::new(30, 45),
+            bounds,
+            None,
+            true,
+            &mut None,
+        );
+        assert_eq!(
+            ellipse.shape,
+            AnnotationShape::Ellipse {
+                bounds: RectI::new(30, 10, 81, 61)
+            }
+        );
+
+        let mut clamped = Annotation::rectangle(RectI::new(5, 5, 5, 5), style);
+        update_draft_shape(
+            &mut clamped,
+            PointI::new(5, 5),
+            PointI::new(45, 35),
+            RectI::new(0, 0, 50, 40),
+            None,
+            true,
+            &mut None,
+        );
+        assert_eq!(
+            clamped.shape,
+            AnnotationShape::Rectangle {
+                bounds: RectI::new(5, 5, 40, 40)
+            }
+        );
+    }
+
+    #[test]
+    fn shift_locks_the_current_line_angle_instead_of_snapping() {
+        let style = annotation_style(AnnotationTool::Line, DEFAULT_ANNOTATION_COLOR, 3, 96);
+        let bounds = RectI::new(0, 0, 200, 200);
+        let anchor = PointI::new(50, 40);
+
+        let mut lock = None;
+        let mut line = Annotation::line(anchor, anchor, style);
+        update_draft_shape(
+            &mut line,
+            anchor,
+            PointI::new(62, 56),
+            bounds,
+            None,
+            false,
+            &mut lock,
+        );
+        assert_eq!(
+            line.shape,
+            AnnotationShape::Line {
+                start: anchor,
+                end: PointI::new(62, 56)
+            }
+        );
+        assert!(lock.is_none());
+
+        update_draft_shape(
+            &mut line,
+            anchor,
+            PointI::new(90, 80),
+            bounds,
+            None,
+            true,
+            &mut lock,
+        );
+        assert_eq!(
+            line.shape,
+            AnnotationShape::Line {
+                start: anchor,
+                end: PointI::new(84, 85)
+            }
+        );
+
+        update_draft_shape(
+            &mut line,
+            anchor,
+            PointI::new(60, 90),
+            bounds,
+            None,
+            true,
+            &mut lock,
+        );
+        assert_eq!(
+            line.shape,
+            AnnotationShape::Line {
+                start: anchor,
+                end: PointI::new(78, 77)
+            }
+        );
+
+        update_draft_shape(
+            &mut line,
+            anchor,
+            PointI::new(70, 50),
+            bounds,
+            None,
+            false,
+            &mut lock,
+        );
+        assert!(lock.is_none());
+        assert_eq!(
+            line.shape,
+            AnnotationShape::Line {
+                start: anchor,
+                end: PointI::new(70, 50)
+            }
+        );
+
+        let mut arrow = Annotation::arrow(anchor, anchor, style);
+        let mut arrow_lock = None;
+        update_draft_shape(
+            &mut arrow,
+            anchor,
+            PointI::new(62, 56),
+            bounds,
+            None,
+            false,
+            &mut arrow_lock,
+        );
+        update_draft_shape(
+            &mut arrow,
+            anchor,
+            PointI::new(90, 80),
+            bounds,
+            None,
+            true,
+            &mut arrow_lock,
+        );
+        assert_eq!(
+            arrow.shape,
+            AnnotationShape::Arrow {
+                start: anchor,
+                end: PointI::new(84, 85)
+            }
+        );
+
+        let clamp_bounds = RectI::new(0, 0, 100, 80);
+        let mut clamped = Annotation::arrow(anchor, anchor, style);
+        let mut clamped_lock = None;
+        update_draft_shape(
+            &mut clamped,
+            anchor,
+            PointI::new(62, 56),
+            clamp_bounds,
+            None,
+            false,
+            &mut clamped_lock,
+        );
+        update_draft_shape(
+            &mut clamped,
+            anchor,
+            PointI::new(99, 79),
+            clamp_bounds,
+            None,
+            true,
+            &mut clamped_lock,
+        );
+        assert_eq!(
+            clamped.shape,
+            AnnotationShape::Arrow {
+                start: anchor,
+                end: PointI::new(79, 79)
+            }
+        );
+
+        let mut fresh = Annotation::line(anchor, anchor, style);
+        let mut fresh_lock = None;
+        update_draft_shape(
+            &mut fresh,
+            anchor,
+            PointI::new(80, 80),
+            bounds,
+            None,
+            true,
+            &mut fresh_lock,
+        );
+        assert_eq!(
+            fresh.shape,
+            AnnotationShape::Line {
+                start: anchor,
+                end: PointI::new(80, 80)
+            }
+        );
+        update_draft_shape(
+            &mut fresh,
+            anchor,
+            PointI::new(50, 79),
+            bounds,
+            None,
+            true,
+            &mut fresh_lock,
+        );
+        assert_eq!(
+            fresh.shape,
+            AnnotationShape::Line {
+                start: anchor,
+                end: PointI::new(69, 65)
+            }
+        );
+    }
+
+    #[test]
+    fn shift_turns_pen_and_highlighter_strokes_into_straight_lines() {
+        let style = annotation_style(AnnotationTool::Pen, DEFAULT_ANNOTATION_COLOR, 3, 96);
+        let bounds = RectI::new(0, 0, 100, 80);
+        let anchor = PointI::new(10, 10);
+
+        let mut pen = Annotation::pen(vec![anchor], style);
+        let mut lock = None;
+        update_draft_shape(
+            &mut pen,
+            anchor,
+            PointI::new(20, 15),
+            bounds,
+            None,
+            false,
+            &mut lock,
+        );
+        update_draft_shape(
+            &mut pen,
+            anchor,
+            PointI::new(30, 18),
+            bounds,
+            None,
+            false,
+            &mut lock,
+        );
+        assert_eq!(
+            pen.shape,
+            AnnotationShape::Pen {
+                points: vec![anchor, PointI::new(20, 15), PointI::new(30, 18)]
+            }
+        );
+
+        update_draft_shape(
+            &mut pen,
+            anchor,
+            PointI::new(60, 40),
+            bounds,
+            None,
+            true,
+            &mut lock,
+        );
+        assert_eq!(
+            pen.shape,
+            AnnotationShape::Pen {
+                points: vec![anchor, PointI::new(60, 40)]
+            }
+        );
+
+        update_draft_shape(
+            &mut pen,
+            anchor,
+            PointI::new(70, 45),
+            bounds,
+            None,
+            true,
+            &mut lock,
+        );
+        assert_eq!(
+            pen.shape,
+            AnnotationShape::Pen {
+                points: vec![anchor, PointI::new(70, 45)]
+            }
+        );
+
+        let mut highlight = Annotation::highlight(vec![anchor, PointI::new(15, 12)], style);
+        update_draft_shape(
+            &mut highlight,
+            anchor,
+            PointI::new(50, 30),
+            bounds,
+            None,
+            true,
+            &mut lock,
+        );
+        assert_eq!(
+            highlight.shape,
+            AnnotationShape::Highlight {
+                points: vec![anchor, PointI::new(50, 30)]
+            }
+        );
+    }
+
+    #[test]
+    fn save_worker_failure_leaves_no_temporary_file() {
+        let dir = test_dir("worker-failure");
+        let destination = dir.join("missing").join("shot.png");
+        let image = Bitmap::from_bgra8(1, 1, vec![255; 4]).expect("test image");
+
+        let failure = save_image_to_temp(&image, &destination).expect_err("write should fail");
+        assert_eq!(failure.summary, "目标文件夹不存在");
+        assert!(!temp_save_path(&destination).exists());
+        fs::remove_dir_all(dir).expect("remove save test directory");
+    }
+
+    #[test]
+    fn annotation_handles_and_hit_testing_follow_z_order_and_line_endpoints() {
+        let style = annotation_style(AnnotationTool::Rectangle, DEFAULT_ANNOTATION_COLOR, 3, 96);
+        let rect = Annotation::rectangle(RectI::new(10, 10, 30, 30), style);
+        let handles = annotation_handle_rects(&rect, 8);
+        assert_eq!(handles.len(), 8);
+        assert_eq!(handles[0], point_handle_rect(PointI::new(10, 10), 8));
+        assert_eq!(
+            hit_test_annotation_handle(&rect, PointI::new(10, 10), 8),
+            Some(AnnotationHandle::Box(SelectionHandle::TopLeft))
+        );
+        assert_eq!(
+            hit_test_annotation_handle(&rect, PointI::new(30, 30), 8),
+            Some(AnnotationHandle::Box(SelectionHandle::BottomRight))
+        );
+        assert_eq!(
+            hit_test_annotation_handle(&rect, PointI::new(20, 20), 8),
+            None
+        );
+
+        let line = Annotation::line(PointI::new(1, 2), PointI::new(20, 30), style);
+        assert_eq!(
+            annotation_handle_rects(&line, 8),
+            vec![
+                point_handle_rect(PointI::new(1, 2), 8),
+                point_handle_rect(PointI::new(20, 30), 8)
+            ]
+        );
+        assert_eq!(
+            hit_test_annotation_handle(&line, PointI::new(2, 1), 8),
+            Some(AnnotationHandle::LineStart)
+        );
+        assert_eq!(
+            hit_test_annotation_handle(&line, PointI::new(21, 29), 8),
+            Some(AnnotationHandle::LineEnd)
+        );
+        assert_eq!(
+            hit_test_annotation_handle(&line, PointI::new(10, 16), 8),
+            None
+        );
+
+        assert_eq!(
+            annotation_tool_for_shape(&line.shape),
+            Some(AnnotationTool::Line)
+        );
+        assert_eq!(
+            annotation_tool_for_shape(&rect.shape),
+            Some(AnnotationTool::Rectangle)
+        );
+
+        let lower = Annotation::rectangle(RectI::new(0, 0, 8, 8), style);
+        let upper = Annotation::rectangle(RectI::new(10, 10, 30, 45), style);
+        let overlay_line = Annotation::line(PointI::new(15, 15), PointI::new(35, 15), style);
+        let annotations = vec![lower, upper, overlay_line];
+        assert_eq!(
+            hit_test_annotation(&annotations, PointI::new(4, 4), 96),
+            Some(0)
+        );
+        assert_eq!(
+            hit_test_annotation(&annotations, PointI::new(20, 40), 96),
+            Some(1)
+        );
+        assert_eq!(
+            hit_test_annotation(&annotations, PointI::new(20, 15), 96),
+            Some(2)
+        );
+        assert_eq!(
+            hit_test_annotation(&annotations, PointI::new(60, 60), 96),
+            None
+        );
+
+        let far_line = vec![Annotation::line(
+            PointI::new(15, 60),
+            PointI::new(35, 60),
+            style,
+        )];
+        assert_eq!(
+            hit_test_annotation(&far_line, PointI::new(20, 64), 96),
+            Some(0)
+        );
+        assert_eq!(
+            hit_test_annotation(&far_line, PointI::new(20, 67), 96),
+            None
+        );
+    }
+
+    #[test]
+    fn annotation_adjust_clamps_moves_resizes_shapes_and_mosaics() {
+        let style = annotation_style(AnnotationTool::Rectangle, DEFAULT_ANNOTATION_COLOR, 3, 96);
+        let canvas = RectI::new(0, 0, 100, 80);
+        let rect = Annotation::rectangle(RectI::new(10, 10, 30, 30), style);
+
+        let moved = adjust_annotation(
+            &rect,
+            AnnotationAdjustKind::Move,
+            PointI::new(200, 200),
+            canvas,
+            None,
+        );
+        assert_eq!(
+            moved.shape,
+            AnnotationShape::Rectangle {
+                bounds: RectI::new(80, 60, 100, 80)
+            }
+        );
+        let moved_back = adjust_annotation(
+            &moved,
+            AnnotationAdjustKind::Move,
+            PointI::new(-500, 0),
+            canvas,
+            None,
+        );
+        assert_eq!(
+            moved_back.shape,
+            AnnotationShape::Rectangle {
+                bounds: RectI::new(0, 60, 20, 80)
+            }
+        );
+
+        let oversized = Annotation::rectangle(RectI::new(0, 0, 120, 100), style);
+        assert_eq!(
+            adjust_annotation(
+                &oversized,
+                AnnotationAdjustKind::Move,
+                PointI::new(30, 30),
+                canvas,
+                None
+            ),
+            oversized
+        );
+
+        let expanded = adjust_annotation(
+            &rect,
+            AnnotationAdjustKind::Resize(AnnotationHandle::Box(SelectionHandle::BottomRight)),
+            PointI::new(200, 200),
+            canvas,
+            None,
+        );
+        assert_eq!(
+            expanded.shape,
+            AnnotationShape::Rectangle {
+                bounds: RectI::new(10, 10, 100, 80)
+            }
+        );
+        let collapsed = adjust_annotation(
+            &rect,
+            AnnotationAdjustKind::Resize(AnnotationHandle::Box(SelectionHandle::Left)),
+            PointI::new(50, 0),
+            canvas,
+            None,
+        );
+        assert_eq!(
+            collapsed.shape,
+            AnnotationShape::Rectangle {
+                bounds: RectI::new(29, 10, 30, 30)
+            }
+        );
+
+        let ellipse = Annotation::ellipse(RectI::new(10, 10, 30, 30), style);
+        let clipped_ellipse = adjust_annotation(
+            &ellipse,
+            AnnotationAdjustKind::Resize(AnnotationHandle::Box(SelectionHandle::Top)),
+            PointI::new(0, 25),
+            canvas,
+            None,
+        );
+        assert_eq!(
+            clipped_ellipse.shape,
+            AnnotationShape::Ellipse {
+                bounds: RectI::new(10, 29, 30, 30)
+            }
+        );
+
+        let line = Annotation::line(PointI::new(5, 5), PointI::new(40, 40), style);
+        let moved_line = adjust_annotation(
+            &line,
+            AnnotationAdjustKind::Move,
+            PointI::new(-20, 30),
+            canvas,
+            None,
+        );
+        assert_eq!(
+            moved_line.shape,
+            AnnotationShape::Line {
+                start: PointI::new(0, 35),
+                end: PointI::new(35, 70)
+            }
+        );
+        let start_line = adjust_annotation(
+            &line,
+            AnnotationAdjustKind::Resize(AnnotationHandle::LineStart),
+            PointI::new(-100, -100),
+            canvas,
+            None,
+        );
+        assert_eq!(
+            start_line.shape,
+            AnnotationShape::Line {
+                start: PointI::new(0, 0),
+                end: PointI::new(40, 40)
+            }
+        );
+        let arrow = Annotation::arrow(PointI::new(5, 5), PointI::new(40, 40), style);
+        let end_arrow = adjust_annotation(
+            &arrow,
+            AnnotationAdjustKind::Resize(AnnotationHandle::LineEnd),
+            PointI::new(100, 100),
+            canvas,
+            None,
+        );
+        assert_eq!(
+            end_arrow.shape,
+            AnnotationShape::Arrow {
+                start: PointI::new(5, 5),
+                end: PointI::new(99, 79)
+            }
+        );
+
+        let pen = Annotation::pen(
+            vec![
+                PointI::new(10, 10),
+                PointI::new(20, 10),
+                PointI::new(30, 30),
+            ],
+            style,
+        );
+        let scaled_pen = adjust_annotation(
+            &pen,
+            AnnotationAdjustKind::Resize(AnnotationHandle::Box(SelectionHandle::BottomRight)),
+            PointI::new(21, 21),
+            canvas,
+            None,
+        );
+        assert_eq!(
+            scaled_pen.shape,
+            AnnotationShape::Pen {
+                points: vec![
+                    PointI::new(10, 10),
+                    PointI::new(31, 10),
+                    PointI::new(51, 51)
+                ]
+            }
+        );
+
+        let vertical = Annotation::pen(vec![PointI::new(10, 10), PointI::new(10, 30)], style);
+        let translated_vertical = adjust_annotation(
+            &vertical,
+            AnnotationAdjustKind::Resize(AnnotationHandle::Box(SelectionHandle::TopLeft)),
+            PointI::new(-5, -5),
+            canvas,
+            None,
+        );
+        assert_eq!(
+            translated_vertical.shape,
+            AnnotationShape::Pen {
+                points: vec![PointI::new(5, 5), PointI::new(5, 30)]
+            }
+        );
+
+        let mut source = Bitmap::new(4, 4).expect("mosaic source");
+        for (index, pixel) in source.data_mut().chunks_exact_mut(4).enumerate() {
+            let x = index % 4;
+            if x < 2 {
+                pixel.copy_from_slice(&[0, 0, 200, 255]);
+            } else {
+                pixel.copy_from_slice(&[200, 0, 0, 255]);
+            }
+        }
+        let mosaic_canvas = RectI::new(0, 0, 4, 4);
+        let mosaic = Annotation::mosaic(RectI::new(0, 0, 2, 2), 2, vec![0xFF000000]);
+        let moved_mosaic = adjust_annotation(
+            &mosaic,
+            AnnotationAdjustKind::Move,
+            PointI::new(3, 0),
+            mosaic_canvas,
+            Some(&source),
+        );
+        assert_eq!(
+            moved_mosaic.shape,
+            AnnotationShape::Mosaic {
+                bounds: RectI::new(2, 0, 4, 2),
+                block_size: 2,
+                blocks: vec![0xFF0000C8]
+            }
+        );
+        let resized_mosaic = adjust_annotation(
+            &mosaic,
+            AnnotationAdjustKind::Resize(AnnotationHandle::Box(SelectionHandle::BottomRight)),
+            PointI::new(2, 2),
+            mosaic_canvas,
+            Some(&source),
+        );
+        assert_eq!(
+            resized_mosaic.shape,
+            AnnotationShape::Mosaic {
+                bounds: RectI::new(0, 0, 4, 4),
+                block_size: 2,
+                blocks: vec![0xFFC80000, 0xFF0000C8, 0xFFC80000, 0xFF0000C8]
+            }
+        );
+        let moved_without_source = adjust_annotation(
+            &mosaic,
+            AnnotationAdjustKind::Move,
+            PointI::new(2, 0),
+            mosaic_canvas,
+            None,
+        );
+        assert_eq!(
+            moved_without_source.shape,
+            AnnotationShape::Mosaic {
+                bounds: RectI::new(2, 0, 4, 2),
+                block_size: 2,
+                blocks: vec![0xFF000000]
+            }
+        );
+    }
+
+    #[test]
+    fn annotation_history_applies_undo_redo_and_translates_with_selection() {
+        let style = annotation_style(AnnotationTool::Rectangle, DEFAULT_ANNOTATION_COLOR, 3, 96);
+        let rect = Annotation::rectangle(RectI::new(1, 1, 11, 11), style);
+        let mut moved_rect = rect.clone();
+        moved_rect.translate(4, 5);
+        let add = AnnotationEdit::Add {
+            index: 0,
+            annotation: rect.clone(),
+        };
+        let replace = AnnotationEdit::Replace {
+            index: 0,
+            before: rect.clone(),
+            after: moved_rect.clone(),
+        };
+        let delete = AnnotationEdit::Delete {
+            index: 0,
+            annotation: moved_rect.clone(),
+        };
+
+        let mut annotations = Vec::new();
+        assert!(apply_annotation_edit(&mut annotations, &add, true));
+        assert_eq!(annotations, vec![rect.clone()]);
+        assert!(apply_annotation_edit(&mut annotations, &add, false));
+        assert!(annotations.is_empty());
+        assert!(apply_annotation_edit(&mut annotations, &add, true));
+
+        assert!(apply_annotation_edit(&mut annotations, &replace, true));
+        assert_eq!(annotations[0], moved_rect);
+        assert!(apply_annotation_edit(&mut annotations, &replace, false));
+        assert_eq!(annotations[0], rect);
+        assert!(apply_annotation_edit(&mut annotations, &replace, true));
+
+        assert!(apply_annotation_edit(&mut annotations, &delete, true));
+        assert!(annotations.is_empty());
+        assert!(apply_annotation_edit(&mut annotations, &delete, false));
+        assert_eq!(annotations[0], moved_rect);
+
+        let stale = AnnotationEdit::Delete {
+            index: 0,
+            annotation: rect.clone(),
+        };
+        let before_stale = annotations.clone();
+        assert!(!apply_annotation_edit(&mut annotations, &stale, true));
+        assert_eq!(annotations, before_stale);
+        let out_of_range = AnnotationEdit::Add {
+            index: 5,
+            annotation: rect.clone(),
+        };
+        assert!(!apply_annotation_edit(
+            &mut annotations,
+            &out_of_range,
+            true
+        ));
+        assert_eq!(annotations, before_stale);
+
+        let edits = vec![add, replace, delete];
+        let translated = translated_edits(&edits, 10, -5);
+        let mut expected_rect = rect.clone();
+        expected_rect.translate(10, -5);
+        let mut expected_moved = moved_rect.clone();
+        expected_moved.translate(10, -5);
+
+        let mut state = Vec::new();
+        assert!(apply_annotation_edit(&mut state, &translated[0], true));
+        assert_eq!(state, vec![expected_rect.clone()]);
+        assert!(apply_annotation_edit(&mut state, &translated[1], true));
+        assert_eq!(state, vec![expected_moved.clone()]);
+        assert!(apply_annotation_edit(&mut state, &translated[2], true));
+        assert!(state.is_empty());
+
+        assert!(apply_annotation_edit(&mut state, &translated[2], false));
+        assert_eq!(state, vec![expected_moved]);
+        assert!(apply_annotation_edit(&mut state, &translated[1], false));
+        assert_eq!(state, vec![expected_rect]);
+        assert!(apply_annotation_edit(&mut state, &translated[0], false));
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn style_reedit_helpers_preserve_highlight_and_merge_continuous_edits() {
+        let base = DEFAULT_ANNOTATION_COLOR;
+        let highlight = annotation_style(AnnotationTool::Highlighter, base, 4, 96);
+        assert_eq!(
+            highlight.color,
+            (HIGHLIGHTER_ALPHA << 24) | (base & 0x00FF_FFFF)
+        );
+        assert_eq!(highlight.stroke_width, 16);
+        assert_eq!(opaque_annotation_color(highlight.color), base);
+        assert_eq!(
+            style_width_dip_from_stroke(AnnotationTool::Highlighter, 16, 96),
+            4
+        );
+        assert_eq!(
+            style_width_dip_from_stroke(AnnotationTool::Highlighter, 32, 192),
+            4
+        );
+        assert_eq!(
+            style_width_dip_from_stroke(AnnotationTool::Rectangle, 6, 192),
+            3
+        );
+        assert_eq!(
+            style_width_dip_from_stroke(AnnotationTool::Rectangle, 100, 96),
+            ANNOTATION_STROKE_WIDTH_MAX_DIP
+        );
+        let updated_highlight = annotation_style(AnnotationTool::Highlighter, 0xFF00FF00, 5, 96);
+        assert_eq!(updated_highlight.color, 0x6600FF00);
+        assert_eq!(updated_highlight.stroke_width, 20);
+
+        let before = Annotation::rectangle(
+            RectI::new(0, 0, 10, 10),
+            annotation_style(AnnotationTool::Rectangle, base, 3, 96),
+        );
+        let mut annotations = vec![before.clone()];
+        let origin = StyleEditOrigin {
+            index: 0,
+            before: before.clone(),
+        };
+        annotations[0].style = annotation_style(AnnotationTool::Rectangle, 0xFF00FF00, 3, 96);
+        annotations[0].style = annotation_style(AnnotationTool::Rectangle, 0xFF00FF00, 5, 96);
+        let edit = style_edit_from_origin(origin, &annotations).expect("style replace");
+        assert_eq!(
+            edit,
+            AnnotationEdit::Replace {
+                index: 0,
+                before,
+                after: annotations[0].clone()
+            }
+        );
+
+        let unchanged_origin = StyleEditOrigin {
+            index: 0,
+            before: annotations[0].clone(),
+        };
+        assert_eq!(style_edit_from_origin(unchanged_origin, &annotations), None);
+        let stale_origin = StyleEditOrigin {
+            index: 9,
+            before: annotations[0].clone(),
+        };
+        assert_eq!(style_edit_from_origin(stale_origin, &annotations), None);
+    }
+
+    #[test]
+    fn editing_hint_reflects_annotation_selection() {
+        let selection = Some(RectI::new(0, 0, 20, 10));
+        assert_eq!(editing_hint(selection, false), selection_hint(selection));
+        let selected = editing_hint(selection, true);
+        assert!(selected.contains("Delete"));
+        assert!(selected.contains("取消选中"));
+        assert_eq!(editing_hint(None, true), DEFAULT_OVERLAY_HINT);
+    }
+
+    #[test]
+    fn pin_helpers_clamp_dimensions_fit_and_requested_zoom() {
+        let source = Bitmap::from_bgra8(200, 100, vec![0; 200 * 100 * 4]).expect("bitmap");
+        assert_eq!(
+            pin_display_dimensions(&source, 100).expect("100%"),
+            (200, 100)
+        );
+        assert_eq!(
+            pin_display_dimensions(&source, 150).expect("150%"),
+            (300, 150)
+        );
+        assert_eq!(pin_display_dimensions(&source, 10).expect("10%"), (20, 10));
+        assert_eq!(
+            pin_display_dimensions(&source, PIN_ZOOM_MAX).expect("800%"),
+            (1600, 800)
+        );
+        let huge = Bitmap::from_bgra8(4096, 4096, vec![0; 4096 * 4096 * 4]).expect("huge");
+        assert!(pin_display_dimensions(&huge, PIN_ZOOM_MAX).is_err());
+
+        let work = RectI::new(0, 0, 1200, 800);
+        assert_eq!(pin_auto_fit_zoom(&source, work), 100);
+        let large = Bitmap::from_bgra8(2400, 1600, vec![0; 2400 * 1600 * 4]).expect("large");
+        assert_eq!(pin_auto_fit_zoom(&large, work), 50);
+        let tall = Bitmap::from_bgra8(100, 3200, vec![0; 100 * 3200 * 4]).expect("tall");
+        assert_eq!(pin_auto_fit_zoom(&tall, work), 25);
+    }
+
+    #[test]
+    fn pin_source_deduplication_matches_identical_pixels() {
+        let source =
+            Arc::new(Bitmap::from_bgra8(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).expect("bitmap"));
+        let same = Arc::new((*source).clone());
+        let different =
+            Arc::new(Bitmap::from_bgra8(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 9]).expect("bitmap"));
+        let pins = [(7, &source)];
+        let existing = || pins.iter().map(|(id, source)| (*id, *source));
+        assert_eq!(find_pin_with_source(existing(), &same), Some(7));
+        assert_eq!(find_pin_with_source(existing(), &different), None);
+    }
+
+    #[test]
+    fn pin_hotkey_pins_selection_while_editing_and_clipboard_when_idle() {
+        assert_eq!(
+            pin_hotkey_action(Phase::Idle, false),
+            PinHotkeyAction::PinClipboard
+        );
+        assert_eq!(
+            pin_hotkey_action(Phase::Editing, false),
+            PinHotkeyAction::PinCapture
+        );
+        assert_eq!(
+            pin_hotkey_action(Phase::Editing, true),
+            PinHotkeyAction::Ignore
+        );
+        assert_eq!(
+            pin_hotkey_action(Phase::Capturing, false),
+            PinHotkeyAction::Ignore
+        );
+        assert_eq!(
+            pin_hotkey_action(Phase::Selecting, false),
+            PinHotkeyAction::Ignore
+        );
+        assert_eq!(
+            pin_hotkey_action(Phase::Copying, false),
+            PinHotkeyAction::Ignore
+        );
+        assert_eq!(
+            pin_hotkey_action(Phase::Saving, false),
+            PinHotkeyAction::Ignore
+        );
+    }
+
+    #[test]
+    fn pin_positions_clamp_frame_bounds_and_work_area_selection() {
+        let work = RectI::new(100, 50, 900, 650);
+        let size = SizeU::new(300, 200);
+        assert_eq!(
+            clamp_pin_position(PointI::new(0, 0), size, work),
+            PointI::new(100, 50)
+        );
+        assert_eq!(
+            clamp_pin_position(PointI::new(1000, 1000), size, work),
+            PointI::new(600, 450)
+        );
+        assert_eq!(
+            clamp_pin_position(PointI::new(400, 300), size, work),
+            PointI::new(400, 300)
+        );
+        assert_eq!(
+            pin_frame_bounds(PointI::new(400, 300), size, 12),
+            RectI::new(388, 288, 712, 512)
+        );
+        assert_eq!(pin_shadow_padding(96), 12);
+        assert_eq!(pin_shadow_padding(144), 18);
+
+        let monitors = vec![
+            MonitorInfo {
+                device_name: "A".to_owned(),
+                bounds: RectI::new(0, 0, 1920, 1080),
+                work_area: RectI::new(0, 0, 1920, 1040),
+                dpi: 96,
+                is_primary: true,
+            },
+            MonitorInfo {
+                device_name: "B".to_owned(),
+                bounds: RectI::new(1920, 0, 3840, 1080),
+                work_area: RectI::new(1920, 0, 3840, 1040),
+                dpi: 144,
+                is_primary: false,
+            },
+        ];
+        assert_eq!(
+            nearest_pin_work_area(PointI::new(1950, 100), size, &monitors),
+            Some(RectI::new(1920, 0, 3840, 1040))
+        );
+        assert_eq!(
+            nearest_pin_work_area(PointI::new(100, 100000), size, &monitors),
+            Some(RectI::new(0, 0, 1920, 1040))
+        );
+        assert_eq!(
+            pin_monitor_at(PointI::new(2000, 100), &monitors).map(|monitor| monitor.dpi),
+            Some(144)
+        );
+    }
+
+    #[test]
+    fn tray_tooltip_mentions_pin_hotkey_only_when_configured() {
+        assert_eq!(tray_tooltip("Alt+D", None), "Dimple — Alt+D 截图");
+        assert_eq!(
+            tray_tooltip("Alt+D", Some("Alt+P")),
+            "Dimple — Alt+D 截图，Alt+P 贴图"
+        );
+    }
+}

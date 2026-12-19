@@ -1,0 +1,38 @@
+# Rust / Cargo build output
+/target/
+/target-*/
+**/*.rs.bk
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.rlib
+*.rmeta
+
+# Temporary files and logs
+*.log
+*.tmp
+*.temp
+*.bak
+/tmp/
+/temp/
+
+# IDE and editor state
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
