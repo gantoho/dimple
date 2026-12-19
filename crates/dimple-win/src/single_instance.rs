@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::error::{WinError, WinResultExt};
+use crate::util::wide_string;
 
 const INSTANCE_NAME: &str = "Local\\Dimple.SingleInstance";
 
@@ -88,10 +89,6 @@ pub fn broadcast_command(message: u32, command: u32) -> Result<(), WinError> {
         )
     }
     .context("PostMessageW(single-instance command)")
-}
-
-fn wide_string(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]

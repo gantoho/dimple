@@ -14,7 +14,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXDRAG, SM_CYDRAG,
+    GetCursorPos, GetSystemMetrics, SM_CXDRAG, SM_CYDRAG, SetCursorPos,
 };
 
 use crate::error::{WinError, WinResultExt};
@@ -103,6 +103,17 @@ pub fn settle_desktop_composition() {
         unsafe { DwmFlush() }.ok();
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Moves the cursor to an absolute screen position in physical pixels.
+///
+/// The input system synthesizes the corresponding mouse move afterwards, so
+/// in-progress mouse gestures naturally follow the new position — this is how
+/// keyboard pixel-nudging "moves the mouse" during a capture session.
+pub fn set_cursor_position(point: PointI) -> Result<(), WinError> {
+    // SAFETY: SetCursorPos takes plain coordinates and has no pointer
+    // arguments; failure is reported instead of silently ignored.
+    unsafe { SetCursorPos(point.x, point.y) }.context("SetCursorPos")
 }
 
 /// Formats a local timestamp suitable for a default screenshot file name.

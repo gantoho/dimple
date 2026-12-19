@@ -23,6 +23,7 @@ use windows::core::PCWSTR;
 
 use crate::error::{WinError, WinResultExt};
 use crate::gdi::{MemoryDc, OwnedBitmap, ScreenDc, SelectedBitmapGuard};
+use crate::util::wide_string;
 
 /// Supersampling factor used for GDI drawing before the box downsample.
 const SS: i32 = 4;
@@ -65,6 +66,7 @@ pub enum ToolbarIcon {
     Line,
     Arrow,
     Pen,
+    Text,
     Highlighter,
     Mosaic,
     Color,
@@ -1200,6 +1202,11 @@ fn draw_icon(
             }
             painter.polyline(&points, false, 1.0)?;
         }
+        ToolbarIcon::Text => {
+            // A simple "T": top bar and stem.
+            painter.polyline(&[(5.0, 6.0), (19.0, 6.0)], false, 1.0)?;
+            painter.polyline(&[(12.0, 6.0), (12.0, 19.0)], false, 1.0)?;
+        }
         ToolbarIcon::Highlighter => {
             painter.fill_polygon(&[
                 (8.5, 11.5),
@@ -1681,10 +1688,6 @@ fn colorref_from_argb(color: u32) -> COLORREF {
     let green = (color >> 8) & 0xFF;
     let blue = color & 0xFF;
     COLORREF(red | (green << 8) | (blue << 16))
-}
-
-fn wide_string(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ use windows::core::PCWSTR;
 use crate::error::{WinError, WinResultExt};
 use crate::gdi::{MemoryDc, OwnedBitmap, ScreenDc, SelectedBitmapGuard};
 use crate::theme::Theme;
+use crate::util::wide_string;
 
 const SS: i32 = 4;
 
@@ -2257,10 +2258,6 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
     )?;
 
     downsample_canvas(&mut canvas, surface.width, surface.height)
-}
-
-fn wide_string(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]

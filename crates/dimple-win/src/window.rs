@@ -35,16 +35,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_SYSMENU,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
+    WM_IME_SETCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::PCWSTR;
 
 use crate::error::{WinError, WinResultExt};
+use crate::util::wide_string;
 
 const WINDOW_CLASS_NAME: &str = "DimpleNativeWindow";
 /// Private thread message used to wake `GetMessageW` after a window procedure
@@ -157,14 +158,6 @@ impl WindowHandle {
         } else {
             Err(WinError::last_os_error("InvalidateRect"))
         }
-    }
-
-    pub fn post_close(self) -> Result<(), WinError> {
-        // SAFETY: Posting a message does not dereference the HWND in this
-        // thread. The target window may already be gone, in which case the
-        // API returns the corresponding error.
-        unsafe { PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0)) }
-            .context("PostMessageW(WM_CLOSE)")
     }
 
     /// Posts an application-defined message (`WM_APP` and above).
@@ -338,7 +331,7 @@ impl WindowHandle {
 }
 
 /// A typed message delivered to a [`Window`] handler on the UI thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowEvent {
     pub handle: WindowHandle,
     pub kind: WindowEventKind,
@@ -353,7 +346,7 @@ pub struct KeyModifiers {
     pub win: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowEventKind {
     Paint,
     Close,
@@ -363,6 +356,24 @@ pub enum WindowEventKind {
     KeyDown {
         virtual_key: u32,
         modifiers: KeyModifiers,
+    },
+    /// A key was released; the capture session uses this to re-close the IME
+    /// keyboard after user toggles such as a bare Shift tap (ADR-0021).
+    KeyUp {
+        virtual_key: u32,
+        modifiers: KeyModifiers,
+    },
+    /// A printable character was typed (from `TranslateMessage`/`WM_CHAR`).
+    Char {
+        ch: char,
+    },
+    /// Input-method composition state changed on a window with the IME
+    /// allowed (in-place text editing): `result` is text committed by the IME
+    /// and `preview` the in-progress composition string.
+    ImeComposition {
+        result: String,
+        preview: String,
+        cursor: usize,
     },
     /// The window gained or lost foreground activation.
     Activated {
@@ -667,6 +678,7 @@ fn dispatch_pending_events() {
             continue;
         }
 
+        let handle = event.handle;
         let outcome = catch_unwind(AssertUnwindSafe(|| handler(event)));
         if outcome.is_err() {
             // A Rust panic must not unwind through a Win32 window procedure.
@@ -674,13 +686,10 @@ fn dispatch_pending_events() {
             std::process::abort();
         }
 
-        let still_alive = event.handle.is_valid();
+        let still_alive = handle.is_valid();
         if still_alive {
             RUNTIME.with(|runtime| {
-                runtime
-                    .borrow_mut()
-                    .handlers
-                    .insert(event.handle.raw, handler);
+                runtime.borrow_mut().handlers.insert(handle.raw, handler);
             });
         }
     }
@@ -849,10 +858,6 @@ fn window_is_valid(hwnd: HWND) -> bool {
     unsafe { IsWindow(Some(hwnd)).as_bool() }
 }
 
-fn wide_string(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn current_key_modifiers() -> KeyModifiers {
     // SAFETY: GetKeyState reads this thread's message-synchronized keyboard
     // state and has no pointer preconditions.
@@ -927,8 +932,46 @@ unsafe extern "system" fn window_proc(
                 default_proc(hwnd, message, wparam, lparam)
             }
         }
+        WM_IME_SETCONTEXT => {
+            // Never let an input method attach to Dimple's own windows (the
+            // same mechanism Qt/Snipaste uses): swallowing this message keeps
+            // letter keys as plain WM_KEYDOWN instead of pinyin composition
+            // (ADR-0021). In-place text editing is the one exception — it
+            // needs real IME input (interaction spec 3.5).
+            if crate::text_edit::ime_allowed() {
+                default_proc(hwnd, message, wparam, lparam)
+            } else {
+                LRESULT(0)
+            }
+        }
+        WM_IME_COMPOSITION => {
+            // Text editing forwards the committed result and the composition
+            // preview so the editing text renders like the final primitive.
+            // The message is fully consumed here: DefWindowProc would
+            // re-derive the result as WM_IME_CHAR/WM_CHAR and double-insert.
+            let composition = crate::text_edit::read_composition(hwnd);
+            queue_event(event(WindowEventKind::ImeComposition {
+                result: composition.result,
+                preview: composition.preview,
+                cursor: composition.cursor,
+            }));
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                queue_event(event(WindowEventKind::Char { ch }));
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             queue_event(event(WindowEventKind::KeyDown {
+                virtual_key: wparam.0 as u32,
+                modifiers: current_key_modifiers(),
+            }));
+            LRESULT(0)
+        }
+        WM_KEYUP => {
+            queue_event(event(WindowEventKind::KeyUp {
                 virtual_key: wparam.0 as u32,
                 modifiers: current_key_modifiers(),
             }));
@@ -1096,12 +1139,6 @@ mod tests {
     fn mouse_coordinates_are_signed_16_bit_values() {
         let packed = LPARAM(((50u16 as usize) << 16 | 0xFFF6u16 as usize) as isize);
         assert_eq!(lparam_xy(packed), (-10, 50));
-    }
-
-    #[test]
-    fn wide_string_is_nul_terminated() {
-        let units = wide_string("F1");
-        assert_eq!(units, vec![b'F' as u16, b'1' as u16, 0]);
     }
 
     #[test]

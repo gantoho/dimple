@@ -117,10 +117,6 @@ impl HotkeyBinding {
         self.virtual_key
     }
 
-    pub fn to_config_string(self) -> String {
-        self.to_string()
-    }
-
     pub fn register(self, window: WindowHandle, id: i32) -> Result<(), WinError> {
         register(window, id, self.virtual_key, self.modifiers)
     }
