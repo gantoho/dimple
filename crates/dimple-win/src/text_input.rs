@@ -1,0 +1,803 @@
+//! Native multi-line text entry for the text annotation tool (interaction
+//! spec 3.5).
+//!
+//! The control is a standard EDIT window so the input method renders its own
+//! composition preview and candidate panel (TSF input methods never render
+//! that UI for custom-drawn windows) and Chinese IME input, caret, selection,
+//! copy/paste and multi-line editing come from the system. The window is
+//! color-keyed transparent so the typed text floats on the frozen screenshot
+//! in the annotation color without a visible input box. The color key is kept
+//! close to the annotation color so anti-aliased glyph edges do not pick up a
+//! strong foreign-colored halo. A full-window region keeps every pixel of the
+//! input clickable despite the color-key transparency.
+//!
+//! The input auto-sizes to its content (including an active IME composition)
+//! and never soft-wraps: Enter inserts a line break, long lines grow right.
+//!
+//! A subclass forwards three session-level decisions to the owner window:
+//! `MSG_TEXT_COMMIT` (Ctrl+Enter), `MSG_TEXT_CANCEL` (Esc or a right-click
+//! without dragging) and `MSG_TEXT_MOVED` (after a right-drag). Commit and
+//! cancel are suppressed while an IME composition is active so the input
+//! method keeps ownership of these keys.
+
+use dimple_core::{PointI, RectI};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateRectRgn, CreateSolidBrush, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CALCRECT, DT_EXPANDTABS, DT_NOPREFIX, DT_SINGLELINE, DeleteObject, DrawTextW,
+    FF_DONTCARE, GetDC, GetTextMetricsW, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetTextColor, SetWindowRgn, TEXTMETRICW,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{EM_SCROLLCARET, EM_SETRECTNP, EM_SETSEL};
+use windows::Win32::UI::Input::Ime::{
+    GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, ES_MULTILINE,
+    ES_NOHIDESEL, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, LWA_COLORKEY, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, WINDOW_STYLE, WM_CHAR, WM_CLEAR, WM_CUT, WM_IME_CHAR, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_MOUSEMOVE, WM_PASTE,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFONT, WM_SETTEXT, WM_UNDO, WNDPROC, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::error::{WinError, WinResultExt};
+use crate::window::WindowHandle;
+
+/// Inset between the text area and the input window edge, in physical pixels.
+/// The annotation anchors at the text area, not at the window edge.
+pub const TEXT_PADDING: i32 = 3;
+
+/// Posted to the owner window when the user commits the text (Ctrl+Enter).
+pub const MSG_TEXT_COMMIT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 20;
+/// Posted to the owner window when the user abandons the text (Esc or a
+/// right-click without dragging).
+pub const MSG_TEXT_CANCEL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 21;
+/// Posted after a right-drag move; `wparam`/`lparam` carry the new screen
+/// origin of the input.
+pub const MSG_TEXT_MOVED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 22;
+
+thread_local! {
+    /// Colors of the active text input. `WM_CTLCOLOREDIT` is delivered to the
+    /// input's owner window (see `owner_ctl_color`), not to the EDIT itself.
+    static ACTIVE_COLORS: std::cell::Cell<Option<(usize, u32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Paints the active text input transparently in its annotation color.
+///
+/// Called from the owner window's `WM_CTLCOLOREDIT` handling; returns the
+/// color-keyed brush that makes the input float on the frozen screenshot.
+pub(crate) fn owner_ctl_color(hdc: HDC) -> Option<LRESULT> {
+    ACTIVE_COLORS.with(|colors| {
+        let (brush, text_color) = colors.get()?;
+        // SAFETY: The DC belongs to the control being painted; the brush is
+        // owned by the active `TextInput` for the duration of its lifetime.
+        unsafe {
+            let _ = SetTextColor(hdc, COLORREF(text_color));
+            let _ = SetBkColor(hdc, key_color_for(COLORREF(text_color)));
+        }
+        Some(LRESULT(brush as isize))
+    })
+}
+
+/// Converts an `0xAARRGGBB` annotation color to a GDI `COLORREF`.
+fn colorref_from_argb(argb: u32) -> COLORREF {
+    let red = (argb >> 16) & 0xFF;
+    let green = (argb >> 8) & 0xFF;
+    let blue = argb & 0xFF;
+    COLORREF(red | (green << 8) | (blue << 16))
+}
+
+/// Chooses the color-key behind the text.
+///
+/// Color-keyed layered windows only make exact key pixels transparent, so
+/// anti-aliased glyph edges are blended with the key color. Keeping the key
+/// near the annotation color turns that blend into a subtle shade of the same
+/// color instead of a visible foreign-colored halo; the fixed offset keeps
+/// opaque glyph pixels distinct from the key.
+fn key_color_for(colorref: COLORREF) -> COLORREF {
+    let red = colorref.0 & 0xFF;
+    let green = (colorref.0 >> 8) & 0xFF;
+    let blue = (colorref.0 >> 16) & 0xFF;
+    let (red, green, blue) = if red.max(green).max(blue) > 80 {
+        (
+            red.saturating_sub(48),
+            green.saturating_sub(48),
+            blue.saturating_sub(48),
+        )
+    } else {
+        (
+            (red + 96).min(255),
+            (green + 96).min(255),
+            (blue + 96).min(255),
+        )
+    };
+    COLORREF(red | (green << 8) | (blue << 16))
+}
+
+fn normalize_line_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// The formatted text of an EDIT control, normalized to `\n` line breaks.
+fn window_text(hwnd: HWND) -> String {
+    // SAFETY: The control is live while this function is called.
+    unsafe {
+        let length = GetWindowTextLengthW(hwnd);
+        if length <= 0 {
+            return String::new();
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        let written = GetWindowTextW(hwnd, &mut buffer);
+        let raw = String::from_utf16_lossy(&buffer[..written as usize]);
+        normalize_line_breaks(&raw)
+    }
+}
+
+/// Encodes `text` with CRLF line breaks for `WM_SETTEXT`, NUL-terminated.
+fn wide_text_for_edit(text: &str) -> Vec<u16> {
+    let normalized = normalize_line_breaks(text);
+    let mut wide = Vec::with_capacity(normalized.len() + 1);
+    for (index, line) in normalized.split('\n').enumerate() {
+        if index > 0 {
+            wide.push(b'\r' as u16);
+            wide.push(b'\n' as u16);
+        }
+        wide.extend(line.encode_utf16());
+    }
+    wide.push(0);
+    wide
+}
+
+/// Reads the active IME composition string, if any, for sizing.
+fn composition_text(hwnd: HWND) -> Vec<u16> {
+    // SAFETY: `hwnd` is the live EDIT control; the composition buffer is
+    // allocated with the byte count reported by the input method.
+    unsafe {
+        let context = ImmGetContext(hwnd);
+        if context.is_invalid() {
+            return Vec::new();
+        }
+        let bytes = ImmGetCompositionStringW(context, GCS_COMPSTR, None, 0);
+        let mut buffer = Vec::new();
+        if bytes > 0 {
+            buffer.resize((bytes as usize).div_ceil(2), 0);
+            let copied = ImmGetCompositionStringW(
+                context,
+                GCS_COMPSTR,
+                Some(buffer.as_mut_ptr().cast()),
+                bytes as u32,
+            );
+            if copied > 0 {
+                buffer.truncate((copied as usize) / 2);
+            } else {
+                buffer.clear();
+            }
+        }
+        let _ = ImmReleaseContext(hwnd, context);
+        buffer
+    }
+}
+
+/// Keeps every input pixel hit-testable despite color-key transparency.
+fn apply_full_region(hwnd: HWND, width: i32, height: i32) {
+    // SAFETY: The region is freshly created and handed to the window; if the
+    // call fails it is still owned here and deleted.
+    unsafe {
+        let region = CreateRectRgn(0, 0, width.max(1), height.max(1));
+        if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), true) == 0 {
+            let _ = DeleteObject(HGDIOBJ(region.0));
+        }
+    }
+}
+
+const MEASURE_FORMAT: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT =
+    windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
+        DT_CALCRECT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_EXPANDTABS.0,
+    );
+
+fn measure_width(dc: HDC, buffer: &mut [u16]) -> i32 {
+    if buffer.is_empty() {
+        return 0;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: `dc` has the text font selected and `buffer` is live.
+    unsafe {
+        let _ = DrawTextW(dc, buffer, &mut rect, MEASURE_FORMAT);
+    }
+    (rect.right - rect.left).max(0)
+}
+
+/// Resizes the input to fit its current text and IME composition without
+/// wrapping, keeping the top-left corner anchored.
+fn update_layout(hwnd: HWND, font: HFONT, font_px: i32, composing: bool) {
+    // SAFETY: `hwnd` is the live EDIT control; GetDC returns a DC that is
+    // released before returning.
+    let dc = unsafe { GetDC(Some(hwnd)) };
+    if dc.0.is_null() {
+        return;
+    }
+    // SAFETY: `font` is the control's live font and `dc` is valid for this
+    // call; the previous object is restored before releasing the DC.
+    let previous = unsafe { SelectObject(dc, HGDIOBJ(font.0)) };
+    let mut metrics = TEXTMETRICW::default();
+    let has_metrics = if !previous.is_invalid() {
+        // SAFETY: The DC has the control's font selected and `metrics` is a
+        // valid out-pointer.
+        unsafe { GetTextMetricsW(dc, &mut metrics) }.as_bool()
+    } else {
+        false
+    };
+    let line_height = if has_metrics {
+        (metrics.tmHeight + metrics.tmExternalLeading).max(font_px)
+    } else {
+        font_px
+    };
+
+    let text = window_text(hwnd);
+    let mut lines = 0i32;
+    let mut max_width = 0i32;
+    for line in text.split('\n') {
+        lines = lines.saturating_add(1);
+        let mut buffer: Vec<u16> = line.encode_utf16().collect();
+        max_width = max_width.max(measure_width(dc, &mut buffer));
+    }
+    if composing {
+        let mut buffer = composition_text(hwnd);
+        if !buffer.is_empty() {
+            // The composition preview grows from the caret; reserving its
+            // width on the widest line plus a caret allowance is enough for
+            // the control to lay out without clipping.
+            let preview = measure_width(dc, &mut buffer);
+            max_width = max_width.saturating_add(preview.saturating_add(font_px));
+        }
+    }
+    if !previous.is_invalid() {
+        // SAFETY: Restores the DC's original font before releasing the DC.
+        unsafe {
+            let _ = SelectObject(dc, previous);
+        }
+    }
+    // SAFETY: The DC came from GetDC(Some(hwnd)).
+    unsafe {
+        let _ = ReleaseDC(Some(hwnd), dc);
+    }
+
+    let padding = TEXT_PADDING.max(0);
+    let minimum_width = font_px.saturating_mul(2);
+    let inner_width = max_width.saturating_add(2).max(minimum_width).max(1);
+    let inner_height = line_height
+        .saturating_mul(lines.max(1))
+        .saturating_add(2)
+        .max(1);
+    let width = inner_width.saturating_add(padding.saturating_mul(2));
+    let height = inner_height.saturating_add(padding.saturating_mul(2));
+
+    let mut current = RECT::default();
+    // SAFETY: `current` is a valid out-pointer and the window is live.
+    let _ = unsafe { GetWindowRect(hwnd, &mut current) };
+    if current.right.saturating_sub(current.left) != width
+        || current.bottom.saturating_sub(current.top) != height
+    {
+        // SAFETY: Resizing keeps the top-left corner and z-order/activation.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                width,
+                height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+    apply_full_region(hwnd, width, height);
+
+    let mut text_rect = RECT {
+        left: padding,
+        top: padding,
+        right: width.saturating_sub(padding).max(padding + inner_width),
+        bottom: height.saturating_sub(padding).max(padding + inner_height),
+    };
+    // SAFETY: `text_rect` is a valid RECT for the synchronous call; the
+    // control is multiline so the formatting rectangle applies.
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            EM_SETRECTNP,
+            Some(WPARAM(0)),
+            Some(LPARAM(std::ptr::addr_of_mut!(text_rect) as isize)),
+        );
+        let _ = SendMessageW(hwnd, EM_SCROLLCARET, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
+}
+
+struct SubclassState {
+    original: WNDPROC,
+    notify: HWND,
+    composing: bool,
+    key_brush: HBRUSH,
+    font: HFONT,
+    font_px: i32,
+    dragging: bool,
+    drag_moved: bool,
+    last_mouse: (i32, i32),
+}
+
+/// A live EDIT window on top of a capture overlay.
+pub struct TextInput {
+    hwnd: HWND,
+    state: *mut SubclassState,
+}
+
+impl TextInput {
+    /// Creates the transparent input as an owned popup of `parent` and routes
+    /// commit/cancel/move events to `notify`. `font_px` is the font size and
+    /// `text_color_argb` the `0xAARRGGBB` text color in physical pixels.
+    pub fn create(
+        parent: WindowHandle,
+        bounds: RectI,
+        font_px: i32,
+        text_color_argb: u32,
+        notify: WindowHandle,
+    ) -> Result<Self, WinError> {
+        // SAFETY: A null module name asks for this executable's module handle,
+        // which is process-lifetime and only converted to HINSTANCE.
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }
+            .context("GetModuleHandleW(text input)")?
+            .into();
+        let font_px = font_px.max(1);
+        let style = WINDOW_STYLE(
+            (WS_POPUP | WS_VISIBLE).0
+                | (ES_MULTILINE | ES_AUTOHSCROLL | ES_NOHIDESEL | ES_WANTRETURN) as u32,
+        );
+        // SAFETY: All string pointers are live for the call; `parent` is the
+        // popup's owner, keeping the input above the overlay (flip-model swap
+        // chains do not compose child windows).
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST,
+                w!("EDIT"),
+                w!(""),
+                style,
+                bounds.left,
+                bounds.top,
+                bounds.width().max(1),
+                bounds.height().max(1),
+                Some(parent.hwnd()),
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .context("CreateWindowExW(EDIT)")?;
+
+        // SAFETY: The font parameters are plain values; the handle is owned
+        // by the subclass state and deleted on destroy.
+        let font = unsafe {
+            windows::Win32::Graphics::Gdi::CreateFontW(
+                -font_px,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                w!("Microsoft YaHei UI"),
+            )
+        };
+        // SAFETY: The font handle is valid for this control's lifetime.
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+
+        let text_color = colorref_from_argb(text_color_argb);
+        let key_color = key_color_for(text_color);
+        // SAFETY: The brush is a plain GDI object owned by the subclass state.
+        let key_brush = unsafe { CreateSolidBrush(key_color) };
+        if font.is_invalid() || key_brush.is_invalid() {
+            // SAFETY: The window was created just above and is still owned;
+            // delete whichever GDI objects were created.
+            unsafe {
+                if !key_brush.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(key_brush.0));
+                }
+                if !font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(WinError::last_os_error("Create text input resources"));
+        }
+        // SAFETY: The key color is dynamic for this input; keyed-out pixels
+        // become fully transparent.
+        if let Err(error) = unsafe { SetLayeredWindowAttributes(hwnd, key_color, 0, LWA_COLORKEY) }
+        {
+            // SAFETY: The window was created above and has no subclass state;
+            // release the resources and destroy it on failure.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(key_brush.0));
+                let _ = DeleteObject(HGDIOBJ(font.0));
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(WinError::api(
+                "SetLayeredWindowAttributes(text input)",
+                error,
+            ));
+        }
+
+        ACTIVE_COLORS.with(|colors| colors.set(Some((key_brush.0 as usize, text_color.0))));
+
+        let state = Box::into_raw(Box::new(SubclassState {
+            original: None,
+            notify: notify.hwnd(),
+            composing: false,
+            key_brush,
+            font,
+            font_px,
+            dragging: false,
+            drag_moved: false,
+            last_mouse: (0, 0),
+        }));
+        // SAFETY: GWLP_USERDATA is process-owned storage on a control created
+        // here; the replaced window procedure is kept for delegation.
+        unsafe {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            let previous =
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass_proc as *const () as isize);
+            let previous: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                std::mem::transmute(previous);
+            (*state).original = Some(previous);
+        }
+        update_layout(hwnd, font, font_px, false);
+        Ok(Self { hwnd, state })
+    }
+
+    /// The current text as typed by the user, with `\n` line breaks.
+    pub fn text(&self) -> String {
+        window_text(self.hwnd)
+    }
+
+    /// Replaces the control's content and places the caret at the end.
+    pub fn set_text(&self, text: &str) -> Result<(), WinError> {
+        let wide = wide_text_for_edit(text);
+        // SAFETY: The control is live while this struct owns it; the UTF-16
+        // buffer is NUL-terminated and lives for the synchronous call.
+        unsafe { SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr())) }
+            .context("SetWindowTextW(text input)")?;
+        // SAFETY: The subclass state lives as long as the control.
+        let (font, font_px, composing) = unsafe {
+            let state = &*self.state;
+            (state.font, state.font_px, state.composing)
+        };
+        update_layout(self.hwnd, font, font_px, composing);
+        // SAFETY: Selects through the end of the text; EM_SETSEL treats -1 as
+        // "end of text".
+        unsafe {
+            let _ = SendMessageW(
+                self.hwnd,
+                EM_SETSEL,
+                Some(WPARAM(usize::MAX)),
+                Some(LPARAM(-1)),
+            );
+        }
+        Ok(())
+    }
+
+    /// Gives the control keyboard focus and scrolls the caret into view.
+    pub fn focus(&self) {
+        // SAFETY: The control is live while this struct owns it.
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+            let _ = SendMessageW(self.hwnd, EM_SCROLLCARET, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+    }
+
+    /// Focuses the control and places the caret nearest to `screen`, e.g. the
+    /// click position that re-opened an existing text primitive.
+    pub fn focus_at_screen(&self, screen: PointI) {
+        let mut point = POINT {
+            x: screen.x,
+            y: screen.y,
+        };
+        // SAFETY: ScreenToClient only reads/writes `point` for the live HWND.
+        if unsafe { ScreenToClient(self.hwnd, &mut point) }.as_bool() {
+            let packed = (((point.y as u16) as usize) << 16) | (point.x as u16) as usize;
+            // SAFETY: EM_CHARFROMPOS packs client coordinates into lParam.
+            let result = unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    windows::Win32::UI::Controls::EM_CHARFROMPOS,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(packed as isize)),
+                )
+            };
+            let index = (result.0 as u32) & 0xFFFF;
+            if index != 0xFFFF {
+                let index = index as isize;
+                // SAFETY: Sets the caret at the character nearest the click.
+                unsafe {
+                    let _ = SendMessageW(
+                        self.hwnd,
+                        EM_SETSEL,
+                        Some(WPARAM(index as usize)),
+                        Some(LPARAM(index)),
+                    );
+                }
+            }
+        }
+        self.focus();
+    }
+
+    /// The current screen rectangle of the input window.
+    pub fn bounds(&self) -> Result<RectI, WinError> {
+        let mut rect = RECT::default();
+        // SAFETY: `rect` is a valid out-pointer and the control is live.
+        unsafe { GetWindowRect(self.hwnd, &mut rect) }.context("GetWindowRect(text input)")?;
+        Ok(RectI::new(rect.left, rect.top, rect.right, rect.bottom))
+    }
+
+    /// Destroys the control and restores the previous window procedure.
+    pub fn destroy(self) -> Result<(), WinError> {
+        ACTIVE_COLORS.with(|colors| colors.set(None));
+        // SAFETY: Both handles are owned by this struct; the subclass state is
+        // freed only after the window no longer references it. The original
+        // procedure is restored before destruction so no message reaches the
+        // subclass after its state is released.
+        unsafe {
+            if !self.state.is_null() {
+                let original = (*self.state).original;
+                let _ = SetWindowLongPtrW(
+                    self.hwnd,
+                    GWLP_WNDPROC,
+                    original
+                        .map(|procedure| procedure as usize as isize)
+                        .unwrap_or(0),
+                );
+            }
+            let result = DestroyWindow(self.hwnd).context("DestroyWindow(text input)");
+            if !self.state.is_null() {
+                let key_brush = (*self.state).key_brush;
+                let font = (*self.state).font;
+                drop(Box::from_raw(self.state));
+                let _ = DeleteObject(HGDIOBJ(key_brush.0));
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+            result
+        }
+    }
+}
+
+unsafe extern "system" fn subclass_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: The state pointer is installed by `TextInput::create` and lives
+    // until `TextInput::destroy` restores the original procedure; the
+    // delegated calls below use values supplied by the system. The pointer is
+    // accessed without holding a reference across calls that can re-enter this
+    // procedure (layout sends messages to the same control).
+    unsafe {
+        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SubclassState;
+        if state_ptr.is_null() {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+        match message {
+            WM_IME_STARTCOMPOSITION => {
+                (*state_ptr).composing = true;
+            }
+            WM_IME_ENDCOMPOSITION => {
+                (*state_ptr).composing = false;
+                let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
+                let state = &*state_ptr;
+                update_layout(hwnd, state.font, state.font_px, state.composing);
+                return result;
+            }
+            WM_IME_COMPOSITION => {
+                let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
+                let state = &*state_ptr;
+                update_layout(hwnd, state.font, state.font_px, state.composing);
+                return result;
+            }
+            WM_CHAR | WM_IME_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | WM_SETTEXT => {
+                let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
+                let state = &*state_ptr;
+                update_layout(hwnd, state.font, state.font_px, state.composing);
+                return result;
+            }
+            // Right-dragging the input moves it over the frozen screenshot; a
+            // right-click without dragging cancels the edit (interaction spec
+            // 3.5/3.6).
+            WM_RBUTTONDOWN => {
+                (*state_ptr).dragging = true;
+                (*state_ptr).drag_moved = false;
+                (*state_ptr).last_mouse = (
+                    lparam.0 as i32 as i16 as i32,
+                    (lparam.0 >> 16) as i32 as i16 as i32,
+                );
+                let _ = SetCapture(hwnd);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if (*state_ptr).dragging => {
+                let x = lparam.0 as i32 as i16 as i32;
+                let y = (lparam.0 >> 16) as i32 as i16 as i32;
+                let (last_x, last_y) = (*state_ptr).last_mouse;
+                let (dx, dy) = (x - last_x, y - last_y);
+                if dx != 0 || dy != 0 {
+                    (*state_ptr).last_mouse = (x, y);
+                    (*state_ptr).drag_moved = true;
+                    let mut rect = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut rect);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        rect.left + dx,
+                        rect.top + dy,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOACTIVATE,
+                    );
+                }
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP if (*state_ptr).dragging => {
+                (*state_ptr).dragging = false;
+                let moved = (*state_ptr).drag_moved;
+                let _ = ReleaseCapture();
+                if moved {
+                    let mut rect = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut rect);
+                    let _ = PostMessageW(
+                        Some((*state_ptr).notify),
+                        MSG_TEXT_MOVED,
+                        WPARAM(rect.left as usize),
+                        LPARAM(rect.top as isize),
+                    );
+                } else {
+                    let _ = PostMessageW(
+                        Some((*state_ptr).notify),
+                        MSG_TEXT_CANCEL,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                return LRESULT(0);
+            }
+            WM_KEYDOWN => {
+                let key = wparam.0 as u32;
+                if !(*state_ptr).composing {
+                    if key == VK_ESCAPE.0 as u32 {
+                        let _ = PostMessageW(
+                            Some((*state_ptr).notify),
+                            MSG_TEXT_CANCEL,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                        return LRESULT(0);
+                    }
+                    // SAFETY: GetKeyState reads this thread's message-
+                    // synchronized keyboard state.
+                    let control_down = GetKeyState(i32::from(VK_CONTROL.0)) < 0;
+                    if control_down && key == VK_A.0 as u32 {
+                        let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                        return LRESULT(0);
+                    }
+                    if key == VK_RETURN.0 as u32 && control_down {
+                        let _ = PostMessageW(
+                            Some((*state_ptr).notify),
+                            MSG_TEXT_COMMIT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                        return LRESULT(0);
+                    }
+                }
+                let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
+                let state = &*state_ptr;
+                if !state.composing {
+                    update_layout(hwnd, state.font, state.font_px, false);
+                }
+                return result;
+            }
+            _ => {}
+        }
+        // SAFETY: `original` is the procedure replaced during subclassing.
+        CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_color_stays_distinct_from_text_color() {
+        for color in [0xFFFF0000, 0xFFFFFFFF, 0xFF000000, 0xFF808080, 0xFF00FFFE] {
+            let text = colorref_from_argb(color);
+            let key = key_color_for(text);
+            assert_ne!(text, key, "key must not erase solid glyph pixels");
+        }
+    }
+
+    #[test]
+    fn edit_text_line_breaks_are_normalized_both_ways() {
+        assert_eq!(normalize_line_breaks("one\r\ntwo\r\n"), "one\ntwo\n");
+        assert_eq!(normalize_line_breaks("lone\rcr"), "lone\ncr");
+        let wide = wide_text_for_edit("one\ntwo");
+        let decoded: String = wide[..wide.len() - 1]
+            .iter()
+            .map(|unit| char::from_u32(*unit as u32).unwrap_or('?'))
+            .collect();
+        assert_eq!(decoded, "one\r\ntwo");
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session"]
+    fn text_input_grows_with_content_without_wrapping() {
+        use crate::window::{Window, WindowConfig, WindowKind};
+
+        let owner = Window::create(
+            &WindowConfig {
+                title: "Dimple text input test",
+                bounds: RectI::new(40, 40, 640, 480),
+                kind: WindowKind::Overlay,
+                visible: false,
+            },
+            |_| {},
+        )
+        .expect("create owner window");
+        let input = TextInput::create(
+            owner.handle(),
+            RectI::new(100, 100, 200, 100),
+            24,
+            0xFFFF3B30,
+            owner.handle(),
+        )
+        .expect("create text input");
+        let initial = input.bounds().expect("initial bounds");
+        assert_eq!(input.text(), "");
+
+        input.set_text("你好世界\nsecond").expect("set text");
+        assert_eq!(input.text(), "你好世界\nsecond");
+        let expanded = input.bounds().expect("expanded bounds");
+        assert_eq!(expanded.left, initial.left);
+        assert_eq!(expanded.top, initial.top);
+        assert!(
+            expanded.width() > initial.width(),
+            "single lines must grow right instead of wrapping: {initial:?} -> {expanded:?}"
+        );
+        assert!(
+            expanded.height() > initial.height() + 20,
+            "newlines must grow the input downward: {initial:?} -> {expanded:?}"
+        );
+
+        input.set_text("a\r\nb").expect("normalize input");
+        assert_eq!(input.text(), "a\nb");
+
+        input.destroy().expect("destroy text input");
+    }
+}

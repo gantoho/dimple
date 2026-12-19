@@ -16,7 +16,8 @@ use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_WINDOW, EndPaint, GetSysColorBrush, InvalidateRect, PAINTSTRUCT, UpdateWindow,
+    BeginPaint, COLOR_WINDOW, EndPaint, GetSysColorBrush, HDC, InvalidateRect, PAINTSTRUCT,
+    UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -29,16 +30,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW, GetShellWindow,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, IDC_ARROW, IDI_APPLICATION,
-    IsIconic, IsWindow, IsWindowVisible, LoadCursorW, LoadIconW, MSG, PostMessageW,
-    PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_MINIMIZE, SHOW_WINDOW_CMD,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
-    WM_IME_SETCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HTCLIENT, IDC_ARROW,
+    IDI_APPLICATION, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, LoadIconW, MSG,
+    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_MINIMIZE,
+    SHOW_WINDOW_CMD, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_SETCONTEXT,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
     WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
@@ -117,6 +118,57 @@ pub struct WindowConfig<'a> {
     pub bounds: RectI,
     pub kind: WindowKind,
     pub visible: bool,
+}
+
+/// Cursor shapes Dimple shows over its own client areas, e.g. while the user
+/// adjusts a selection (interaction spec 3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorShape {
+    Default,
+    Move,
+    SizeNwse,
+    SizeNesw,
+    SizeNs,
+    SizeWe,
+}
+
+thread_local! {
+    static CURSOR_SHAPE: std::cell::Cell<CursorShape> =
+        const { std::cell::Cell::new(CursorShape::Default) };
+}
+
+/// Requests `shape` for Dimple's client areas.
+///
+/// The cursor is applied immediately and re-applied on `WM_SETCURSOR`: the
+/// application's hit-testing runs after the mouse move was queued, so waiting
+/// for the next `WM_SETCURSOR` alone would lag one move behind.
+pub fn set_cursor_shape(shape: CursorShape) {
+    CURSOR_SHAPE.with(|current| current.set(shape));
+    // SAFETY: Shared system cursor handles; calling `SetCursor` on the UI
+    // thread only affects this thread's cursor.
+    unsafe {
+        let cursor = current_cursor().or_else(|| LoadCursorW(None, IDC_ARROW).ok());
+        if let Some(cursor) = cursor {
+            SetCursor(Some(cursor));
+        }
+    }
+}
+
+fn current_cursor() -> Option<windows::Win32::UI::WindowsAndMessaging::HCURSOR> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HCURSOR, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    };
+    let id = match CURSOR_SHAPE.with(|current| current.get()) {
+        CursorShape::Default => return None,
+        CursorShape::Move => IDC_SIZEALL,
+        CursorShape::SizeNwse => IDC_SIZENWSE,
+        CursorShape::SizeNesw => IDC_SIZENESW,
+        CursorShape::SizeNs => IDC_SIZENS,
+        CursorShape::SizeWe => IDC_SIZEWE,
+    };
+    // SAFETY: Standard shared system cursors; `id` is a MAKEINTRESOURCE id.
+    let cursor: HCURSOR = unsafe { LoadCursorW(None, id) }.ok()?;
+    Some(cursor)
 }
 
 /// A handle that can be copied and posted to from worker threads.
@@ -362,18 +414,6 @@ pub enum WindowEventKind {
     KeyUp {
         virtual_key: u32,
         modifiers: KeyModifiers,
-    },
-    /// A printable character was typed (from `TranslateMessage`/`WM_CHAR`).
-    Char {
-        ch: char,
-    },
-    /// Input-method composition state changed on a window with the IME
-    /// allowed (in-place text editing): `result` is text committed by the IME
-    /// and `preview` the in-progress composition string.
-    ImeComposition {
-        result: String,
-        preview: String,
-        cursor: usize,
     },
     /// The window gained or lost foreground activation.
     Activated {
@@ -932,35 +972,25 @@ unsafe extern "system" fn window_proc(
                 default_proc(hwnd, message, wparam, lparam)
             }
         }
+        WM_SETCURSOR => {
+            // Client-area cursor is driven by the application (e.g. selection
+            // adjustment cursors); everything else falls through.
+            let hit_test = (lparam.0 as u32) & 0xFFFF;
+            if hit_test == HTCLIENT {
+                if let Some(cursor) = current_cursor() {
+                    // SAFETY: `cursor` is a shared system cursor handle.
+                    unsafe { SetCursor(Some(cursor)) };
+                    return LRESULT(1);
+                }
+            }
+            default_proc(hwnd, message, wparam, lparam)
+        }
         WM_IME_SETCONTEXT => {
             // Never let an input method attach to Dimple's own windows (the
             // same mechanism Qt/Snipaste uses): swallowing this message keeps
             // letter keys as plain WM_KEYDOWN instead of pinyin composition
-            // (ADR-0021). In-place text editing is the one exception — it
-            // needs real IME input (interaction spec 3.5).
-            if crate::text_edit::ime_allowed() {
-                default_proc(hwnd, message, wparam, lparam)
-            } else {
-                LRESULT(0)
-            }
-        }
-        WM_IME_COMPOSITION => {
-            // Text editing forwards the committed result and the composition
-            // preview so the editing text renders like the final primitive.
-            // The message is fully consumed here: DefWindowProc would
-            // re-derive the result as WM_IME_CHAR/WM_CHAR and double-insert.
-            let composition = crate::text_edit::read_composition(hwnd);
-            queue_event(event(WindowEventKind::ImeComposition {
-                result: composition.result,
-                preview: composition.preview,
-                cursor: composition.cursor,
-            }));
-            LRESULT(0)
-        }
-        WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                queue_event(event(WindowEventKind::Char { ch }));
-            }
+            // (ADR-0021). Text editing runs on a native EDIT popup, which
+            // owns its input-method behavior and is unaffected.
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -977,6 +1007,15 @@ unsafe extern "system" fn window_proc(
             }));
             LRESULT(0)
         }
+        // A text input (an owned popup EDIT) asks its owner for its colors;
+        // paint it transparently in the annotation color so it floats on the
+        // frozen screenshot (see `text_input::owner_ctl_color`).
+        WM_CTLCOLOREDIT => {
+            match crate::text_input::owner_ctl_color(HDC(wparam.0 as *mut core::ffi::c_void)) {
+                Some(result) => result,
+                None => default_proc(hwnd, message, wparam, lparam),
+            }
+        }
         WM_SYSKEYDOWN => {
             queue_event(event(WindowEventKind::KeyDown {
                 virtual_key: wparam.0 as u32,
@@ -992,9 +1031,8 @@ unsafe extern "system" fn window_proc(
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = lparam_xy(lparam);
-            if message == WM_LBUTTONDBLCLK
-                && stored_window_kind(hwnd) == Some(StoredWindowKind::Pin)
-            {
+            let kind = stored_window_kind(hwnd);
+            if message == WM_LBUTTONDBLCLK && kind == Some(StoredWindowKind::Pin) {
                 queue_event(event(WindowEventKind::MouseDoubleClick {
                     x,
                     y,
@@ -1002,7 +1040,7 @@ unsafe extern "system" fn window_proc(
                 }));
                 return LRESULT(0);
             }
-            if stored_window_kind(hwnd) == Some(StoredWindowKind::Canvas) {
+            if kind == Some(StoredWindowKind::Canvas) {
                 // A self-drawn top-level window has no child controls to take
                 // focus, so give it focus explicitly before queueing the click.
                 // SAFETY: SetFocus receives the current message's live HWND.
@@ -1018,6 +1056,17 @@ unsafe extern "system" fn window_proc(
                 y,
                 modifiers: current_key_modifiers(),
             }));
+            if message == WM_LBUTTONDBLCLK && kind == Some(StoredWindowKind::Overlay) {
+                // The overlay keeps its normal press handling (selection and
+                // annotation gestures rely on the second press) and also gets
+                // the double-click so text primitives can be re-opened for
+                // editing (interaction spec 3.5).
+                queue_event(event(WindowEventKind::MouseDoubleClick {
+                    x,
+                    y,
+                    modifiers: current_key_modifiers(),
+                }));
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -1251,6 +1300,12 @@ mod tests {
                 .iter()
                 .any(|kind| matches!(kind, WindowEventKind::MouseDown { x: 0, y: 0, .. })),
             "non-pin window did not keep mouse-down behavior: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|kind| matches!(kind, WindowEventKind::MouseDoubleClick { x: 0, y: 0, .. })),
+            "overlay did not receive the double-click event: {events:?}"
         );
     }
 }

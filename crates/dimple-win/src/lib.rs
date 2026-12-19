@@ -18,7 +18,7 @@ pub mod os;
 pub mod paths;
 pub mod pin;
 pub mod single_instance;
-pub mod text_edit;
+pub mod text_input;
 pub mod theme;
 pub mod toolbar;
 pub mod tray;
