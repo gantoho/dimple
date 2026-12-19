@@ -14,8 +14,8 @@ use dimple_core::{
     sample_mosaic_blocks,
 };
 use dimple_render::{
-    GpuContext, OverlayRenderer, decode_dib, decode_png_scaled, encode_png, rasterize_annotations,
-    scale_bitmap,
+    GpuContext, OverlayRenderer, OverlayScene, decode_dib, decode_png_scaled, encode_png,
+    rasterize_annotations, scale_bitmap,
 };
 use dimple_win::app_ui::{
     HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
@@ -30,15 +30,17 @@ use dimple_win::client::present_window_frame;
 use dimple_win::clipboard::{self, ClipboardImageData};
 use dimple_win::filedialog;
 use dimple_win::hotkey::{self, HotkeyBinding};
+use dimple_win::ime::{self, ImeState};
 use dimple_win::layered::update_layered_window;
 use dimple_win::monitor::{MonitorInfo, enumerate_monitors};
 use dimple_win::os::{
-    ComApartment, cursor_position, local_file_timestamp, mouse_drag_threshold,
+    ComApartment, cursor_position, local_file_timestamp, mouse_drag_threshold, set_cursor_position,
     settle_desktop_composition,
 };
 use dimple_win::paths::pictures_dir;
 use dimple_win::pin;
 use dimple_win::single_instance::{self, SingleInstance};
+use dimple_win::text_edit;
 use dimple_win::theme::{self, Theme};
 use dimple_win::toolbar::{
     ToolbarColorPicker, ToolbarIcon, ToolbarItem, ToolbarPanel, ToolbarPanelEntry,
@@ -64,10 +66,19 @@ const VK_TAB: u32 = 0x09;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_RETURN: u32 = 0x0D;
 const VK_SPACE: u32 = 0x20;
+const VK_HOME: u32 = 0x24;
+const VK_END: u32 = 0x23;
 const VK_DELETE: u32 = 0x2E;
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
+const VK_A: u32 = 0x41;
 const VK_C: u32 = 0x43;
+const VK_D: u32 = 0x44;
 const VK_S: u32 = 0x53;
 const VK_T: u32 = 0x54;
+const VK_W: u32 = 0x57;
 const VK_Z: u32 = 0x5A;
 const VK_Y: u32 = 0x59;
 
@@ -84,6 +95,7 @@ const MSG_PIN_SAVE_READY: u32 = APP_MESSAGE_BASE + 15;
 const DEFAULT_OVERLAY_HINT: &str = "拖动框选 · 移动鼠标识别顶层窗口，点击选中 · Esc 取消";
 const TOOLBAR_TITLE: &str = "Dimple 工具栏";
 const TOOLBAR_HEIGHT_DIP: i32 = 44;
+const TEXT_FONT_SIZE_DIP: i32 = 18;
 const TOOLBAR_PADDING_DIP: i32 = 6;
 const TOOLBAR_GAP_DIP: i32 = 2;
 const TOOLBAR_GROUP_GAP_DIP: i32 = 10;
@@ -157,6 +169,7 @@ enum AnnotationTool {
     Line,
     Arrow,
     Pen,
+    Text,
     Highlighter,
     Mosaic,
 }
@@ -551,6 +564,10 @@ struct CaptureState {
     drag_started: bool,
     selection_gesture_cancelled: bool,
     drag_threshold: PointI,
+    /// Last overlay-local cursor position and its monitor, for the pointer
+    /// assist (crosshair + magnifier, ADR-0020).
+    cursor: Option<PointI>,
+    cursor_monitor: Option<usize>,
     hint: String,
     annotations: Vec<Annotation>,
     undo_edits: Vec<AnnotationEdit>,
@@ -616,6 +633,13 @@ struct App {
     effects: Vec<Effect>,
     capture: Option<CaptureState>,
     annotation_tool: Option<AnnotationTool>,
+    /// Input-method state saved when the session closes the IME keyboard
+    /// (ADR-0021); restored when the session ends.
+    ime_modes: Option<ImeState>,
+    /// In-place text editing state (interaction spec 3.5): the editing text
+    /// renders exactly like the final primitive, with no separate input
+    /// window.
+    text_edit: Option<TextEditState>,
     annotation_color: u32,
     annotation_width_dip: i32,
     annotation_hue: f32,
@@ -624,6 +648,46 @@ struct App {
     last_tray_activate: Option<Instant>,
     gpu: Option<GpuContext>,
     exiting: bool,
+}
+
+/// In-place text editing state. The editing text is rendered as a draft text
+/// primitive (buffer + IME composition preview + caret), so display and input
+/// are one and the same element (interaction spec 3.5).
+struct TextEditState {
+    /// Selection-local anchor of the text.
+    anchor: PointI,
+    chars: Vec<char>,
+    /// Caret position in `chars`.
+    cursor: usize,
+    /// In-progress IME composition preview, shown at the caret.
+    composition: String,
+    size: i32,
+    style: AnnotationStyle,
+    /// Index of the text primitive being re-edited (hidden while editing).
+    edit_index: Option<usize>,
+    /// Pointer drag that moves the text (raw overlay coordinates).
+    drag_from: Option<PointI>,
+    drag_anchor: Option<PointI>,
+}
+
+impl TextEditState {
+    fn text(&self) -> String {
+        self.chars.iter().collect()
+    }
+
+    /// The editing text as a draft primitive: buffer, composition preview and
+    /// a caret glyph, drawn through the same DirectWrite path as the result.
+    fn draft(&self) -> Annotation {
+        let mut text: String = self.chars[..self.cursor].iter().collect();
+        text.push_str(&self.composition);
+        text.push('\u{258C}');
+        text.extend(self.chars[self.cursor..].iter());
+        Annotation::text(self.anchor, text, self.size, self.style)
+    }
+
+    fn bounds(&self) -> Option<RectI> {
+        self.draft().bounds()
+    }
 }
 
 impl App {
@@ -667,6 +731,8 @@ impl App {
             effects: Vec::new(),
             capture: None,
             annotation_tool: None,
+            ime_modes: None,
+            text_edit: None,
             annotation_color: DEFAULT_ANNOTATION_COLOR,
             annotation_width_dip: DEFAULT_ANNOTATION_WIDTH_DIP,
             annotation_hue,
@@ -753,14 +819,12 @@ impl App {
         let mut setup_errors = Vec::new();
         if let Some(error) = hotkey_config_error {
             setup_errors.push(format!(
-                "配置中的截图热键无效，已回退到 {hotkey_text}：{error}"
+                "配置中的截图热键无效，已回退到{hotkey_text}：{error}"
             ));
         }
         if let Some(error) = pin_config_error {
             let fallback = pin_text.as_deref().unwrap_or("未设置");
-            setup_errors.push(format!(
-                "配置中的贴图热键无效，已回退为 {fallback}：{error}"
-            ));
+            setup_errors.push(format!("配置中的贴图热键无效，已回退到{fallback}：{error}"));
         }
         match capture_hotkey.register(handle, HOTKEY_CAPTURE) {
             Ok(()) => {
@@ -978,7 +1042,7 @@ impl App {
             self.hide_main();
             let hotkey = self.capture_hotkey.to_string();
             self.set_status(&format!(
-                "已收进托盘；按 {hotkey} 截图，左键单击托盘图标重新显示窗口，右键打开菜单。"
+                "已收进托盘；按{hotkey} 截图，左键单击托盘图标重新显示窗口，右键打开菜单。"
             ));
         } else if let Some(handle) = self.main_handle {
             handle.minimize();
@@ -1285,7 +1349,7 @@ impl App {
                 let capture_modified =
                     !capture_recording && settings.pending_capture != self.capture_hotkey;
                 let (capture_caption, capture_value) = if capture_recording {
-                    ("正在录制".to_owned(), "请按下快捷键…".to_owned())
+                    ("正在录制".to_owned(), "请按下快捷键。".to_owned())
                 } else if capture_modified {
                     (
                         "待保存的新热键".to_owned(),
@@ -1300,7 +1364,7 @@ impl App {
                 let (pin_caption, pin_value) = if pin_recording {
                     (
                         "正在录制".to_owned(),
-                        "请按下快捷键，Backspace/Delete 清空…".to_owned(),
+                        "请按下快捷键，Backspace/Delete 清空。".to_owned(),
                     )
                 } else if pin_modified {
                     (
@@ -1510,7 +1574,7 @@ impl App {
         self.phase = Phase::Capturing;
         let (sender, receiver) = mpsc::channel();
         self.pending_capture = Some(receiver);
-        self.set_status("正在抓取屏幕…");
+        self.set_status("正在抓取屏幕。");
         log::info!("capture requested (restore main window: {restore_main})");
 
         thread::spawn(move || {
@@ -1646,6 +1710,8 @@ impl App {
             press_region: None,
             drag_started: false,
             selection_gesture_cancelled: false,
+            cursor: None,
+            cursor_monitor: None,
             drag_threshold: mouse_drag_threshold(),
             hint: DEFAULT_OVERLAY_HINT.to_owned(),
             annotations: Vec::new(),
@@ -1663,6 +1729,9 @@ impl App {
             toolbar: None,
         });
         self.phase = Phase::Selecting;
+        // A TSF IME would consume letter keys before any window sees them, so
+        // the session closes the IME keyboard (ADR-0021).
+        self.force_session_ime();
 
         let slot_count = self
             .capture
@@ -1685,13 +1754,14 @@ impl App {
             .get(focus_index)
             .is_some_and(|handle| handle.activate())
         {
-            return Err("无法激活截图遮罩；已取消本次截图".to_owned());
+            return Err("无法激活截图遮罩；已取消本次截图。".to_owned());
         }
         Ok(())
     }
 
     fn render_overlay(&mut self, index: usize) -> Result<(), String> {
         let editing = self.phase == Phase::Editing;
+        let selecting = self.phase == Phase::Selecting;
         let App { gpu, capture, .. } = self;
         let gpu = gpu.as_ref().ok_or_else(|| "GPU 上下文不可用".to_owned())?;
         let capture = capture
@@ -1738,8 +1808,41 @@ impl App {
             } else {
                 (Vec::new(), None)
             };
-        let annotations = &capture.annotations;
-        let draft = capture.draft.as_ref();
+        let editing_hidden = self
+            .text_edit
+            .as_ref()
+            .and_then(|edit| edit.edit_index)
+            .filter(|hidden| *hidden < capture.annotations.len());
+        let owned_annotations: Vec<Annotation>;
+        let annotations: &[Annotation] = match editing_hidden {
+            Some(hidden) => {
+                // The primitive being re-edited is hidden while its text is
+                // shown by the editing draft (display and input are one).
+                owned_annotations = capture
+                    .annotations
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != hidden)
+                    .map(|(_, annotation)| annotation.clone())
+                    .collect();
+                &owned_annotations
+            }
+            None => &capture.annotations,
+        };
+        let text_draft = self.text_edit.as_ref().map(|edit| edit.draft());
+        let draft = capture.draft.as_ref().or(text_draft.as_ref());
+        // Pointer assist (crosshair + magnifier): shown while framing and
+        // while re-adjusting the selection (moving it or dragging a resize
+        // handle) — its job is pixel-precise selection geometry (ADR-0020).
+        // Hidden during drawing, annotation edits and text editing.
+        let adjusting_selection = editing && capture.adjust.is_some();
+        let pointer_assist = if (selecting || adjusting_selection)
+            && capture.cursor_monitor == Some(index)
+        {
+            capture.cursor
+        } else {
+            None
+        };
         let slot = capture
             .slots
             .get_mut(index)
@@ -1763,14 +1866,15 @@ impl App {
             .set_frame(&slot.frame)
             .map_err(|error| error.to_string())?;
         renderer
-            .render_annotated(
+            .render_annotated(OverlayScene {
                 selection,
                 preview,
                 annotations,
                 draft,
-                &handles,
+                handles: &handles,
                 selected_outline,
-            )
+                cursor: pointer_assist,
+            })
             .map_err(|error| error.to_string())
     }
 
@@ -1820,6 +1924,11 @@ impl App {
                 virtual_key,
                 modifiers,
             } => self.handle_session_key(virtual_key, modifiers),
+            WindowEventKind::KeyUp { .. } => self.reassert_session_ime(),
+            WindowEventKind::Char { ch } => self.on_text_edit_char(ch),
+            WindowEventKind::ImeComposition {
+                result, preview, ..
+            } => self.on_text_edit_composition(result, preview),
             WindowEventKind::Close if self.phase == Phase::Saving => {
                 if let Some(saving) = self.pending_save.as_mut() {
                     saving.close_after_save = true;
@@ -1861,6 +1970,8 @@ impl App {
             capture.drag_started = false;
             capture.selection_gesture_cancelled = false;
             capture.press_region = candidate;
+            capture.cursor = Some(point);
+            capture.cursor_monitor = Some(index);
         }
         if repaint {
             self.invalidate_preview_change(old_preview_monitor, index);
@@ -1869,11 +1980,15 @@ impl App {
 
     fn on_pointer_move(&mut self, index: usize, current: PointI) {
         let mut repaint = false;
+        let cursor_moved;
         let mut old_preview_monitor = None;
         {
             let Some(capture) = self.capture.as_mut() else {
                 return;
             };
+            cursor_moved = capture.cursor != Some(current);
+            capture.cursor = Some(current);
+            capture.cursor_monitor = Some(index);
             if capture.selection_gesture_cancelled {
                 return;
             }
@@ -1918,7 +2033,9 @@ impl App {
                 }
             }
         }
-        if repaint {
+        // The pointer assist (crosshair + magnifier) tracks the cursor, so any
+        // cursor movement repaints even when the preview region is unchanged.
+        if repaint || cursor_moved {
             self.invalidate_preview_change(old_preview_monitor, index);
         }
     }
@@ -1980,6 +2097,11 @@ impl App {
         if self.exiting {
             return;
         }
+        // In-place text editing owns the keyboard (interaction spec 3.5).
+        if self.text_edit.is_some() {
+            self.handle_text_edit_key(virtual_key, modifiers);
+            return;
+        }
         match virtual_key {
             VK_ESCAPE => self.on_escape(),
             VK_RETURN if self.phase == Phase::Editing && !self.editing_gesture_in_progress() => {
@@ -2025,7 +2147,60 @@ impl App {
             VK_DELETE if self.phase == Phase::Editing && !self.editing_gesture_in_progress() => {
                 self.delete_selected_annotation();
             }
+            key @ (VK_W | VK_A | VK_S | VK_D | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN)
+                if !modifiers.control && !modifiers.alt =>
+            {
+                self.nudge_cursor(key, modifiers.shift);
+            }
             _ => {}
+        }
+    }
+
+    /// Pixel-precision cursor movement with WASD/arrows ("moving the mouse"
+    /// during the capture session). While dragging it moves the drag endpoint
+    /// (the free framing corner, the active resize handle); the input system
+    /// synthesizes the mouse move so every gesture follows naturally.
+    fn nudge_cursor(&mut self, key: u32, large_step: bool) {
+        if !matches!(self.phase, Phase::Selecting | Phase::Editing) {
+            return;
+        }
+        let step = if large_step { 10 } else { 1 };
+        let (dx, dy) = match key {
+            VK_W | VK_UP => (0, -step),
+            VK_S | VK_DOWN => (0, step),
+            VK_A | VK_LEFT => (-step, 0),
+            VK_D | VK_RIGHT => (step, 0),
+            _ => return,
+        };
+        let Ok(current) = cursor_position() else {
+            return;
+        };
+        let target = PointI::new(current.x.saturating_add(dx), current.y.saturating_add(dy));
+        // Keep the cursor on its current monitor so a drag can never cross
+        // monitors (the selection is always single-monitor).
+        let clamped = match self.capture.as_ref() {
+            Some(capture) => {
+                let monitor = capture
+                    .cursor_monitor
+                    .or(capture.active_monitor)
+                    .and_then(|index| capture.slots.get(index));
+                match monitor {
+                    Some(slot) => clamp_point(
+                        target,
+                        RectI::new(
+                            slot.bounds.left,
+                            slot.bounds.top,
+                            slot.bounds.right.saturating_sub(1),
+                            slot.bounds.bottom.saturating_sub(1),
+                        ),
+                    ),
+                    None => target,
+                }
+            }
+            None => target,
+        };
+        if let Err(error) = set_cursor_position(clamped) {
+            log::warn!("failed to move cursor: {error}");
         }
     }
 
@@ -2405,6 +2580,36 @@ impl App {
         if self.phase != Phase::Editing {
             return;
         }
+        if let Some(capture) = self.capture.as_mut() {
+            capture.cursor = Some(point);
+            capture.cursor_monitor = Some(index);
+        }
+        // In-place text editing: clicking inside the editing text starts a
+        // drag that moves it; clicking anywhere else commits (spec 3.5).
+        if self.text_edit.is_some() {
+            let local = self.capture.as_ref().and_then(|capture| {
+                let selection = capture.selection?;
+                Some(PointI::new(
+                    point.x - selection.left,
+                    point.y - selection.top,
+                ))
+            });
+            let inside = self
+                .text_edit
+                .as_ref()
+                .and_then(|edit| edit.bounds())
+                .zip(local)
+                .is_some_and(|(bounds, local)| bounds.contains_point(local));
+            if inside {
+                if let Some(edit) = self.text_edit.as_mut() {
+                    edit.drag_from = Some(point);
+                    edit.drag_anchor = Some(edit.anchor);
+                }
+            } else {
+                self.commit_text_edit();
+            }
+            return;
+        }
         // A click outside an open style panel only dismisses the panel; it
         // must not start a selection gesture or an annotation.
         if self
@@ -2482,6 +2687,20 @@ impl App {
                 .as_ref()
                 .and_then(|capture| hit_test_annotation(&capture.annotations, local, dpi));
             if let Some(hit_index) = hit_index {
+                // Clicking an already-selected text primitive re-opens its
+                // editor; the first click still selects it for moving.
+                let reedit_text = self
+                    .capture
+                    .as_ref()
+                    .and_then(|capture| capture.annotations.get(hit_index))
+                    .is_some_and(|annotation| {
+                        matches!(annotation.shape, AnnotationShape::Text { .. })
+                    })
+                    && selected == Some(hit_index);
+                if reedit_text {
+                    self.open_text_editor(hit_index);
+                    return;
+                }
                 if selected != Some(hit_index) {
                     self.set_selected_annotation(Some(hit_index));
                     self.show_toolbar();
@@ -2541,6 +2760,28 @@ impl App {
             AnnotationTool::Arrow => Annotation::arrow(local, local, style),
             AnnotationTool::Pen => Annotation::pen(vec![local], style),
             AnnotationTool::Highlighter => Annotation::highlight(vec![local], style),
+            AnnotationTool::Text => {
+                // With the text tool active, clicking an existing text
+                // primitive edits it instead of stacking a new input on top.
+                if let Some(hit_index) = self
+                    .capture
+                    .as_ref()
+                    .and_then(|capture| hit_test_annotation(&capture.annotations, local, dpi))
+                    .filter(|hit_index| {
+                        self.capture
+                            .as_ref()
+                            .and_then(|capture| capture.annotations.get(*hit_index))
+                            .is_some_and(|annotation| {
+                                matches!(annotation.shape, AnnotationShape::Text { .. })
+                            })
+                    })
+                {
+                    self.open_text_editor(hit_index);
+                    return;
+                }
+                self.open_text_input(local, dpi);
+                return;
+            }
             AnnotationTool::Mosaic => {
                 let source = match self.final_image() {
                     Ok(image) => image,
@@ -2615,11 +2856,28 @@ impl App {
     }
 
     fn on_editing_pointer_move(&mut self, index: usize, point: PointI, constrain: bool) {
+        // In-place text editing: a drag moves the text with the pointer.
+        if self.text_edit.is_some() {
+            let drag = self
+                .text_edit
+                .as_ref()
+                .and_then(|edit| Some((edit.drag_from?, edit.drag_anchor?)));
+            if let Some((from, start)) = drag {
+                let anchor = PointI::new(start.x + point.x - from.x, start.y + point.y - from.y);
+                if let Some(edit) = self.text_edit.as_mut() {
+                    edit.anchor = anchor;
+                }
+                self.invalidate_overlays();
+            }
+            return;
+        }
         let mut reposition_toolbar = false;
         {
             let Some(capture) = self.capture.as_mut() else {
                 return;
             };
+            capture.cursor = Some(point);
+            capture.cursor_monitor = Some(index);
             if capture.active_monitor != Some(index) {
                 return;
             }
@@ -2632,14 +2890,15 @@ impl App {
                 };
                 let delta = PointI::new(point.x - adjust.anchor.x, point.y - adjust.anchor.y);
                 let rect = adjust_selection_rect(adjust.start_rect, adjust.kind, delta, canvas);
-                // Annotations stay anchored to frozen screenshot pixels, so
-                // their selection-local coordinates shift with the origin.
-                let dx = adjust.start_rect.left - rect.left;
-                let dy = adjust.start_rect.top - rect.top;
-                let annotations = translated_annotations(&adjust.start_annotations, dx, dy);
-                let undo = translated_edits(&adjust.start_undo, dx, dy);
-                let redo = translated_edits(&adjust.start_redo, dx, dy);
                 if capture.selection != Some(rect) {
+                    // Annotations stay anchored to frozen screenshot pixels,
+                    // so their selection-local coordinates shift with the
+                    // origin. Recomputed only when the rectangle changes.
+                    let dx = adjust.start_rect.left - rect.left;
+                    let dy = adjust.start_rect.top - rect.top;
+                    let annotations = translated_annotations(&adjust.start_annotations, dx, dy);
+                    let undo = translated_edits(&adjust.start_undo, dx, dy);
+                    let redo = translated_edits(&adjust.start_redo, dx, dy);
                     capture.selection = Some(rect);
                     capture.annotations = annotations;
                     capture.undo_edits = undo;
@@ -2712,6 +2971,12 @@ impl App {
     }
 
     fn on_editing_pointer_up(&mut self, index: usize, point: PointI, constrain: bool) {
+        // In-place text editing: a completed drag just ends the move.
+        if let Some(edit) = self.text_edit.as_mut() {
+            edit.drag_from = None;
+            edit.drag_anchor = None;
+            return;
+        }
         let mut committed = false;
         let mut adjusted = false;
         {
@@ -2909,6 +3174,11 @@ impl App {
                 virtual_key,
                 modifiers,
             } => self.handle_session_key(virtual_key, modifiers),
+            WindowEventKind::KeyUp { .. } => self.reassert_session_ime(),
+            WindowEventKind::Char { ch } => self.on_text_edit_char(ch),
+            WindowEventKind::ImeComposition {
+                result, preview, ..
+            } => self.on_text_edit_composition(result, preview),
             WindowEventKind::Close if self.phase == Phase::Saving => {
                 if let Some(saving) = self.pending_save.as_mut() {
                     saving.close_after_save = true;
@@ -3061,6 +3331,15 @@ impl App {
     fn execute_toolbar_command(&mut self, command: ToolbarCommand) {
         if self.phase != Phase::Editing {
             return;
+        }
+        // An open text edit commits before any toolbar action, and switching
+        // tools ends the edit; Cancel instead abandons the typed text.
+        if self.text_edit.is_some() {
+            if command == ToolbarCommand::Cancel {
+                self.cancel_text_edit();
+            } else {
+                self.commit_text_edit();
+            }
         }
         self.finish_style_edit();
         match command {
@@ -3596,7 +3875,7 @@ impl App {
         let (sender, receiver) = mpsc::channel();
         self.pending_copy = Some(receiver);
         if let Some(capture) = self.capture.as_mut() {
-            capture.hint = "正在复制…".to_owned();
+            capture.hint = "正在复制。".to_owned();
         }
         self.invalidate_overlays();
 
@@ -3635,7 +3914,7 @@ impl App {
             }
             Err(TryRecvError::Empty) => {
                 self.copy_failed(
-                    "复制工作线程已发出完成消息，但结果尚未到达",
+                    "复制工作线程已发出完成消息，但结果尚未到达。",
                     "复制失败，按 Enter 重试，Esc 取消。",
                 );
                 return;
@@ -3676,7 +3955,7 @@ impl App {
         let hotkey = self.capture_hotkey.to_string();
         let status = match dimensions {
             Some((width, height)) => {
-                format!("已复制 {width}×{height} 到剪贴板。按 {hotkey} 可再次截图。")
+                format!("已复制{width}×{height} 到剪贴板。按 {hotkey} 可再次截图。")
             }
             None => "已复制到剪贴板。".to_owned(),
         };
@@ -3741,7 +4020,7 @@ impl App {
             close_after_save: false,
         });
         if let Some(capture) = self.capture.as_mut() {
-            capture.hint = "正在保存…".to_owned();
+            capture.hint = "正在保存。".to_owned();
         }
         self.invalidate_overlays();
         log::info!("save requested");
@@ -3819,7 +4098,7 @@ impl App {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| destination.display().to_string());
                 let hotkey = self.capture_hotkey.to_string();
-                let status = format!("已保存 {file_name}。按 {hotkey} 可再次截图。");
+                let status = format!("已保存{file_name}。按 {hotkey} 可再次截图。");
                 self.finish_capture(&status);
             }
             Err(failure) => self.save_failed(failure),
@@ -3838,7 +4117,7 @@ impl App {
         }
         saving.cancel_requested = true;
         if let Some(capture) = self.capture.as_mut() {
-            capture.hint = "正在取消保存…".to_owned();
+            capture.hint = "正在取消保存。".to_owned();
         }
         self.invalidate_overlays();
         log::info!("save cancellation requested");
@@ -3917,7 +4196,258 @@ impl App {
         }
     }
 
+    /// Closes the IME keyboard for the capture session so letter keys reach
+    /// the application instead of pinyin composition (ADR-0021).
+    fn force_session_ime(&mut self) {
+        if self.ime_modes.is_some() {
+            return;
+        }
+        if let Some(handle) = self.main_handle {
+            self.ime_modes = ime::force_english(handle);
+        }
+    }
+
+    /// Restores the input-method state saved when the session started.
+    fn restore_session_ime(&mut self) {
+        if let (Some(state), Some(handle)) = (self.ime_modes.take(), self.main_handle) {
+            ime::restore(handle, state);
+        }
+    }
+
+    /// Re-closes the IME keyboard after every key event so a mid-session
+    /// input-method toggle (for example a bare Shift tap on Microsoft Pinyin)
+    /// cannot start eating letter keys again (ADR-0021). In-place text
+    /// editing keeps the IME open on purpose.
+    fn reassert_session_ime(&self) {
+        if self.text_edit.is_some() {
+            return;
+        }
+        if let Some(state) = self.ime_modes.as_ref() {
+            ime::close_keyboard(state);
+        }
+    }
+
+    /// Opens in-place text editing at `local` (selection-local anchor).
+    fn open_text_input(&mut self, local: PointI, dpi: u32) {
+        let size = scale_dip(TEXT_FONT_SIZE_DIP, dpi).max(8);
+        let style = AnnotationStyle::new(
+            self.current_annotation_color(),
+            self.current_annotation_width_dip(),
+        );
+        self.begin_text_edit(local, size, style, String::new(), None);
+    }
+
+    /// Re-opens an existing text primitive for editing (hidden while editing).
+    fn open_text_editor(&mut self, annotation_index: usize) {
+        let Some((local, size, style, text)) = self.capture.as_ref().and_then(|capture| {
+            let annotation = capture.annotations.get(annotation_index)?;
+            match &annotation.shape {
+                AnnotationShape::Text {
+                    position,
+                    text,
+                    size,
+                } => Some((*position, *size, annotation.style, text.clone())),
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        self.begin_text_edit(local, size, style, text, Some(annotation_index));
+    }
+
+    fn begin_text_edit(
+        &mut self,
+        local: PointI,
+        size: i32,
+        style: AnnotationStyle,
+        text: String,
+        edit_index: Option<usize>,
+    ) {
+        self.drop_text_edit();
+        self.set_selected_annotation(None);
+        let chars: Vec<char> = text.chars().collect();
+        self.text_edit = Some(TextEditState {
+            anchor: local,
+            cursor: chars.len(),
+            chars,
+            composition: String::new(),
+            size,
+            style,
+            edit_index,
+            drag_from: None,
+            drag_anchor: None,
+        });
+        // Typing text is the one moment the user's input method is wanted
+        // (ADR-0021): allow the IME and lift the session's keyboard closure.
+        text_edit::set_ime_allowed(true);
+        self.restore_session_ime();
+        self.invalidate_overlays();
+    }
+
+    /// Handles one key event while in-place text editing is active.
+    fn handle_text_edit_key(&mut self, virtual_key: u32, modifiers: KeyModifiers) {
+        let composing = self
+            .text_edit
+            .as_ref()
+            .is_some_and(|edit| !edit.composition.is_empty());
+        if !composing {
+            match virtual_key {
+                VK_RETURN if modifiers.control => {
+                    self.commit_text_edit();
+                    return;
+                }
+                VK_ESCAPE => {
+                    self.cancel_text_edit();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(edit) = self.text_edit.as_mut() else {
+            return;
+        };
+        match virtual_key {
+            VK_BACK => {
+                if edit.cursor > 0 {
+                    edit.cursor -= 1;
+                    edit.chars.remove(edit.cursor);
+                }
+            }
+            VK_DELETE => {
+                if edit.cursor < edit.chars.len() {
+                    edit.chars.remove(edit.cursor);
+                }
+            }
+            VK_LEFT => edit.cursor = edit.cursor.saturating_sub(1),
+            VK_RIGHT => edit.cursor = edit.cursor.saturating_add(1).min(edit.chars.len()),
+            VK_HOME => edit.cursor = 0,
+            VK_END => edit.cursor = edit.chars.len(),
+            VK_RETURN => {
+                edit.chars.insert(edit.cursor, '\n');
+                edit.cursor += 1;
+            }
+            _ => {}
+        }
+        self.invalidate_overlays();
+    }
+
+    /// Inserts a printable character typed during in-place editing.
+    fn on_text_edit_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        if let Some(edit) = self.text_edit.as_mut() {
+            edit.chars.insert(edit.cursor, ch);
+            edit.cursor += 1;
+        }
+        self.invalidate_overlays();
+    }
+
+    /// Applies one input-method composition update during in-place editing:
+    /// `result` is committed text, `preview` the in-progress composition.
+    fn on_text_edit_composition(&mut self, result: String, preview: String) {
+        let Some(edit) = self.text_edit.as_mut() else {
+            return;
+        };
+        for ch in result.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            edit.chars.insert(edit.cursor, ch);
+            edit.cursor += 1;
+        }
+        edit.composition = preview;
+        self.invalidate_overlays();
+    }
+
+    /// Commits the in-place editing text (spec 3.5): empty text produces no
+    /// primitive — and removes an existing one when it was being re-edited.
+    fn commit_text_edit(&mut self) {
+        let Some(edit) = self.text_edit.take() else {
+            return;
+        };
+        text_edit::set_ime_allowed(false);
+        self.force_session_ime();
+        self.annotation_tool = None;
+        let text = edit.text();
+        if text.trim().is_empty() {
+            if let Some(edit_index) = edit.edit_index {
+                self.remove_text_annotation(edit_index);
+            }
+            self.invalidate_overlays();
+            self.show_toolbar();
+            return;
+        }
+        let after = Annotation::text(edit.anchor, text, edit.size, edit.style);
+        if let Some(capture) = self.capture.as_mut() {
+            match edit.edit_index {
+                Some(edit_index) => {
+                    if let Some(before) = capture
+                        .annotations
+                        .get(edit_index)
+                        .filter(|annotation| {
+                            matches!(annotation.shape, AnnotationShape::Text { .. })
+                        })
+                        .cloned()
+                    {
+                        capture.annotations[edit_index] = after.clone();
+                        capture.undo_edits.push(AnnotationEdit::Replace {
+                            index: edit_index,
+                            before,
+                            after,
+                        });
+                        capture.redo_edits.clear();
+                    }
+                }
+                None => {
+                    let index = capture.annotations.len();
+                    capture.annotations.push(after.clone());
+                    capture.undo_edits.push(AnnotationEdit::Add {
+                        index,
+                        annotation: after,
+                    });
+                    capture.redo_edits.clear();
+                }
+            }
+        }
+        self.invalidate_overlays();
+        self.show_toolbar();
+    }
+
+    /// Removes a text primitive, recorded as one reversible delete.
+    fn remove_text_annotation(&mut self, index: usize) {
+        if let Some(capture) = self.capture.as_mut() {
+            if let Some(annotation) = capture.annotations.get(index) {
+                let annotation = annotation.clone();
+                capture.annotations.remove(index);
+                capture
+                    .undo_edits
+                    .push(AnnotationEdit::Delete { index, annotation });
+                capture.redo_edits.clear();
+            }
+        }
+        self.invalidate_overlays();
+        self.show_toolbar();
+    }
+
+    /// Abandons the in-place editing without producing a primitive.
+    fn cancel_text_edit(&mut self) {
+        self.drop_text_edit();
+        self.annotation_tool = None;
+        self.force_session_ime();
+        self.invalidate_overlays();
+    }
+
+    /// Drops the editing state without touching the IME or annotations.
+    fn drop_text_edit(&mut self) {
+        if self.text_edit.take().is_some() {
+            text_edit::set_ime_allowed(false);
+        }
+    }
+
     fn finish_capture(&mut self, status: &str) {
+        self.drop_text_edit();
+        self.restore_session_ime();
         let restore_main = self.restore_main;
         self.pending_capture = None;
         self.pending_copy = None;
@@ -3934,6 +4464,8 @@ impl App {
 
     fn report_failure(&mut self, message: String) {
         log::error!("{message}");
+        self.drop_text_edit();
+        self.restore_session_ime();
         let restore_main = self.restore_main;
         self.pending_capture = None;
         self.pending_copy = None;
@@ -3992,6 +4524,8 @@ impl App {
             return;
         }
         self.exiting = true;
+        self.drop_text_edit();
+        self.restore_session_ime();
         self.pending_capture = None;
         self.pending_copy = None;
         self.pending_save = None;
@@ -4014,6 +4548,8 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        self.drop_text_edit();
+        self.restore_session_ime();
         self.pending_capture = None;
         self.pending_copy = None;
         self.pending_save = None;
@@ -4421,7 +4957,7 @@ impl App {
             .map(|binding| binding.to_string())
             .unwrap_or_else(|| "未设置".to_owned());
         self.set_status(&format!(
-            "设置已保存：截图热键 {candidate}，贴图热键 {pin_text}，开机自启{autostart_text}，截图前自动隐藏窗口{hide_ui_text}。"
+            "设置已保存：截图热键 {candidate}，贴图热键{pin_text}，开机自启{autostart_text}，截图前自动隐藏窗口{hide_ui_text}。"
         ));
         log::info!("settings saved");
     }
@@ -4555,7 +5091,7 @@ impl App {
         if let Some(copy) = self.pending_pin_copy.as_mut() {
             if clipboard::sequence_number() == copy.sequence {
                 copy.pending_clipboard_pin = true;
-                self.set_status("正在准备剪贴板图片…");
+                self.set_status("正在准备剪贴板图片。");
                 return;
             }
         }
@@ -5161,7 +5697,7 @@ impl App {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| destination.display().to_string());
-                self.set_status(&format!("已保存贴图 {file_name}。"));
+                self.set_status(&format!("已保存贴图{file_name}。"));
                 log::info!("pin image saved");
             }
             Err(failure) => {
@@ -5291,7 +5827,7 @@ fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 }
                 Err(error) => {
                     log::warn!("save dialog failed: {error}");
-                    state.show_capture_hint("无法打开保存对话框；按 Ctrl+S 重试。".to_owned());
+                    state.show_capture_hint("无法打开保存对话框；请 Ctrl+S 重试。".to_owned());
                     state.show_toolbar();
                 }
             }
@@ -5536,6 +6072,10 @@ fn update_draft_shape(
             } else if points.last() != Some(&point) {
                 points.push(point);
             }
+        }
+        AnnotationShape::Text { .. } => {
+            // Text primitives are not drag-shaped; they are placed with the
+            // native input control and committed as whole units.
         }
         AnnotationShape::Mosaic {
             bounds: rect,
@@ -5870,6 +6410,7 @@ fn annotation_tool_for_shape(shape: &AnnotationShape) -> Option<AnnotationTool> 
         AnnotationShape::Arrow { .. } => Some(AnnotationTool::Arrow),
         AnnotationShape::Pen { .. } => Some(AnnotationTool::Pen),
         AnnotationShape::Highlight { .. } => Some(AnnotationTool::Highlighter),
+        AnnotationShape::Text { .. } => Some(AnnotationTool::Text),
         AnnotationShape::Mosaic { .. } => Some(AnnotationTool::Mosaic),
     }
 }
@@ -6074,7 +6615,9 @@ fn adjust_annotation(
                         *blocks = sample_mosaic_blocks(source, updated_bounds, block_size);
                     }
                 }
-                AnnotationShape::Line { .. } | AnnotationShape::Arrow { .. } => {
+                AnnotationShape::Line { .. }
+                | AnnotationShape::Arrow { .. }
+                | AnnotationShape::Text { .. } => {
                     return start.clone();
                 }
             }
@@ -6101,7 +6644,7 @@ fn style_edit_from_origin(
 
 fn editing_hint(selection: Option<RectI>, selected: bool) -> String {
     if selected && selection.is_some() {
-        "已选中标注 · 拖动移动，拖动手柄调整 · 修改样式后同步选中标注 · Delete 删除 · 点击空白或 Esc 取消选中"
+        "已选中标注 · 拖动移动，拖动手柄调整· 修改样式后同步选中标注 · Delete 删除 · 点击空白处Esc 取消选中"
             .to_owned()
     } else {
         selection_hint(selection)
@@ -6133,7 +6676,7 @@ fn toolbar_buttons(
     let top = padding;
     let mut x = padding;
     let mut buttons = Vec::new();
-    let specs: [ToolbarButtonSpec; 17] = [
+    let specs: [ToolbarButtonSpec; 18] = [
         (
             ToolbarCommand::Selection,
             ToolbarIcon::Selection,
@@ -6208,6 +6751,16 @@ fn toolbar_buttons(
             ToolbarCommand::Tool(AnnotationTool::Mosaic),
             ToolbarIcon::Mosaic,
             "马赛克",
+            TOOLBAR_BUTTON_SIZE_DIP,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            ToolbarCommand::Tool(AnnotationTool::Text),
+            ToolbarIcon::Text,
+            "文本",
             TOOLBAR_BUTTON_SIZE_DIP,
             true,
             false,
@@ -6835,7 +7388,7 @@ fn pin_display_dimensions(source: &Bitmap, zoom_percent: i32) -> Result<(u32, u3
         || height > i64::from(PIN_MAX_DIMENSION)
         || width.saturating_mul(height) > PIN_MAX_PIXEL_COUNT
     {
-        return Err(format!("缩放后尺寸 {width}×{height} 超过贴图上限"));
+        return Err(format!("缩放后尺寸{width}×{height} 超过贴图上限"));
     }
     Ok((width as u32, height as u32))
 }
@@ -6932,22 +7485,17 @@ fn nearest_pin_work_area(
 
 fn tray_tooltip(hotkey: &str, pin_hotkey: Option<&str>) -> String {
     match pin_hotkey {
-        Some(pin) => format!("Dimple — {hotkey} 截图，{pin} 贴图"),
-        None => format!("Dimple — {hotkey} 截图"),
+        Some(pin) => format!("Dimple ·{hotkey} 截图，{pin} 贴图"),
+        None => format!("Dimple ·{hotkey} 截图"),
     }
-}
-
-fn scale_dip_to_px(dip: i32, dpi: u32) -> i32 {
-    let scaled = i64::from(dip) * i64::from(dpi.max(96));
-    ((scaled + 48) / 96) as i32
 }
 
 fn canvas_window_bounds(client_width_dip: i32, client_height_dip: i32) -> RectI {
     if let Ok(monitors) = enumerate_monitors() {
         if let Some(primary) = monitors.into_iter().find(|monitor| monitor.is_primary) {
             let dpi = primary.dpi.max(96);
-            let client_width = scale_dip_to_px(client_width_dip, dpi);
-            let client_height = scale_dip_to_px(client_height_dip, dpi);
+            let client_width = scale_dip(client_width_dip, dpi);
+            let client_height = scale_dip(client_height_dip, dpi);
             let (outer_width, outer_height) =
                 match outer_size_for_client(WindowKind::Canvas, client_width, client_height, dpi) {
                     Ok(size) => size,
@@ -6967,8 +7515,8 @@ fn canvas_window_bounds(client_width_dip: i32, client_height_dip: i32) -> RectI 
     RectI::from_xywh(
         160,
         160,
-        scale_dip_to_px(client_width_dip, 96),
-        scale_dip_to_px(client_height_dip, 96),
+        scale_dip(client_width_dip, 96),
+        scale_dip(client_height_dip, 96),
     )
 }
 
@@ -7345,8 +7893,8 @@ mod tests {
     #[test]
     fn toolbar_layout_lists_all_actions_and_tracks_history_enablement() {
         let (buttons, width, height) = toolbar_buttons(false, false, false, 96);
-        assert_eq!(buttons.len(), 17);
-        assert_eq!(width, 708);
+        assert_eq!(buttons.len(), 18);
+        assert_eq!(width, 742);
         assert_eq!(height, 44);
         assert_eq!(
             buttons.first().map(|button| button.command),
@@ -7355,6 +7903,11 @@ mod tests {
         assert_eq!(
             buttons.last().map(|button| button.command),
             Some(ToolbarCommand::Cancel)
+        );
+        assert!(
+            buttons
+                .iter()
+                .any(|button| button.command == ToolbarCommand::Tool(AnnotationTool::Text))
         );
         assert!(
             buttons
@@ -7391,12 +7944,12 @@ mod tests {
             4
         );
         assert_eq!(buttons[0].bounds, RectI::new(6, 6, 38, 38));
-        assert_eq!(buttons[8].bounds, RectI::new(294, 6, 328, 38));
-        assert_eq!(buttons[12].bounds, RectI::new(446, 6, 478, 38));
-        assert_eq!(buttons[13].bounds, RectI::new(488, 6, 560, 38));
-        assert_eq!(buttons[14].bounds, RectI::new(562, 6, 634, 38));
-        assert_eq!(buttons[15].bounds, RectI::new(636, 6, 668, 38));
+        assert_eq!(buttons[8].bounds, RectI::new(286, 6, 318, 38));
+        assert_eq!(buttons[13].bounds, RectI::new(480, 6, 512, 38));
+        assert_eq!(buttons[14].bounds, RectI::new(522, 6, 594, 38));
+        assert_eq!(buttons[15].bounds, RectI::new(596, 6, 668, 38));
         assert_eq!(buttons[16].bounds, RectI::new(670, 6, 702, 38));
+        assert_eq!(buttons[17].bounds, RectI::new(704, 6, 736, 38));
         let pin = buttons
             .iter()
             .find(|button| button.command == ToolbarCommand::Pin)
@@ -7417,7 +7970,7 @@ mod tests {
         assert!(!redo.enabled);
 
         let (buttons, width, height) = toolbar_buttons(true, true, true, 192);
-        assert_eq!(width, 1416);
+        assert_eq!(width, 1484);
         assert_eq!(height, 88);
         assert!(
             buttons
@@ -7593,10 +8146,10 @@ mod tests {
 
         let without_panel = build_toolbar_layout(false, false, false, None, selection, work, 96);
         assert!(without_panel.panel.is_none());
-        assert_eq!(without_panel.width, 708);
+        assert_eq!(without_panel.width, 742);
         assert_eq!(without_panel.height, 44);
-        assert_eq!(without_panel.bounds, RectI::new(100, 208, 808, 252));
-        assert_eq!(without_panel.row_bounds, RectI::new(0, 0, 708, 44));
+        assert_eq!(without_panel.bounds, RectI::new(100, 208, 842, 252));
+        assert_eq!(without_panel.row_bounds, RectI::new(0, 0, 742, 44));
         assert_eq!(without_panel.buttons[0].bounds, RectI::new(6, 6, 38, 38));
 
         let with_panel = build_toolbar_layout(
@@ -7609,18 +8162,18 @@ mod tests {
             96,
         );
         let panel = with_panel.panel.as_ref().expect("color panel");
-        assert_eq!(with_panel.width, 708);
+        assert_eq!(with_panel.width, 742);
         assert_eq!(with_panel.height, 264);
-        assert_eq!(with_panel.bounds, RectI::new(100, 208, 808, 472));
-        assert_eq!(with_panel.row_bounds, RectI::new(0, 0, 708, 44));
+        assert_eq!(with_panel.bounds, RectI::new(100, 208, 842, 472));
+        assert_eq!(with_panel.row_bounds, RectI::new(0, 0, 742, 44));
         assert_eq!(panel.kind, StylePanelKind::Color);
         assert_eq!(panel.title, "颜色");
-        assert_eq!(panel.bounds, RectI::new(161, 50, 461, 264));
-        assert_eq!(panel.items[0].bounds, RectI::new(171, 78, 197, 104));
+        assert_eq!(panel.bounds, RectI::new(195, 50, 495, 264));
+        assert_eq!(panel.items[0].bounds, RectI::new(205, 78, 231, 104));
         let picker = panel.color_picker.as_ref().expect("color picker");
-        assert_eq!(picker.area, RectI::new(171, 114, 451, 234));
-        assert_eq!(picker.hue, RectI::new(171, 242, 451, 256));
-        assert_eq!(picker.hue_hit, RectI::new(171, 235, 451, 263));
+        assert_eq!(picker.area, RectI::new(205, 114, 485, 234));
+        assert_eq!(picker.hue, RectI::new(205, 242, 485, 256));
+        assert_eq!(picker.hue_hit, RectI::new(205, 235, 485, 263));
         assert_eq!(with_panel.buttons[0].bounds, RectI::new(6, 6, 38, 38));
 
         let low_selection = RectI::new(100, 740, 300, 790);
@@ -7635,13 +8188,13 @@ mod tests {
         );
         let panel = above.panel.as_ref().expect("stroke panel");
         assert_eq!(above.height, 154);
-        assert_eq!(above.bounds, RectI::new(100, 578, 808, 732));
-        assert_eq!(above.row_bounds, RectI::new(0, 110, 708, 154));
+        assert_eq!(above.bounds, RectI::new(100, 578, 842, 732));
+        assert_eq!(above.row_bounds, RectI::new(0, 110, 742, 154));
         assert_eq!(above.buttons[0].bounds, RectI::new(6, 116, 38, 148));
-        assert_eq!(panel.bounds, RectI::new(199, 0, 499, 104));
+        assert_eq!(panel.bounds, RectI::new(233, 0, 533, 104));
         assert_eq!(
             panel.slider.as_ref().expect("slider").track,
-            RectI::new(218, 68, 480, 96)
+            RectI::new(252, 68, 514, 96)
         );
     }
 
@@ -7652,8 +8205,23 @@ mod tests {
             hit_test_toolbar_controls(&buttons, None, PointI::new(6, 6)),
             Some(ToolbarHit::Main(0))
         );
+        // A point past the last button hits nothing, and a disabled button is
+        // never actionable (layout-independent checks).
+        let past_end = buttons
+            .last()
+            .map(|button| button.bounds.right + 5)
+            .unwrap_or(0);
         assert_eq!(
-            hit_test_toolbar_controls(&buttons, None, PointI::new(378, 10)),
+            hit_test_toolbar_controls(&buttons, None, PointI::new(past_end, 10)),
+            None
+        );
+        let disabled = buttons
+            .iter()
+            .position(|button| !button.enabled)
+            .expect("a disabled button");
+        let bounds = buttons[disabled].bounds;
+        assert_eq!(
+            hit_test_toolbar_controls(&buttons, None, PointI::new(bounds.left + 2, bounds.top + 2)),
             None
         );
 
@@ -8769,10 +9337,10 @@ mod tests {
 
     #[test]
     fn tray_tooltip_mentions_pin_hotkey_only_when_configured() {
-        assert_eq!(tray_tooltip("Alt+D", None), "Dimple — Alt+D 截图");
+        assert_eq!(tray_tooltip("Alt+D", None), "Dimple ·Alt+D 截图");
         assert_eq!(
             tray_tooltip("Alt+D", Some("Alt+P")),
-            "Dimple — Alt+D 截图，Alt+P 贴图"
+            "Dimple ·Alt+D 截图，Alt+P 贴图"
         );
     }
 }
