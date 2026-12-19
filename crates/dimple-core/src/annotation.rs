@@ -72,6 +72,13 @@ pub enum AnnotationShape {
         block_size: i32,
         blocks: Vec<u32>,
     },
+    /// Multi-line text anchored at `position` (its top-left corner). `size`
+    /// is the font size in physical pixels; the text itself is plain UTF-8.
+    Text {
+        position: PointI,
+        text: String,
+        size: i32,
+    },
 }
 
 /// A committed annotation.
@@ -87,6 +94,35 @@ fn rect_covering_points(a: PointI, b: PointI) -> RectI {
     let right = a.x.max(b.x).saturating_add(1);
     let bottom = a.y.max(b.y).saturating_add(1);
     RectI::new(left, top, right, bottom)
+}
+
+/// Estimated interaction bounds for a text anchor (see the `Text` variant).
+///
+/// CJK glyphs are about one em wide and Latin about half; the estimate serves
+/// hit-testing and the selected outline, while the renderer measures with
+/// DirectWrite at draw time.
+fn text_bounds(position: PointI, text: &str, size: i32) -> Option<RectI> {
+    if text.is_empty() {
+        return None;
+    }
+    let size = size.max(1);
+    let line_height = size + size / 4;
+    let mut width = 0i32;
+    let mut lines = 0i32;
+    for line in text.split('\n') {
+        let estimate: i32 = line
+            .chars()
+            .map(|c| if c.is_ascii() { size / 2 } else { size })
+            .fold(0i32, |acc, w| acc.saturating_add(w));
+        width = width.max(estimate.max(1));
+        lines = lines.saturating_add(1);
+    }
+    Some(RectI::new(
+        position.x,
+        position.y,
+        position.x.saturating_add(width),
+        position.y.saturating_add(lines.saturating_mul(line_height)),
+    ))
 }
 
 fn stroke_hit_test(points: &[PointI], point: PointI, tolerance: i32) -> bool {
@@ -180,6 +216,12 @@ impl AnnotationShape {
                     bottom.saturating_add(1),
                 ))
             }
+            // Text bounds are an estimate; see `text_bounds`.
+            AnnotationShape::Text {
+                position,
+                text,
+                size,
+            } => text_bounds(*position, text, *size),
         }
     }
 
@@ -197,6 +239,11 @@ impl AnnotationShape {
             AnnotationShape::Pen { points } | AnnotationShape::Highlight { points } => {
                 stroke_hit_test(points, point, tolerance)
             }
+            AnnotationShape::Text {
+                position,
+                text,
+                size,
+            } => text_bounds(*position, text, *size).is_some_and(|b| b.contains_point(point)),
         }
     }
 
@@ -222,6 +269,9 @@ impl AnnotationShape {
             }
             AnnotationShape::Mosaic { bounds, .. } => {
                 *bounds = bounds.offset(dx, dy);
+            }
+            AnnotationShape::Text { position, .. } => {
+                *position = position.offset(dx, dy);
             }
         }
     }
@@ -264,6 +314,17 @@ impl Annotation {
                 blocks,
             },
             AnnotationStyle::default(),
+        )
+    }
+
+    pub fn text(position: PointI, text: String, size: i32, style: AnnotationStyle) -> Self {
+        Self::new(
+            AnnotationShape::Text {
+                position,
+                text,
+                size,
+            },
+            style,
         )
     }
 
