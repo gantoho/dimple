@@ -10,12 +10,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dimple_core::{
-    Annotation, AnnotationShape, AnnotationStyle, Bitmap, PointI, RectI, SizeU,
+    Annotation, AnnotationShape, AnnotationStyle, Bitmap, PointI, RectI, SizeU, TextExtent,
     sample_mosaic_blocks,
 };
 use dimple_render::{
     GpuContext, OverlayRenderer, OverlayScene, decode_dib, decode_png_scaled, encode_png,
-    rasterize_annotations, scale_bitmap,
+    measure_text, rasterize_annotations, scale_bitmap,
 };
 use dimple_win::app_ui::{
     HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
@@ -40,7 +40,7 @@ use dimple_win::os::{
 use dimple_win::paths::pictures_dir;
 use dimple_win::pin;
 use dimple_win::single_instance::{self, SingleInstance};
-use dimple_win::text_edit;
+use dimple_win::text_input;
 use dimple_win::theme::{self, Theme};
 use dimple_win::toolbar::{
     ToolbarColorPicker, ToolbarIcon, ToolbarItem, ToolbarPanel, ToolbarPanelEntry,
@@ -48,9 +48,9 @@ use dimple_win::toolbar::{
 };
 use dimple_win::tray::{self, TrayEvent, TrayIcon, TrayMenuChoice};
 use dimple_win::window::{
-    KeyModifiers, Window, WindowConfig, WindowEvent, WindowEventKind, WindowHandle, WindowKind,
-    discard_pending_events, offscreen_helper_bounds, outer_size_for_client, request_quit,
-    run_message_loop,
+    CursorShape, KeyModifiers, Window, WindowConfig, WindowEvent, WindowEventKind, WindowHandle,
+    WindowKind, discard_pending_events, offscreen_helper_bounds, outer_size_for_client,
+    request_quit, run_message_loop, set_cursor_shape,
 };
 use dimple_win::window_regions::{WindowRegion, WindowRegionKind, top_level_window_regions};
 
@@ -66,8 +66,6 @@ const VK_TAB: u32 = 0x09;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_RETURN: u32 = 0x0D;
 const VK_SPACE: u32 = 0x20;
-const VK_HOME: u32 = 0x24;
-const VK_END: u32 = 0x23;
 const VK_DELETE: u32 = 0x2E;
 const VK_LEFT: u32 = 0x25;
 const VK_UP: u32 = 0x26;
@@ -636,10 +634,8 @@ struct App {
     /// Input-method state saved when the session closes the IME keyboard
     /// (ADR-0021); restored when the session ends.
     ime_modes: Option<ImeState>,
-    /// In-place text editing state (interaction spec 3.5): the editing text
-    /// renders exactly like the final primitive, with no separate input
-    /// window.
-    text_edit: Option<TextEditState>,
+    /// In-place text editing state (interaction spec 3.5).
+    text_edit: Option<TextEditInfo>,
     annotation_color: u32,
     annotation_width_dip: i32,
     annotation_hue: f32,
@@ -650,44 +646,20 @@ struct App {
     exiting: bool,
 }
 
-/// In-place text editing state. The editing text is rendered as a draft text
-/// primitive (buffer + IME composition preview + caret), so display and input
-/// are one and the same element (interaction spec 3.5).
-struct TextEditState {
+/// State for the native text input (interaction spec 3.5): a color-keyed
+/// EDIT popup carries the typing — including the input method's own
+/// composition preview and candidate panel — while the text primitive being
+/// re-edited stays hidden until the edit is done.
+struct TextEditInfo {
+    input: text_input::TextInput,
     /// Selection-local anchor of the text.
     anchor: PointI,
-    chars: Vec<char>,
-    /// Caret position in `chars`.
-    cursor: usize,
-    /// In-progress IME composition preview, shown at the caret.
-    composition: String,
     size: i32,
     style: AnnotationStyle,
     /// Index of the text primitive being re-edited (hidden while editing).
     edit_index: Option<usize>,
-    /// Pointer drag that moves the text (raw overlay coordinates).
-    drag_from: Option<PointI>,
-    drag_anchor: Option<PointI>,
-}
-
-impl TextEditState {
-    fn text(&self) -> String {
-        self.chars.iter().collect()
-    }
-
-    /// The editing text as a draft primitive: buffer, composition preview and
-    /// a caret glyph, drawn through the same DirectWrite path as the result.
-    fn draft(&self) -> Annotation {
-        let mut text: String = self.chars[..self.cursor].iter().collect();
-        text.push_str(&self.composition);
-        text.push('\u{258C}');
-        text.extend(self.chars[self.cursor..].iter());
-        Annotation::text(self.anchor, text, self.size, self.style)
-    }
-
-    fn bounds(&self) -> Option<RectI> {
-        self.draft().bounds()
-    }
+    /// Current screen rectangle of the native input window.
+    screen: RectI,
 }
 
 impl App {
@@ -1452,6 +1424,18 @@ impl App {
             self.on_save_ready();
             return;
         }
+        if message == text_input::MSG_TEXT_COMMIT {
+            self.commit_text_edit();
+            return;
+        }
+        if message == text_input::MSG_TEXT_CANCEL {
+            self.cancel_text_edit();
+            return;
+        }
+        if message == text_input::MSG_TEXT_MOVED {
+            self.on_text_input_moved(wparam as i32, lparam as i32);
+            return;
+        }
         if message == MSG_PIN_CLIPBOARD_READY {
             self.on_pin_clipboard_ready();
             return;
@@ -1762,6 +1746,7 @@ impl App {
     fn render_overlay(&mut self, index: usize) -> Result<(), String> {
         let editing = self.phase == Phase::Editing;
         let selecting = self.phase == Phase::Selecting;
+        let text_editing = self.text_edit.is_some();
         let App { gpu, capture, .. } = self;
         let gpu = gpu.as_ref().ok_or_else(|| "GPU 上下文不可用".to_owned())?;
         let capture = capture
@@ -1779,12 +1764,14 @@ impl App {
             None
         };
         // Handles and the selected-annotation outline are overlay-only
-        // affordances drawn just for the active monitor during editing.
+        // affordances drawn just for the active monitor during editing. The
+        // native text input is the visible editing element, so no outline or
+        // handles are drawn while it is open.
         let selected_annotation = capture
             .selected_annotation
             .and_then(|index| capture.annotations.get(index));
         let (handles, selected_outline): (Vec<RectI>, Option<RectI>) =
-            if editing && capture.active_monitor == Some(index) {
+            if editing && !text_editing && capture.active_monitor == Some(index) {
                 match selection {
                     Some(selection) => {
                         let dpi = capture.slots.get(index).map(|slot| slot.dpi).unwrap_or(96);
@@ -1817,7 +1804,7 @@ impl App {
         let annotations: &[Annotation] = match editing_hidden {
             Some(hidden) => {
                 // The primitive being re-edited is hidden while its text is
-                // shown by the editing draft (display and input are one).
+                // shown by the native text input (display and input are one).
                 owned_annotations = capture
                     .annotations
                     .iter()
@@ -1829,20 +1816,23 @@ impl App {
             }
             None => &capture.annotations,
         };
-        let text_draft = self.text_edit.as_ref().map(|edit| edit.draft());
-        let draft = capture.draft.as_ref().or(text_draft.as_ref());
+        let draft = capture.draft.as_ref();
         // Pointer assist (crosshair + magnifier): shown while framing and
-        // while re-adjusting the selection (moving it or dragging a resize
-        // handle) — its job is pixel-precise selection geometry (ADR-0020).
-        // Hidden during drawing, annotation edits and text editing.
-        let adjusting_selection = editing && capture.adjust.is_some();
-        let pointer_assist = if (selecting || adjusting_selection)
-            && capture.cursor_monitor == Some(index)
-        {
-            capture.cursor
-        } else {
-            None
-        };
+        // while resizing the selection from its handles — its job is
+        // pixel-precise selection geometry (ADR-0020). Hidden while moving
+        // the selection as a whole, and during drawing, annotation edits and
+        // text editing.
+        let resizing_selection = editing
+            && capture
+                .adjust
+                .as_ref()
+                .is_some_and(|adjust| matches!(adjust.kind, AdjustKind::Resize(_)));
+        let pointer_assist =
+            if (selecting || resizing_selection) && capture.cursor_monitor == Some(index) {
+                capture.cursor
+            } else {
+                None
+            };
         let slot = capture
             .slots
             .get_mut(index)
@@ -1914,21 +1904,25 @@ impl App {
             WindowEventKind::MouseDown { x, y, modifiers: _ } if self.phase == Phase::Editing => {
                 self.on_editing_pointer_down(index, PointI::new(x, y));
             }
+            WindowEventKind::MouseDoubleClick { x, y, .. } if self.phase == Phase::Editing => {
+                self.on_editing_double_click(index, PointI::new(x, y));
+            }
             WindowEventKind::MouseMove { x, y, modifiers } if self.phase == Phase::Editing => {
                 self.on_editing_pointer_move(index, PointI::new(x, y), modifiers.shift);
             }
             WindowEventKind::MouseUp { x, y, modifiers } if self.phase == Phase::Editing => {
                 self.on_editing_pointer_up(index, PointI::new(x, y), modifiers.shift);
             }
+            WindowEventKind::MouseRightUp { .. }
+                if self.phase == Phase::Editing && self.text_edit.is_some() =>
+            {
+                self.cancel_text_edit();
+            }
             WindowEventKind::KeyDown {
                 virtual_key,
                 modifiers,
             } => self.handle_session_key(virtual_key, modifiers),
             WindowEventKind::KeyUp { .. } => self.reassert_session_ime(),
-            WindowEventKind::Char { ch } => self.on_text_edit_char(ch),
-            WindowEventKind::ImeComposition {
-                result, preview, ..
-            } => self.on_text_edit_composition(result, preview),
             WindowEventKind::Close if self.phase == Phase::Saving => {
                 if let Some(saving) = self.pending_save.as_mut() {
                     saving.close_after_save = true;
@@ -1979,6 +1973,7 @@ impl App {
     }
 
     fn on_pointer_move(&mut self, index: usize, current: PointI) {
+        set_cursor_shape(CursorShape::Default);
         let mut repaint = false;
         let cursor_moved;
         let mut old_preview_monitor = None;
@@ -2097,9 +2092,14 @@ impl App {
         if self.exiting {
             return;
         }
-        // In-place text editing owns the keyboard (interaction spec 3.5).
+        // The text input owns the keyboard until it is committed or canceled;
+        // Esc and Ctrl+Enter are routed by its own subclass. If focus happens
+        // to sit on Dimple while editing (e.g. after a toolbar click), Esc
+        // still cancels the edit.
         if self.text_edit.is_some() {
-            self.handle_text_edit_key(virtual_key, modifiers);
+            if virtual_key == VK_ESCAPE {
+                self.cancel_text_edit();
+            }
             return;
         }
         match virtual_key {
@@ -2576,38 +2576,77 @@ impl App {
             .unwrap_or_else(|| DEFAULT_OVERLAY_HINT.to_owned())
     }
 
+    /// Shows the matching cursor while adjusting the selection: directional
+    /// resize cursors on the handles, a move cursor inside the selection
+    /// (interaction spec 3.3).
+    fn update_selection_cursor(&mut self, point: PointI) {
+        let shape = match self.capture.as_ref() {
+            Some(capture) => {
+                if let Some(adjust) = capture.adjust.as_ref() {
+                    match adjust.kind {
+                        AdjustKind::Move => CursorShape::Move,
+                        AdjustKind::Resize(handle) => selection_cursor_shape(handle),
+                    }
+                } else if self.annotation_tool.is_none() && self.text_edit.is_none() {
+                    match capture.selection {
+                        Some(selection) => {
+                            let handle_size = capture
+                                .active_monitor
+                                .and_then(|index| capture.slots.get(index))
+                                .map(|slot| selection_handle_size(slot.dpi))
+                                .unwrap_or_else(|| selection_handle_size(96));
+                            if let Some(handle) =
+                                hit_test_selection_handle(selection, point, handle_size)
+                            {
+                                selection_cursor_shape(handle)
+                            } else if selection.contains_point(point) {
+                                CursorShape::Move
+                            } else {
+                                CursorShape::Default
+                            }
+                        }
+                        None => CursorShape::Default,
+                    }
+                } else {
+                    CursorShape::Default
+                }
+            }
+            None => CursorShape::Default,
+        };
+        set_cursor_shape(shape);
+    }
+
     fn on_editing_pointer_down(&mut self, index: usize, point: PointI) {
         if self.phase != Phase::Editing {
             return;
         }
+        self.update_selection_cursor(point);
         if let Some(capture) = self.capture.as_mut() {
             capture.cursor = Some(point);
             capture.cursor_monitor = Some(index);
         }
-        // In-place text editing: clicking inside the editing text starts a
-        // drag that moves it; clicking anywhere else commits (spec 3.5).
-        if self.text_edit.is_some() {
-            let local = self.capture.as_ref().and_then(|capture| {
-                let selection = capture.selection?;
-                Some(PointI::new(
-                    point.x - selection.left,
-                    point.y - selection.top,
-                ))
-            });
-            let inside = self
-                .text_edit
+        // In-place text editing: clicks on the input itself go to the native
+        // control. If a transparent corner reaches the overlay, keep editing
+        // and place the caret there instead of committing. A click outside
+        // commits the text and consumes the click (interaction spec 3.5).
+        if let Some(info) = self.text_edit.as_ref() {
+            let screen_point = self
+                .capture
                 .as_ref()
-                .and_then(|edit| edit.bounds())
-                .zip(local)
-                .is_some_and(|(bounds, local)| bounds.contains_point(local));
-            if inside {
-                if let Some(edit) = self.text_edit.as_mut() {
-                    edit.drag_from = Some(point);
-                    edit.drag_anchor = Some(edit.anchor);
+                .and_then(|capture| capture.slots.get(index))
+                .map(|slot| {
+                    PointI::new(
+                        slot.bounds.left.saturating_add(point.x),
+                        slot.bounds.top.saturating_add(point.y),
+                    )
+                });
+            if let Some(screen_point) = screen_point {
+                if info.screen.contains_point(screen_point) {
+                    info.input.focus_at_screen(screen_point);
+                    return;
                 }
-            } else {
-                self.commit_text_edit();
             }
+            self.commit_text_edit();
             return;
         }
         // A click outside an open style panel only dismisses the panel; it
@@ -2687,20 +2726,8 @@ impl App {
                 .as_ref()
                 .and_then(|capture| hit_test_annotation(&capture.annotations, local, dpi));
             if let Some(hit_index) = hit_index {
-                // Clicking an already-selected text primitive re-opens its
-                // editor; the first click still selects it for moving.
-                let reedit_text = self
-                    .capture
-                    .as_ref()
-                    .and_then(|capture| capture.annotations.get(hit_index))
-                    .is_some_and(|annotation| {
-                        matches!(annotation.shape, AnnotationShape::Text { .. })
-                    })
-                    && selected == Some(hit_index);
-                if reedit_text {
-                    self.open_text_editor(hit_index);
-                    return;
-                }
+                // Selection mode selects and moves text on drag like any other
+                // annotation; a double-click re-opens it for editing.
                 if selected != Some(hit_index) {
                     self.set_selected_annotation(Some(hit_index));
                     self.show_toolbar();
@@ -2776,7 +2803,7 @@ impl App {
                             })
                     })
                 {
-                    self.open_text_editor(hit_index);
+                    self.open_text_editor(hit_index, Some(local));
                     return;
                 }
                 self.open_text_input(local, dpi);
@@ -2807,6 +2834,58 @@ impl App {
             capture.draft = Some(draft);
         }
         self.invalidate_capture_monitor(index);
+    }
+
+    /// Re-opens an existing text primitive on double-click in selection mode
+    /// (the normal press already selected it and may have started a move).
+    fn on_editing_double_click(&mut self, index: usize, point: PointI) {
+        if self.phase != Phase::Editing || self.text_edit.is_some() {
+            return;
+        }
+        let Some(capture) = self.capture.as_ref() else {
+            return;
+        };
+        if self.annotation_tool.is_some() {
+            return;
+        }
+        if capture.active_monitor != Some(index)
+            || capture.adjust.is_some()
+            || capture.style_panel.is_some()
+        {
+            return;
+        }
+        let Some(selection) = capture.selection else {
+            return;
+        };
+        let Some(dpi) = capture.slots.get(index).map(|slot| slot.dpi) else {
+            return;
+        };
+        let local = point.offset(-selection.left, -selection.top);
+        let Some(hit_index) = hit_test_annotation(&capture.annotations, local, dpi) else {
+            return;
+        };
+        let is_text = capture
+            .annotations
+            .get(hit_index)
+            .is_some_and(|annotation| matches!(annotation.shape, AnnotationShape::Text { .. }));
+        if !is_text {
+            return;
+        }
+        let restore = self
+            .capture
+            .as_mut()
+            .and_then(|capture| capture.annotation_adjust.take());
+        if let Some(adjust) = restore {
+            if let Some(capture) = self.capture.as_mut() {
+                if let Some(annotation) = capture.annotations.get_mut(adjust.index) {
+                    *annotation = adjust.start_annotation;
+                }
+                capture.hint =
+                    editing_hint(capture.selection, capture.selected_annotation.is_some());
+            }
+            self.invalidate_capture_monitor(index);
+        }
+        self.open_text_editor(hit_index, Some(local));
     }
 
     fn begin_annotation_adjust(
@@ -2856,21 +2935,10 @@ impl App {
     }
 
     fn on_editing_pointer_move(&mut self, index: usize, point: PointI, constrain: bool) {
-        // In-place text editing: a drag moves the text with the pointer.
         if self.text_edit.is_some() {
-            let drag = self
-                .text_edit
-                .as_ref()
-                .and_then(|edit| Some((edit.drag_from?, edit.drag_anchor?)));
-            if let Some((from, start)) = drag {
-                let anchor = PointI::new(start.x + point.x - from.x, start.y + point.y - from.y);
-                if let Some(edit) = self.text_edit.as_mut() {
-                    edit.anchor = anchor;
-                }
-                self.invalidate_overlays();
-            }
             return;
         }
+        self.update_selection_cursor(point);
         let mut reposition_toolbar = false;
         {
             let Some(capture) = self.capture.as_mut() else {
@@ -2971,10 +3039,7 @@ impl App {
     }
 
     fn on_editing_pointer_up(&mut self, index: usize, point: PointI, constrain: bool) {
-        // In-place text editing: a completed drag just ends the move.
-        if let Some(edit) = self.text_edit.as_mut() {
-            edit.drag_from = None;
-            edit.drag_anchor = None;
+        if self.text_edit.is_some() {
             return;
         }
         let mut committed = false;
@@ -3175,10 +3240,6 @@ impl App {
                 modifiers,
             } => self.handle_session_key(virtual_key, modifiers),
             WindowEventKind::KeyUp { .. } => self.reassert_session_ime(),
-            WindowEventKind::Char { ch } => self.on_text_edit_char(ch),
-            WindowEventKind::ImeComposition {
-                result, preview, ..
-            } => self.on_text_edit_composition(result, preview),
             WindowEventKind::Close if self.phase == Phase::Saving => {
                 if let Some(saving) = self.pending_save.as_mut() {
                     saving.close_after_save = true;
@@ -3333,10 +3394,17 @@ impl App {
             return;
         }
         // An open text edit commits before any toolbar action, and switching
-        // tools ends the edit; Cancel instead abandons the typed text.
+        // tools ends the edit; Cancel abandons the typed text, and Delete
+        // while editing removes the whole text primitive.
         if self.text_edit.is_some() {
             if command == ToolbarCommand::Cancel {
                 self.cancel_text_edit();
+            } else if command == ToolbarCommand::Delete {
+                let index = self.text_edit.as_ref().and_then(|edit| edit.edit_index);
+                self.cancel_text_edit();
+                if let Some(index) = index {
+                    self.remove_text_annotation(index);
+                }
             } else {
                 self.commit_text_edit();
             }
@@ -4227,18 +4295,20 @@ impl App {
         }
     }
 
-    /// Opens in-place text editing at `local` (selection-local anchor).
+    /// Opens the native text input at `local` (selection-local anchor).
     fn open_text_input(&mut self, local: PointI, dpi: u32) {
         let size = scale_dip(TEXT_FONT_SIZE_DIP, dpi).max(8);
         let style = AnnotationStyle::new(
             self.current_annotation_color(),
             self.current_annotation_width_dip(),
         );
-        self.begin_text_edit(local, size, style, String::new(), None);
+        self.begin_text_edit(local, size, style, String::new(), None, None);
     }
 
     /// Re-opens an existing text primitive for editing (hidden while editing).
-    fn open_text_editor(&mut self, annotation_index: usize) {
+    /// `click_local` is the selection-local click point, used to place the
+    /// caret where the user clicked.
+    fn open_text_editor(&mut self, annotation_index: usize, click_local: Option<PointI>) {
         let Some((local, size, style, text)) = self.capture.as_ref().and_then(|capture| {
             let annotation = capture.annotations.get(annotation_index)?;
             match &annotation.shape {
@@ -4246,13 +4316,22 @@ impl App {
                     position,
                     text,
                     size,
+                    ..
                 } => Some((*position, *size, annotation.style, text.clone())),
                 _ => None,
             }
         }) else {
             return;
         };
-        self.begin_text_edit(local, size, style, text, Some(annotation_index));
+        let caret_offset = click_local.map(|click| click.offset(-local.x, -local.y));
+        self.begin_text_edit(
+            local,
+            size,
+            style,
+            text,
+            Some(annotation_index),
+            caret_offset,
+        );
     }
 
     fn begin_text_edit(
@@ -4262,125 +4341,96 @@ impl App {
         style: AnnotationStyle,
         text: String,
         edit_index: Option<usize>,
+        caret_offset: Option<PointI>,
     ) {
         self.drop_text_edit();
         self.set_selected_annotation(None);
-        let chars: Vec<char> = text.chars().collect();
-        self.text_edit = Some(TextEditState {
+        let padding = text_input::TEXT_PADDING;
+        let Some((overlay, anchor_screen, screen)) = self.capture.as_ref().and_then(|capture| {
+            let slot = capture.slots.get(capture.active_monitor?)?;
+            let selection = capture.selection?;
+            let anchor_screen = PointI::new(
+                slot.bounds.left + selection.left + local.x,
+                slot.bounds.top + selection.top + local.y,
+            );
+            let screen = RectI::from_xywh(
+                anchor_screen.x - padding,
+                anchor_screen.y - padding,
+                size.max(1) * 2 + padding * 2,
+                size.max(1) * 2 + padding * 2,
+            );
+            Some((slot.handle, anchor_screen, screen))
+        }) else {
+            return;
+        };
+        let Some(main) = self.main_handle else {
+            return;
+        };
+        let input = match text_input::TextInput::create(overlay, screen, size, style.color, main) {
+            Ok(input) => input,
+            Err(error) => {
+                log::warn!("failed to open text input: {error}");
+                return;
+            }
+        };
+        if !text.is_empty() {
+            if let Err(error) = input.set_text(&text) {
+                log::warn!("failed to pre-fill text input: {error}");
+            }
+        }
+        // Typing text is the one moment the user's input method is wanted
+        // (ADR-0021), so the session keyboard closure is lifted here. The
+        // native EDIT owns its input-method behavior, including the real
+        // composition preview and candidate panel.
+        self.restore_session_ime();
+        match caret_offset {
+            Some(offset) => {
+                input.focus_at_screen(anchor_screen.offset(offset.x, offset.y));
+            }
+            None => input.focus(),
+        }
+        let screen = input.bounds().unwrap_or(screen);
+        self.text_edit = Some(TextEditInfo {
+            input,
             anchor: local,
-            cursor: chars.len(),
-            chars,
-            composition: String::new(),
             size,
             style,
             edit_index,
-            drag_from: None,
-            drag_anchor: None,
+            screen,
         });
-        // Typing text is the one moment the user's input method is wanted
-        // (ADR-0021): allow the IME and lift the session's keyboard closure.
-        text_edit::set_ime_allowed(true);
-        self.restore_session_ime();
         self.invalidate_overlays();
     }
 
-    /// Handles one key event while in-place text editing is active.
-    fn handle_text_edit_key(&mut self, virtual_key: u32, modifiers: KeyModifiers) {
-        let composing = self
-            .text_edit
-            .as_ref()
-            .is_some_and(|edit| !edit.composition.is_empty());
-        if !composing {
-            match virtual_key {
-                VK_RETURN if modifiers.control => {
-                    self.commit_text_edit();
-                    return;
-                }
-                VK_ESCAPE => {
-                    self.cancel_text_edit();
-                    return;
-                }
-                _ => {}
-            }
-        }
-        let Some(edit) = self.text_edit.as_mut() else {
-            return;
-        };
-        match virtual_key {
-            VK_BACK => {
-                if edit.cursor > 0 {
-                    edit.cursor -= 1;
-                    edit.chars.remove(edit.cursor);
-                }
-            }
-            VK_DELETE => {
-                if edit.cursor < edit.chars.len() {
-                    edit.chars.remove(edit.cursor);
-                }
-            }
-            VK_LEFT => edit.cursor = edit.cursor.saturating_sub(1),
-            VK_RIGHT => edit.cursor = edit.cursor.saturating_add(1).min(edit.chars.len()),
-            VK_HOME => edit.cursor = 0,
-            VK_END => edit.cursor = edit.chars.len(),
-            VK_RETURN => {
-                edit.chars.insert(edit.cursor, '\n');
-                edit.cursor += 1;
-            }
-            _ => {}
-        }
-        self.invalidate_overlays();
-    }
-
-    /// Inserts a printable character typed during in-place editing.
-    fn on_text_edit_char(&mut self, ch: char) {
-        if ch.is_control() {
-            return;
-        }
-        if let Some(edit) = self.text_edit.as_mut() {
-            edit.chars.insert(edit.cursor, ch);
-            edit.cursor += 1;
-        }
-        self.invalidate_overlays();
-    }
-
-    /// Applies one input-method composition update during in-place editing:
-    /// `result` is committed text, `preview` the in-progress composition.
-    fn on_text_edit_composition(&mut self, result: String, preview: String) {
-        let Some(edit) = self.text_edit.as_mut() else {
-            return;
-        };
-        for ch in result.chars() {
-            if ch == '\r' {
-                continue;
-            }
-            edit.chars.insert(edit.cursor, ch);
-            edit.cursor += 1;
-        }
-        edit.composition = preview;
-        self.invalidate_overlays();
-    }
-
-    /// Commits the in-place editing text (spec 3.5): empty text produces no
-    /// primitive — and removes an existing one when it was being re-edited.
+    /// Commits the text input (spec 3.5): empty text produces no primitive —
+    /// and removes an existing one when it was being re-edited.
     fn commit_text_edit(&mut self) {
-        let Some(edit) = self.text_edit.take() else {
+        let Some(info) = self.text_edit.take() else {
             return;
         };
-        text_edit::set_ime_allowed(false);
+        let text = info.input.text();
+        if let Err(error) = info.input.destroy() {
+            log::warn!("failed to destroy text input: {error}");
+        }
         self.force_session_ime();
         self.annotation_tool = None;
-        let text = edit.text();
         if text.trim().is_empty() {
-            if let Some(edit_index) = edit.edit_index {
+            if let Some(edit_index) = info.edit_index {
                 self.remove_text_annotation(edit_index);
             }
             self.invalidate_overlays();
             self.show_toolbar();
             return;
         }
-        let after = Annotation::text(edit.anchor, text, edit.size, edit.style);
+        let extent = match measure_text(&text, info.size) {
+            Ok((width, height)) => TextExtent::new(width, height),
+            Err(error) => {
+                log::warn!("failed to measure text annotation: {error}");
+                TextExtent::estimate(&text, info.size)
+            }
+        };
+        let after = Annotation::text(info.anchor, text, info.size, extent, info.style);
         if let Some(capture) = self.capture.as_mut() {
-            match edit.edit_index {
+            match info.edit_index {
                 Some(edit_index) => {
                     if let Some(before) = capture
                         .annotations
@@ -4430,7 +4480,7 @@ impl App {
         self.show_toolbar();
     }
 
-    /// Abandons the in-place editing without producing a primitive.
+    /// Abandons the text input without producing a primitive.
     fn cancel_text_edit(&mut self) {
         self.drop_text_edit();
         self.annotation_tool = None;
@@ -4438,14 +4488,36 @@ impl App {
         self.invalidate_overlays();
     }
 
-    /// Drops the editing state without touching the IME or annotations.
+    /// Recomputes the text anchor after the input was right-dragged, so the
+    /// committed primitive lands exactly where the input now sits.
+    fn on_text_input_moved(&mut self, screen_x: i32, screen_y: i32) {
+        if let Some(info) = self.text_edit.as_mut() {
+            let dx = screen_x - info.screen.left;
+            let dy = screen_y - info.screen.top;
+            info.anchor = PointI::new(info.anchor.x + dx, info.anchor.y + dy);
+            info.screen = info.input.bounds().unwrap_or_else(|_| {
+                RectI::from_xywh(
+                    screen_x,
+                    screen_y,
+                    info.screen.width(),
+                    info.screen.height(),
+                )
+            });
+        }
+        self.invalidate_overlays();
+    }
+
+    /// Destroys the text control without touching the IME or annotations.
     fn drop_text_edit(&mut self) {
-        if self.text_edit.take().is_some() {
-            text_edit::set_ime_allowed(false);
+        if let Some(info) = self.text_edit.take() {
+            if let Err(error) = info.input.destroy() {
+                log::warn!("failed to destroy text input: {error}");
+            }
         }
     }
 
     fn finish_capture(&mut self, status: &str) {
+        set_cursor_shape(CursorShape::Default);
         self.drop_text_edit();
         self.restore_session_ime();
         let restore_main = self.restore_main;
@@ -4464,6 +4536,7 @@ impl App {
 
     fn report_failure(&mut self, message: String) {
         log::error!("{message}");
+        set_cursor_shape(CursorShape::Default);
         self.drop_text_edit();
         self.restore_session_ime();
         let restore_main = self.restore_main;
@@ -6224,6 +6297,16 @@ fn next_annotation_tool(
 /// pixels scaled from DIP with a small-screen floor.
 fn selection_handle_size(dpi: u32) -> i32 {
     scale_dip(SELECTION_HANDLE_SIZE_DIP, dpi).max(SELECTION_HANDLE_MIN_HIT)
+}
+
+/// Cursor shape matching a selection resize handle (interaction spec 3.3).
+fn selection_cursor_shape(handle: SelectionHandle) -> CursorShape {
+    match handle {
+        SelectionHandle::TopLeft | SelectionHandle::BottomRight => CursorShape::SizeNwse,
+        SelectionHandle::TopRight | SelectionHandle::BottomLeft => CursorShape::SizeNesw,
+        SelectionHandle::Top | SelectionHandle::Bottom => CursorShape::SizeNs,
+        SelectionHandle::Left | SelectionHandle::Right => CursorShape::SizeWe,
+    }
 }
 
 fn handle_center(selection: RectI, handle: SelectionHandle) -> PointI {
