@@ -97,7 +97,6 @@ pub fn rasterize_annotations(
             &AnnotationTarget {
                 context: &context,
                 factory: gpu.d2d_factory(),
-                dwrite: gpu.dwrite_factory(),
                 origin: dimple_core::PointI::new(0, 0),
                 clip: full,
             },
@@ -267,6 +266,43 @@ mod tests {
         assert_eq!(pixel(12, 4), [0, 255, 0, 255]);
         assert_eq!(pixel(4, 12), [255, 0, 0, 255]);
         assert_eq!(pixel(12, 12), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn final_rasterization_matches_native_edit_line_metrics() {
+        let gpu = GpuContext::new().expect("GPU context");
+        let base = Bitmap::from_bgra8(160, 120, [255u8; 4].repeat(160 * 120)).expect("base");
+        let extent = crate::text_raster::measure_text("H\nH", 18).expect("text measurement");
+        let text = Annotation::text(
+            PointI::new(16, 16),
+            "H\nH".to_owned(),
+            18,
+            dimple_core::TextExtent::new(extent.0, extent.1),
+            AnnotationStyle::new(0xFF000000, 1),
+        );
+        let result =
+            rasterize_annotations(&gpu, &base, std::slice::from_ref(&text)).expect("final");
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for y in 0..result.height() {
+            let has_ink = (0..result.width()).any(|x| {
+                let offset = ((y * result.width() + x) * 4) as usize;
+                let pixel = &result.data()[offset..offset + 4];
+                pixel[0] < 64 && pixel[1] < 64 && pixel[2] < 64
+            });
+            if has_ink {
+                match ranges.last_mut() {
+                    Some(last) if y == last.1 + 1 => last.1 = y,
+                    _ => ranges.push((y, y)),
+                }
+            }
+        }
+        assert_eq!(ranges.len(), 2, "two lines of ink: {ranges:?}");
+        let line_height = crate::text_raster::text_line_height(18).expect("text metrics");
+        assert_eq!(
+            i64::from(ranges[1].0) - i64::from(ranges[0].0),
+            i64::from(line_height),
+            "line pitch should match the native EDIT line height"
+        );
     }
 
     #[test]

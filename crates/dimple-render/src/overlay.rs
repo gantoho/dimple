@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM};
 use windows::Win32::Graphics::Dxgi::{
@@ -121,7 +121,6 @@ pub struct OverlayRenderer {
     annotation_brush: ID2D1SolidColorBrush,
     annotation_stroke: ID2D1StrokeStyle,
     d2d_factory: ID2D1Factory1,
-    dwrite: IDWriteFactory,
     hint_format: IDWriteTextFormat,
     hint: String,
     hint_text: Vec<u16>,
@@ -200,7 +199,6 @@ impl OverlayRenderer {
             annotation_brush,
             annotation_stroke,
             d2d_factory: gpu.d2d_factory().clone(),
-            dwrite: gpu.dwrite_factory().clone(),
             hint_format,
             hint: HINT_TEXT.to_owned(),
             hint_text: HINT_TEXT.encode_utf16().collect(),
@@ -393,7 +391,6 @@ impl OverlayRenderer {
                         &AnnotationTarget {
                             context: &self.context,
                             factory: &self.d2d_factory,
-                            dwrite: &self.dwrite,
                             origin: PointI::new(region.left, region.top),
                             clip: region,
                         },

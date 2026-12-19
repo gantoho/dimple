@@ -4,20 +4,18 @@ use dimple_core::{
     Annotation, AnnotationShape, DEFAULT_ANNOTATION_COLOR, PointI, RectI, mosaic_grid_dimensions,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_OPEN,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES,
-    ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_ELLIPSE,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES,
+    ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1Geometry,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
-use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory,
-};
-use windows::core::{Interface, PCWSTR};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::core::Interface;
 use windows_numerics::Vector2;
 
 use crate::error::{RenderError, RenderResultExt};
@@ -55,7 +53,6 @@ pub(crate) fn create_annotation_stroke(
 pub(crate) struct AnnotationTarget<'a> {
     pub(crate) context: &'a ID2D1DeviceContext,
     pub(crate) factory: &'a ID2D1Factory1,
-    pub(crate) dwrite: &'a IDWriteFactory,
     pub(crate) origin: PointI,
     pub(crate) clip: RectI,
 }
@@ -201,15 +198,15 @@ fn draw_annotation(
             position,
             text,
             size,
+            ..
         } => {
             draw_text(
                 context,
-                target.dwrite,
                 origin,
                 *position,
                 text,
-                *size as f32,
-                brush,
+                *size,
+                annotation.style.color,
             )?;
         }
         AnnotationShape::Mosaic { .. } => unreachable!("mosaic handled before styling"),
@@ -217,68 +214,73 @@ fn draw_annotation(
     Ok(())
 }
 
-/// Renders a text primitive with DirectWrite at its anchor point. Word
-/// wrapping stays off so the text behaves like a single anchored block; the
-/// draw is clipped by the caller's axis-aligned clip.
-#[allow(clippy::too_many_arguments)]
+/// Renders a text primitive at its anchor point using the same GDI font and
+/// anti-aliasing settings as the native text editor, so the text weight does
+/// not change when editing ends.
 fn draw_text(
     context: &ID2D1DeviceContext,
-    dwrite: &IDWriteFactory,
     origin: PointI,
     position: PointI,
     text: &str,
-    size: f32,
-    brush: &ID2D1SolidColorBrush,
+    font_px: i32,
+    color_argb: u32,
 ) -> Result<(), RenderError> {
-    let text_utf16: Vec<u16> = text.encode_utf16().collect();
-    let family: Vec<u16> = "Microsoft YaHei UI"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let locale: Vec<u16> = "zh-CN".encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: The family and locale strings are NUL-terminated and live for
-    // the duration of the call; the factory is owned by the render session.
-    let format = unsafe {
-        dwrite.CreateTextFormat(
-            PCWSTR(family.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
+    if text.is_empty() {
+        return Ok(());
+    }
+    let raster = crate::text_raster::rasterize_text(text, font_px, color_argb)?;
+    let size = D2D_SIZE_U {
+        width: raster.width,
+        height: raster.height,
+    };
+    let format = D2D1_PIXEL_FORMAT {
+        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+    };
+    let properties = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: format,
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        ..Default::default()
+    };
+    let pitch = raster.width * dimple_core::BYTES_PER_PIXEL as u32;
+    // SAFETY: The pixel buffer is premultiplied BGRA with exactly the declared
+    // dimensions and pitch; Direct2D copies it during creation.
+    let bitmap = unsafe {
+        context.CreateBitmap(
             size,
-            PCWSTR(locale.as_ptr()),
+            Some(raster.pixels.as_ptr().cast()),
+            pitch,
+            &properties,
         )
     }
-    .context("IDWriteFactory::CreateTextFormat(text)")?;
-    // SAFETY: The format is a fresh object owned by this call.
-    unsafe { format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING) }
-        .context("IDWriteTextFormat::SetTextAlignment")?;
-    // SAFETY: Same fresh object.
-    unsafe { format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR) }
-        .context("IDWriteTextFormat::SetParagraphAlignment")?;
-    // SAFETY: Same fresh object.
-    unsafe { format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP) }
-        .context("IDWriteTextFormat::SetWordWrapping")?;
-
-    let left = (origin.x + position.x) as f32;
-    let top = (origin.y + position.y) as f32;
-    // The layout box is deliberately generous: wrapping is off and the
-    // caller's clip confines the visible output to the selection.
-    let layout = D2D_RECT_F {
+    .context("ID2D1DeviceContext::CreateBitmap(text)")?;
+    let bitmap: ID2D1Bitmap = bitmap.cast().context("ID2D1Bitmap1::cast(text)")?;
+    let left = origin.x.saturating_add(position.x) as f32;
+    let top = origin.y.saturating_add(position.y) as f32;
+    let destination = D2D_RECT_F {
         left,
         top,
-        right: left + 4096.0,
-        bottom: top + 4096.0,
+        right: left + raster.width as f32,
+        bottom: top + raster.height as f32,
     };
-    // SAFETY: Inside BeginDraw/EndDraw; all references are valid for the call.
+    let source = D2D_RECT_F {
+        left: 0.0,
+        top: 0.0,
+        right: raster.width as f32,
+        bottom: raster.height as f32,
+    };
+    // SAFETY: Inside BeginDraw/EndDraw; the bitmap is the size of the source
+    // rect and is drawn into the clipped target.
     unsafe {
-        context.DrawText(
-            &text_utf16,
-            &format,
-            &layout,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-            DWRITE_MEASURING_MODE_NATURAL,
+        context.DrawBitmap(
+            &bitmap,
+            Some(&destination),
+            1.0,
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            Some(&source),
+            None,
         );
     }
     Ok(())
