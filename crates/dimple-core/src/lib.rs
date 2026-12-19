@@ -7,7 +7,7 @@ pub mod image;
 
 pub use annotation::{
     Annotation, AnnotationShape, AnnotationStyle, DEFAULT_ANNOTATION_COLOR,
-    DEFAULT_ANNOTATION_STROKE_WIDTH, mosaic_grid_dimensions, sample_mosaic_blocks,
+    DEFAULT_ANNOTATION_STROKE_WIDTH, TextExtent, mosaic_grid_dimensions, sample_mosaic_blocks,
 };
 pub use error::ImageError;
 pub use geometry::{PointI, RectI, SizeU};

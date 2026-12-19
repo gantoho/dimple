@@ -49,6 +49,51 @@ impl AnnotationStyle {
     }
 }
 
+/// Measured rendered extent of a text primitive in physical pixels.
+///
+/// `dimple-core` cannot query GDI directly, so the UI layer measures the text
+/// with the same layout used for rendering and stores the extent in the
+/// primitive. Interactive bounds and hit-testing use this extent so the
+/// selected outline, handles, and pointer hit area match the rendered glyphs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextExtent {
+    pub width: i32,
+    pub height: i32,
+}
+
+impl TextExtent {
+    pub const fn new(width: i32, height: i32) -> Self {
+        Self { width, height }
+    }
+
+    /// Rough fallback used only when GDI measurement is unavailable.
+    pub fn estimate(text: &str, size: i32) -> Self {
+        if text.is_empty() {
+            return Self::new(0, 0);
+        }
+        let size = size.max(1);
+        let line_height = size + size / 3;
+        let mut width = 0i32;
+        let mut lines = 0i32;
+        for line in text.split('\n') {
+            let estimate: i32 = line
+                .chars()
+                .map(|c| match c {
+                    ' ' => size * 28 / 100,
+                    c if c.is_ascii() => size * 55 / 100,
+                    _ => size,
+                })
+                .fold(0i32, |acc, w| acc.saturating_add(w.max(1)));
+            width = width.max(estimate.max(1));
+            lines = lines.saturating_add(1);
+        }
+        Self::new(
+            width.saturating_add(size / 8),
+            lines.saturating_mul(line_height),
+        )
+    }
+}
+
 /// An immutable annotation primitive in selection-local coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnnotationShape {
@@ -73,11 +118,13 @@ pub enum AnnotationShape {
         blocks: Vec<u32>,
     },
     /// Multi-line text anchored at `position` (its top-left corner). `size`
-    /// is the font size in physical pixels; the text itself is plain UTF-8.
+    /// is the font size in physical pixels; the text itself is plain UTF-8;
+    /// `extent` is the measured rendered bitmap size in physical pixels.
     Text {
         position: PointI,
         text: String,
         size: i32,
+        extent: TextExtent,
     },
 }
 
@@ -96,32 +143,15 @@ fn rect_covering_points(a: PointI, b: PointI) -> RectI {
     RectI::new(left, top, right, bottom)
 }
 
-/// Estimated interaction bounds for a text anchor (see the `Text` variant).
-///
-/// CJK glyphs are about one em wide and Latin about half; the estimate serves
-/// hit-testing and the selected outline, while the renderer measures with
-/// DirectWrite at draw time.
-fn text_bounds(position: PointI, text: &str, size: i32) -> Option<RectI> {
+fn text_bounds(position: PointI, text: &str, extent: TextExtent) -> Option<RectI> {
     if text.is_empty() {
         return None;
-    }
-    let size = size.max(1);
-    let line_height = size + size / 4;
-    let mut width = 0i32;
-    let mut lines = 0i32;
-    for line in text.split('\n') {
-        let estimate: i32 = line
-            .chars()
-            .map(|c| if c.is_ascii() { size / 2 } else { size })
-            .fold(0i32, |acc, w| acc.saturating_add(w));
-        width = width.max(estimate.max(1));
-        lines = lines.saturating_add(1);
     }
     Some(RectI::new(
         position.x,
         position.y,
-        position.x.saturating_add(width),
-        position.y.saturating_add(lines.saturating_mul(line_height)),
+        position.x.saturating_add(extent.width.max(1)),
+        position.y.saturating_add(extent.height.max(1)),
     ))
 }
 
@@ -216,12 +246,12 @@ impl AnnotationShape {
                     bottom.saturating_add(1),
                 ))
             }
-            // Text bounds are an estimate; see `text_bounds`.
             AnnotationShape::Text {
                 position,
                 text,
-                size,
-            } => text_bounds(*position, text, *size),
+                extent,
+                ..
+            } => text_bounds(*position, text, *extent),
         }
     }
 
@@ -242,8 +272,9 @@ impl AnnotationShape {
             AnnotationShape::Text {
                 position,
                 text,
-                size,
-            } => text_bounds(*position, text, *size).is_some_and(|b| b.contains_point(point)),
+                extent,
+                ..
+            } => text_bounds(*position, text, *extent).is_some_and(|b| b.contains_point(point)),
         }
     }
 
@@ -317,12 +348,19 @@ impl Annotation {
         )
     }
 
-    pub fn text(position: PointI, text: String, size: i32, style: AnnotationStyle) -> Self {
+    pub fn text(
+        position: PointI,
+        text: String,
+        size: i32,
+        extent: TextExtent,
+        style: AnnotationStyle,
+    ) -> Self {
         Self::new(
             AnnotationShape::Text {
                 position,
                 text,
                 size,
+                extent,
             },
             style,
         )
@@ -529,6 +567,49 @@ mod tests {
         let empty = Annotation::pen(Vec::new(), style);
         assert_eq!(empty.bounds(), None);
         assert!(!empty.hit_test(PointI::new(0, 0), 4));
+    }
+
+    #[test]
+    fn text_bounds_use_the_measured_extent() {
+        let style = AnnotationStyle::default();
+        let extent = TextExtent::new(137, 46);
+        let text = Annotation::text(
+            PointI::new(10, 20),
+            "123 中文".to_owned(),
+            18,
+            extent,
+            style,
+        );
+        assert_eq!(text.bounds(), Some(RectI::new(10, 20, 147, 66)));
+        assert!(text.hit_test(PointI::new(146, 65), 0));
+        assert!(!text.hit_test(PointI::new(147, 65), 0));
+        assert!(!text.hit_test(PointI::new(10, 66), 0));
+
+        let mut moved = text.clone();
+        moved.translate(-4, 7);
+        assert_eq!(moved.bounds(), Some(RectI::new(6, 27, 143, 73)));
+        assert_eq!(
+            moved.shape,
+            AnnotationShape::Text {
+                position: PointI::new(6, 27),
+                text: "123 中文".to_owned(),
+                size: 18,
+                extent,
+            }
+        );
+    }
+
+    #[test]
+    fn empty_text_has_no_bounds() {
+        let text = Annotation::text(
+            PointI::new(0, 0),
+            String::new(),
+            18,
+            TextExtent::new(10, 20),
+            AnnotationStyle::default(),
+        );
+        assert_eq!(text.bounds(), None);
+        assert!(!text.hit_test(PointI::new(1, 1), 0));
     }
 
     #[test]
