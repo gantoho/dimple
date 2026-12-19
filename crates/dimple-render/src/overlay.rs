@@ -76,10 +76,36 @@ const HINT_TOP: f32 = 24.0;
 const SWAP_CHAIN_BUFFER_COUNT: u32 = 2;
 const BORDER_WIDTH: i32 = 2;
 
+// Pointer assist (magnifier + crosshair) geometry, ADR-0020.
+const LOUPE_ZOOM: i32 = 8;
+const LOUPE_SPAN: i32 = 25;
+const LOUPE_SIZE: i32 = LOUPE_ZOOM * LOUPE_SPAN;
+const LOUPE_OFFSET: i32 = 20;
+const ASSIST_OUTLINE_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 1.0,
+};
+
 /// A per-window swap chain and Direct2D context for a frozen screenshot.
 ///
 /// The renderer draws in physical pixels. It is intended for a borderless
 /// overlay whose client area is exactly the captured monitor rectangle.
+/// Everything the overlay draws besides the frozen frame and hint bar.
+///
+/// Grouping the per-frame inputs keeps [`OverlayRenderer::render_annotated`]
+/// stable as affordances grow (handles, selection outline, pointer assist).
+pub struct OverlayScene<'a> {
+    pub selection: Option<RectI>,
+    pub preview: Option<RectI>,
+    pub annotations: &'a [Annotation],
+    pub draft: Option<&'a Annotation>,
+    pub handles: &'a [RectI],
+    pub selected_outline: Option<RectI>,
+    pub cursor: Option<PointI>,
+}
+
 pub struct OverlayRenderer {
     swap_chain: IDXGISwapChain1,
     context: ID2D1DeviceContext,
@@ -91,10 +117,13 @@ pub struct OverlayRenderer {
     border_brush: ID2D1SolidColorBrush,
     preview_border_brush: ID2D1SolidColorBrush,
     hint_background_brush: ID2D1SolidColorBrush,
+    assist_outline_brush: ID2D1SolidColorBrush,
     annotation_brush: ID2D1SolidColorBrush,
     annotation_stroke: ID2D1StrokeStyle,
     d2d_factory: ID2D1Factory1,
+    dwrite: IDWriteFactory,
     hint_format: IDWriteTextFormat,
+    hint: String,
     hint_text: Vec<u16>,
     _thread_affine: PhantomData<Rc<()>>,
 }
@@ -148,6 +177,10 @@ impl OverlayRenderer {
         let hint_background_brush =
             unsafe { context.CreateSolidColorBrush(&HINT_BACKGROUND_COLOR, None) }
                 .context("CreateSolidColorBrush(hint background)")?;
+        // SAFETY: Same lifetime argument as the dim brush above.
+        let assist_outline_brush =
+            unsafe { context.CreateSolidColorBrush(&ASSIST_OUTLINE_COLOR, None) }
+                .context("CreateSolidColorBrush(assist outline)")?;
         let hint_format = create_hint_format(gpu)?;
         let annotation_brush = create_annotation_brush(&context)?;
         let annotation_stroke = create_annotation_stroke(gpu.d2d_factory())?;
@@ -163,10 +196,13 @@ impl OverlayRenderer {
             border_brush,
             preview_border_brush,
             hint_background_brush,
+            assist_outline_brush,
             annotation_brush,
             annotation_stroke,
             d2d_factory: gpu.d2d_factory().clone(),
+            dwrite: gpu.dwrite_factory().clone(),
             hint_format,
+            hint: HINT_TEXT.to_owned(),
             hint_text: HINT_TEXT.encode_utf16().collect(),
             _thread_affine: PhantomData,
         })
@@ -182,7 +218,12 @@ impl OverlayRenderer {
 
     /// Replaces the instruction/status bar text shown at the top of the
     /// overlay. The text is rendered on the next frame.
+    /// Updates the hint bar text, skipping re-encoding when unchanged.
     pub fn set_hint(&mut self, text: &str) {
+        if self.hint == text {
+            return;
+        }
+        self.hint = text.to_owned();
         self.hint_text = text.encode_utf16().collect();
     }
 
@@ -247,24 +288,34 @@ impl OverlayRenderer {
         selection: Option<RectI>,
         preview: Option<RectI>,
     ) -> Result<(), RenderError> {
-        self.render_annotated(selection, preview, &[], None, &[], None)
+        self.render_annotated(OverlayScene {
+            selection,
+            preview,
+            annotations: &[],
+            draft: None,
+            handles: &[],
+            selected_outline: None,
+            cursor: None,
+        })
     }
 
     /// Draws the same overlay plus committed annotations, an optional
-    /// in-progress draft, optional selection/annotation resize handles, and an
-    /// optional selected-annotation outline in selection-local coordinates.
+    /// in-progress draft, optional selection/annotation resize handles, an
+    /// optional selected-annotation outline in selection-local coordinates,
+    /// and an optional pointer assist (crosshair + magnifier) at the cursor.
     /// Annotation geometry and styles are shared with final-image rasterization
-    /// so the preview matches copied/saved pixels; handles and outline are
-    /// overlay-only visuals and never become part of the output.
-    pub fn render_annotated(
-        &mut self,
-        selection: Option<RectI>,
-        preview: Option<RectI>,
-        annotations: &[Annotation],
-        draft: Option<&Annotation>,
-        handles: &[RectI],
-        selected_outline: Option<RectI>,
-    ) -> Result<(), RenderError> {
+    /// so the preview matches copied/saved pixels; handles, outline and pointer
+    /// assist are overlay-only visuals and never become part of the output.
+    pub fn render_annotated(&mut self, scene: OverlayScene<'_>) -> Result<(), RenderError> {
+        let OverlayScene {
+            selection,
+            preview,
+            annotations,
+            draft,
+            handles,
+            selected_outline,
+            cursor,
+        } = scene;
         let frame = self.frame.as_ref();
         let canvas = RectI::new(
             0,
@@ -342,6 +393,7 @@ impl OverlayRenderer {
                         &AnnotationTarget {
                             context: &self.context,
                             factory: &self.d2d_factory,
+                            dwrite: &self.dwrite,
                             origin: PointI::new(region.left, region.top),
                             clip: region,
                         },
@@ -362,6 +414,18 @@ impl OverlayRenderer {
                     &self.context,
                     handles,
                     &self.hint_background_brush,
+                    &self.border_brush,
+                );
+            }
+
+            if let (Some(frame), Some(cursor)) = (frame, cursor) {
+                draw_pointer_assist(
+                    &self.context,
+                    frame,
+                    cursor,
+                    canvas,
+                    &self.hint_background_brush,
+                    &self.assist_outline_brush,
                     &self.border_brush,
                 );
             }
@@ -442,25 +506,6 @@ impl OverlayRenderer {
         self.width = width;
         self.height = height;
         Ok(())
-    }
-
-    /// Drops the current target. Useful before simulating a device-lost
-    /// rebuild in the M0 renderer spike.
-    pub fn release_target(&mut self) {
-        // SAFETY: Detaching a target owned by this context is always valid.
-        unsafe {
-            self.context.SetTarget(None);
-        }
-        self.target = None;
-        self.frame = None;
-    }
-
-    /// Returns the DirectWrite factory associated with this session's device.
-    ///
-    /// Kept here for the editor/text work that follows the M0 spike.
-    #[allow(dead_code)]
-    pub fn dwrite_factory(gpu: &GpuContext) -> &IDWriteFactory {
-        gpu.dwrite_factory()
     }
 }
 
@@ -625,6 +670,123 @@ fn draw_border(context: &ID2D1DeviceContext, selection: RectI, brush: &ID2D1Soli
 /// Draws selection resize handles as small filled squares with an outline.
 /// Each handle is drawn as an outline-colored rectangle with a fill-colored
 /// inset, avoiding per-shape stroke styles.
+/// Computes the magnifier source, destination and outer box rectangles.
+///
+/// The `LOUPE_SPAN × LOUPE_SPAN` source window is centered on the cursor
+/// pixel, so that pixel sits in the exact center cell of the loupe. Near
+/// screen edges the source is clipped to `canvas` and the destination shifts
+/// by the same amount, keeping the cursor pixel's true position visible.
+fn loupe_layout(cursor: PointI, canvas: RectI) -> (RectI, RectI, RectI) {
+    let half = LOUPE_SPAN / 2;
+    let raw = RectI::new(
+        cursor.x - half,
+        cursor.y - half,
+        cursor.x - half + LOUPE_SPAN,
+        cursor.y - half + LOUPE_SPAN,
+    );
+    let src = raw.intersect(&canvas).unwrap_or(raw);
+
+    let mut left = cursor.x + LOUPE_OFFSET;
+    let mut top = cursor.y + LOUPE_OFFSET;
+    if left + LOUPE_SIZE > canvas.right {
+        left = cursor.x - LOUPE_OFFSET - LOUPE_SIZE;
+    }
+    if top + LOUPE_SIZE > canvas.bottom {
+        top = cursor.y - LOUPE_OFFSET - LOUPE_SIZE;
+    }
+    left = left.clamp(canvas.left, (canvas.right - LOUPE_SIZE).max(canvas.left));
+    top = top.clamp(canvas.top, (canvas.bottom - LOUPE_SIZE).max(canvas.top));
+    let box_rect = RectI::new(left, top, left + LOUPE_SIZE, top + LOUPE_SIZE);
+
+    let destination = RectI::new(
+        left + (src.left - raw.left) * LOUPE_ZOOM,
+        top + (src.top - raw.top) * LOUPE_ZOOM,
+        left + (src.right - raw.left) * LOUPE_ZOOM,
+        top + (src.bottom - raw.top) * LOUPE_ZOOM,
+    );
+    (src, destination, box_rect)
+}
+
+/// Draws the crosshair at the cursor and the magnifier loupe sampling the
+/// frozen frame (never the live screen).
+fn draw_pointer_assist(
+    context: &ID2D1DeviceContext,
+    frame: &ID2D1Bitmap,
+    cursor: PointI,
+    canvas: RectI,
+    fill: &ID2D1SolidColorBrush,
+    outline: &ID2D1SolidColorBrush,
+    accent: &ID2D1SolidColorBrush,
+) {
+    // Crosshair lines across the whole overlay (dark backing, light core).
+    let strips = [
+        RectI::new(cursor.x - 1, canvas.top, cursor.x + 1, canvas.bottom),
+        RectI::new(canvas.left, cursor.y - 1, canvas.right, cursor.y + 1),
+    ];
+    for strip in strips {
+        let rect = selection_to_d2d(strip);
+        // SAFETY: Inside BeginDraw/EndDraw; brushes are owned by the renderer.
+        unsafe {
+            context.FillRectangle(&rect, outline);
+        }
+    }
+    let cores = [
+        RectI::new(cursor.x, canvas.top, cursor.x + 1, canvas.bottom),
+        RectI::new(canvas.left, cursor.y, canvas.right, cursor.y + 1),
+    ];
+    for core in cores {
+        let rect = selection_to_d2d(core);
+        // SAFETY: Same as above.
+        unsafe {
+            context.FillRectangle(&rect, fill);
+        }
+    }
+
+    let (src, destination, box_rect) = loupe_layout(cursor, canvas);
+    // Box: light backing, dark border, magnified frozen frame, accent marks.
+    let outer = selection_to_d2d(box_rect);
+    let inner = selection_to_d2d(RectI::new(
+        box_rect.left + 2,
+        box_rect.top + 2,
+        box_rect.right - 2,
+        box_rect.bottom - 2,
+    ));
+    // SAFETY: Same as above; `frame` is the renderer's frozen frame bitmap.
+    unsafe {
+        context.FillRectangle(&outer, outline);
+        context.FillRectangle(&inner, fill);
+        context.DrawBitmap(
+            frame,
+            Some(&selection_to_d2d(destination)),
+            1.0,
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            Some(&selection_to_d2d(src)),
+            None,
+        );
+    }
+
+    // The cursor pixel cell sits at the box center by construction.
+    let cell = RectI::new(
+        box_rect.left + (LOUPE_SPAN / 2) * LOUPE_ZOOM,
+        box_rect.top + (LOUPE_SPAN / 2) * LOUPE_ZOOM,
+        box_rect.left + (LOUPE_SPAN / 2 + 1) * LOUPE_ZOOM,
+        box_rect.top + (LOUPE_SPAN / 2 + 1) * LOUPE_ZOOM,
+    );
+    let cell_strips = [
+        RectI::new(cell.left, cell.top, cell.right, cell.top + 2),
+        RectI::new(cell.left, cell.bottom - 2, cell.right, cell.bottom),
+        RectI::new(cell.left, cell.top, cell.left + 2, cell.bottom),
+        RectI::new(cell.right - 2, cell.top, cell.right, cell.bottom),
+    ];
+    for strip in cell_strips {
+        let rect = selection_to_d2d(strip);
+        // SAFETY: Same as above.
+        unsafe {
+            context.FillRectangle(&rect, accent);
+        }
+    }
+}
+
 fn draw_handles(
     context: &ID2D1DeviceContext,
     handles: &[RectI],
@@ -680,5 +842,36 @@ mod tests {
             selection.intersect(&canvas),
             Some(RectI::new(0, 50, 100, 100))
         );
+    }
+
+    #[test]
+    fn loupe_centers_the_cursor_pixel_and_flips_near_edges() {
+        let canvas = RectI::new(0, 0, 1920, 1080);
+
+        // Middle of the screen: full LOUPE_SPAN source, box at cursor +
+        // offset, destination exactly fills the box (cursor cell centered).
+        let (src, dest, box_rect) = loupe_layout(PointI::new(500, 500), canvas);
+        assert_eq!(src, RectI::new(488, 488, 513, 513));
+        assert_eq!(box_rect, RectI::new(520, 520, 720, 720));
+        assert_eq!(dest, box_rect);
+
+        // Bottom-right corner: the box flips to the top-left of the cursor.
+        let (_, _, box_rect) = loupe_layout(PointI::new(1910, 1070), canvas);
+        assert_eq!(
+            box_rect,
+            RectI::new(
+                1910 - 20 - LOUPE_SIZE,
+                1070 - 20 - LOUPE_SIZE,
+                1910 - 20,
+                1070 - 20
+            )
+        );
+
+        // Left edge: the source clips at the canvas and the destination
+        // shifts by the clipped amount, keeping the cursor pixel's position.
+        let (src, dest, box_rect) = loupe_layout(PointI::new(3, 500), canvas);
+        assert_eq!(src, RectI::new(0, 488, 16, 513));
+        assert_eq!(dest.left, box_rect.left + 9 * LOUPE_ZOOM);
+        assert_eq!(dest.top, box_rect.top);
     }
 }

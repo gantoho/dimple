@@ -151,10 +151,7 @@ impl GpuContext {
     }
 }
 
-// The handle parameter is kept in this module's signature so future
-// presentation code can share the HWND validation path without depending on
-// the window module.
-#[allow(dead_code)]
+/// Converts a raw window handle value into an `HWND` for device creation.
 pub(crate) fn hwnd_value(hwnd: isize) -> HWND {
     HWND(hwnd as *mut core::ffi::c_void)
 }

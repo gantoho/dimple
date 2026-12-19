@@ -8,10 +8,16 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
-    D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES, ID2D1DeviceContext,
-    ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
-use windows::core::Interface;
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory,
+};
+use windows::core::{Interface, PCWSTR};
 use windows_numerics::Vector2;
 
 use crate::error::{RenderError, RenderResultExt};
@@ -49,6 +55,7 @@ pub(crate) fn create_annotation_stroke(
 pub(crate) struct AnnotationTarget<'a> {
     pub(crate) context: &'a ID2D1DeviceContext,
     pub(crate) factory: &'a ID2D1Factory1,
+    pub(crate) dwrite: &'a IDWriteFactory,
     pub(crate) origin: PointI,
     pub(crate) clip: RectI,
 }
@@ -85,28 +92,14 @@ pub(crate) fn draw_annotations(
     };
     let mut result = Ok(());
     for annotation in annotations {
-        if let Err(error) = draw_annotation(
-            target.context,
-            target.factory,
-            target.origin,
-            annotation,
-            brush,
-            stroke_style,
-        ) {
+        if let Err(error) = draw_annotation(target, annotation, brush, stroke_style) {
             result = Err(error);
             break;
         }
     }
     if result.is_ok() {
         if let Some(annotation) = draft {
-            result = draw_annotation(
-                target.context,
-                target.factory,
-                target.origin,
-                annotation,
-                brush,
-                stroke_style,
-            );
+            result = draw_annotation(target, annotation, brush, stroke_style);
         }
     }
     // SAFETY: This balances the PushAxisAlignedClip above.
@@ -115,13 +108,14 @@ pub(crate) fn draw_annotations(
 }
 
 fn draw_annotation(
-    context: &ID2D1DeviceContext,
-    factory: &ID2D1Factory1,
-    origin: PointI,
+    target: &AnnotationTarget<'_>,
     annotation: &Annotation,
     brush: &ID2D1SolidColorBrush,
     stroke_style: &ID2D1StrokeStyle,
 ) -> Result<(), RenderError> {
+    let context = target.context;
+    let factory = target.factory;
+    let origin = target.origin;
     if let AnnotationShape::Mosaic {
         bounds,
         block_size,
@@ -203,7 +197,89 @@ fn draw_annotation(
                 stroke_style,
             )?;
         }
+        AnnotationShape::Text {
+            position,
+            text,
+            size,
+        } => {
+            draw_text(
+                context,
+                target.dwrite,
+                origin,
+                *position,
+                text,
+                *size as f32,
+                brush,
+            )?;
+        }
         AnnotationShape::Mosaic { .. } => unreachable!("mosaic handled before styling"),
+    }
+    Ok(())
+}
+
+/// Renders a text primitive with DirectWrite at its anchor point. Word
+/// wrapping stays off so the text behaves like a single anchored block; the
+/// draw is clipped by the caller's axis-aligned clip.
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    context: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    origin: PointI,
+    position: PointI,
+    text: &str,
+    size: f32,
+    brush: &ID2D1SolidColorBrush,
+) -> Result<(), RenderError> {
+    let text_utf16: Vec<u16> = text.encode_utf16().collect();
+    let family: Vec<u16> = "Microsoft YaHei UI"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let locale: Vec<u16> = "zh-CN".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: The family and locale strings are NUL-terminated and live for
+    // the duration of the call; the factory is owned by the render session.
+    let format = unsafe {
+        dwrite.CreateTextFormat(
+            PCWSTR(family.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            PCWSTR(locale.as_ptr()),
+        )
+    }
+    .context("IDWriteFactory::CreateTextFormat(text)")?;
+    // SAFETY: The format is a fresh object owned by this call.
+    unsafe { format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING) }
+        .context("IDWriteTextFormat::SetTextAlignment")?;
+    // SAFETY: Same fresh object.
+    unsafe { format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR) }
+        .context("IDWriteTextFormat::SetParagraphAlignment")?;
+    // SAFETY: Same fresh object.
+    unsafe { format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP) }
+        .context("IDWriteTextFormat::SetWordWrapping")?;
+
+    let left = (origin.x + position.x) as f32;
+    let top = (origin.y + position.y) as f32;
+    // The layout box is deliberately generous: wrapping is off and the
+    // caller's clip confines the visible output to the selection.
+    let layout = D2D_RECT_F {
+        left,
+        top,
+        right: left + 4096.0,
+        bottom: top + 4096.0,
+    };
+    // SAFETY: Inside BeginDraw/EndDraw; all references are valid for the call.
+    unsafe {
+        context.DrawText(
+            &text_utf16,
+            &format,
+            &layout,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
     }
     Ok(())
 }

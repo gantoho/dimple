@@ -97,6 +97,7 @@ pub fn rasterize_annotations(
             &AnnotationTarget {
                 context: &context,
                 factory: gpu.d2d_factory(),
+                dwrite: gpu.dwrite_factory(),
                 origin: dimple_core::PointI::new(0, 0),
                 clip: full,
             },
