@@ -881,6 +881,14 @@ impl App {
         Ok(())
     }
 
+    /// Re-docks the non-draggable main window to the bottom-right corner of
+    /// the primary work area (ADR-0026).
+    fn reposition_main_bottom_right(&mut self) {
+        if let Some(handle) = self.main_handle {
+            let _ = handle.move_to(main_window_bounds());
+        }
+    }
+
     fn on_main_event(&mut self, event: WindowEvent) {
         if self.exiting {
             return;
@@ -896,6 +904,13 @@ impl App {
             }
             WindowEventKind::SettingChanged => {
                 self.refresh_theme();
+                self.reposition_main_bottom_right();
+                return;
+            }
+            // The non-draggable main window re-docks to the bottom-right
+            // corner when the work area or resolution changes (ADR-0026).
+            WindowEventKind::DisplayChanged => {
+                self.reposition_main_bottom_right();
                 return;
             }
             WindowEventKind::AppMessage {
@@ -7932,10 +7947,10 @@ fn canvas_window_bounds(client_width_dip: i32, client_height_dip: i32) -> RectI 
                     }
                 };
             let work = primary.work_area;
-            let max_x = (work.right - outer_width).max(work.left);
-            let max_y = (work.bottom - outer_height).max(work.top);
-            let x = (work.left + (work.width() - outer_width) / 2).clamp(work.left, max_x);
-            let y = (work.top + (work.height() - outer_height) / 2).clamp(work.top, max_y);
+            // Dock to the bottom-right of the work area, clear of the taskbar
+            // (ADR-0026); clamp keeps an oversized window inside the work area.
+            let x = (work.right - outer_width).max(work.left);
+            let y = (work.bottom - outer_height).max(work.top);
             return RectI::from_xywh(x, y, outer_width, outer_height);
         }
     }

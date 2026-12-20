@@ -15,6 +15,10 @@ use dimple_core::{RectI, SizeU};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_WINDOW, EndPaint, GetSysColorBrush, HDC, InvalidateRect, PAINTSTRUCT,
     UpdateWindow,
@@ -40,8 +44,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CTLCOLOREDIT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_SETCONTEXT,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -615,6 +619,22 @@ impl Window {
         }
         .context("CreateWindowExW")?;
 
+        // Win11 rounds frameless corners (ADR-0026); the attribute does not
+        // exist on Windows 10, where the call fails harmlessly and the window
+        // stays square — capability probing, not a hard requirement.
+        if config.kind == WindowKind::Canvas {
+            let preference: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+            // SAFETY: The window is valid; the attribute takes a plain value.
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &preference as *const _ as *const _,
+                    std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+                )
+            };
+        }
+
         let handle = WindowHandle::from_hwnd(hwnd);
         // SAFETY: The window is live and owned by this thread. The stored value
         // is a small enum code read by this window's own procedure for
@@ -823,10 +843,10 @@ fn styles_for(kind: WindowKind) -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
         WindowKind::Toolbar => (WS_POPUP, WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
         WindowKind::TrayMenuHost => (WS_POPUP, WS_EX_TOOLWINDOW),
         WindowKind::Standard => (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0)),
-        WindowKind::Canvas => (
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            WINDOW_EX_STYLE(0),
-        ),
+        // The main window is frameless (ADR-0026): no caption, no system
+        // buttons, no title-bar drag; window actions live in the self-drawn
+        // header. The window text still names the app for taskbar/Alt-Tab.
+        WindowKind::Canvas => (WS_POPUP, WINDOW_EX_STYLE(0)),
     }
 }
 

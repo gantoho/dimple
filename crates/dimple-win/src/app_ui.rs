@@ -33,18 +33,33 @@ use crate::util::wide_string;
 
 const SS: i32 = 4;
 
-pub const MAIN_CLIENT_WIDTH_DIP: i32 = 520;
+/// 460 DIP keeps the header actions clear of the tab strip (tabs end at 240,
+/// the right action group spans 170 + 24 margin) while staying narrow.
+pub const MAIN_CLIENT_WIDTH_DIP: i32 = 300;
 /// Tall enough for the settings page with the update card and the
 /// "disable notifications" row (ADR-0024); every page shares this size and
 /// Tab switches never resize the window.
-pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 432;
+pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 400;
 pub const SETTINGS_CLIENT_WIDTH_DIP: i32 = MAIN_CLIENT_WIDTH_DIP;
 pub const SETTINGS_CLIENT_HEIGHT_DIP: i32 = MAIN_CLIENT_HEIGHT_DIP;
-const CARD_TOP_DIP: i32 = 74;
+const CARD_TOP_DIP: i32 = 58;
 const CARD_PADDING_DIP: i32 = 20;
 const CARD_CONTROL_INSET_DIP: i32 = 16;
 const CARD_LABEL_GAP_DIP: i32 = 16;
 const STATUS_HEIGHT_DIP: i32 = 52;
+/// Page side margin (single source for every page).
+const CONTENT_MARGIN_DIP: i32 = 16;
+/// Vertical gap between stacked blocks (cards, status, header).
+const CARD_GAP_DIP: i32 = 8;
+/// Tab strip geometry inside the header.
+const HEADER_BAR_TOP_DIP: i32 = 12;
+const HEADER_BAR_WIDTH_DIP: i32 = 168;
+const HEADER_BAR_HEIGHT_DIP: i32 = 30;
+/// Icon window-action buttons (compact enough to coexist with the tabs).
+const ACTION_ICON_DIP: i32 = 28;
+const ACTION_GAP_DIP: i32 = 6;
+/// Distance from the window bottom to the footer buttons.
+const FOOTER_BOTTOM_DIP: i32 = 12;
 
 const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
     COLORREF((red as u32) | ((green as u32) << 8) | ((blue as u32) << 16))
@@ -616,14 +631,14 @@ struct HeaderRects {
 fn header_rects(width: u32, dpi: u32) -> HeaderRects {
     let dpi = dpi.max(96);
     let width_i = i32::try_from(width).unwrap_or(0).max(0);
-    let margin = dip_px(24, dpi);
+    let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
     let content_left = margin;
     let content_right = (width_i - margin).max(content_left);
 
-    let bar_width = dip_px(216, dpi);
-    let bar_height = dip_px(36, dpi);
+    let bar_width = dip_px(HEADER_BAR_WIDTH_DIP, dpi);
+    let bar_height = dip_px(HEADER_BAR_HEIGHT_DIP, dpi);
     let bar_left = content_left.min((content_right - bar_width).max(content_left));
-    let bar_top = dip_px(24, dpi);
+    let bar_top = dip_px(HEADER_BAR_TOP_DIP, dpi);
     let bar = RectI::new(
         bar_left,
         bar_top,
@@ -647,13 +662,11 @@ fn header_rects(width: u32, dpi: u32) -> HeaderRects {
         settings,
     };
 
-    let header_top = dip_px(20, dpi);
-    let header_height = dip_px(44, dpi);
-    let action_height = dip_px(32, dpi);
-    let action_top = header_top + (header_height - action_height).max(0) / 2;
-    let hide_width = dip_px(94, dpi);
-    let exit_width = dip_px(58, dpi);
-    let action_gap = dip_px(8, dpi);
+    let action_height = dip_px(ACTION_ICON_DIP, dpi);
+    let action_top = bar_top + (bar_height - action_height).max(0) / 2;
+    let hide_width = dip_px(ACTION_ICON_DIP, dpi);
+    let exit_width = dip_px(ACTION_ICON_DIP, dpi);
+    let action_gap = dip_px(ACTION_GAP_DIP, dpi);
     let actions_width = hide_width + action_gap + exit_width;
     let hide_left = (content_right - actions_width).max(content_left);
     let hide = RectI::new(
@@ -669,7 +682,19 @@ fn header_rects(width: u32, dpi: u32) -> HeaderRects {
         (exit_left + exit_width).min(content_right),
         action_top + action_height,
     );
-    let actions = HeaderActionsLayout { hide, exit };
+    // Below the tab strip's clearance the action group would sit on top of
+    // the tabs; it collapses to empty rects instead (render skips them and
+    // hit-testing misses), and the tray menu keeps both functions (spec 7.1).
+    let clearance = bar.right + dip_px(12, dpi);
+    let actions = if hide.left < clearance {
+        let empty = RectI::new(hide_left, action_top, hide_left, action_top + action_height);
+        HeaderActionsLayout {
+            hide: empty,
+            exit: RectI::new(exit_left, action_top, exit_left, action_top + action_height),
+        }
+    } else {
+        HeaderActionsLayout { hide, exit }
+    };
     HeaderRects { tabs, actions }
 }
 
@@ -684,7 +709,7 @@ pub fn header_actions_layout(width: u32, dpi: u32) -> HeaderActionsLayout {
 pub fn main_layout(width: u32, _height: u32, dpi: u32) -> MainLayout {
     let dpi = dpi.max(96);
     let width_i = i32::try_from(width).unwrap_or(0).max(0);
-    let margin = dip_px(24, dpi);
+    let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
     let left = margin;
     let right = (width_i - margin).max(left);
     let hero_top = dip_px(CARD_TOP_DIP, dpi);
@@ -708,7 +733,7 @@ pub fn main_layout(width: u32, _height: u32, dpi: u32) -> MainLayout {
         start_top + start_height,
     );
 
-    let status_top = hero.bottom + dip_px(12, dpi);
+    let status_top = hero.bottom + dip_px(CARD_GAP_DIP, dpi);
     let status = RectI::new(left, status_top, right, status_top + dip_px(26, dpi));
 
     MainLayout {
@@ -741,13 +766,13 @@ fn footer_rects(right: i32, footer_top: i32, dpi: u32) -> (RectI, RectI) {
 
 fn footer_top(height: u32, dpi: u32) -> i32 {
     let height_i = i32::try_from(height).unwrap_or(0).max(0);
-    (height_i - dip_px(16, dpi) - dip_px(34, dpi)).max(0)
+    (height_i - dip_px(FOOTER_BOTTOM_DIP, dpi) - dip_px(34, dpi)).max(0)
 }
 
 pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
     let dpi = dpi.max(96);
     let width_i = i32::try_from(width).unwrap_or(0).max(0);
-    let margin = dip_px(24, dpi);
+    let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
     let left = margin;
     let right = (width_i - margin).max(left);
     let card_top = dip_px(CARD_TOP_DIP, dpi);
@@ -778,7 +803,7 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
     let hotkey_title = RectI::new(title_left, first_top, title_right, first_top + row_height);
     let pin_hotkey_title = RectI::new(title_left, second_top, title_right, second_top + row_height);
     let footer_top = footer_top(height, dpi);
-    let status_top = hotkey_card.bottom + dip_px(12, dpi);
+    let status_top = hotkey_card.bottom + dip_px(CARD_GAP_DIP, dpi);
     let status_card = RectI::new(
         left,
         status_top,
@@ -801,7 +826,7 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
 pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
     let dpi = dpi.max(96);
     let width_i = i32::try_from(width).unwrap_or(0).max(0);
-    let margin = dip_px(24, dpi);
+    let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
     let left = margin;
     let right = (width_i - margin).max(left);
     let card_top = dip_px(CARD_TOP_DIP, dpi);
@@ -826,7 +851,7 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
         disable_notifications_top + row_height,
     );
 
-    let update_card_top = options_card.bottom + dip_px(12, dpi);
+    let update_card_top = options_card.bottom + dip_px(CARD_GAP_DIP, dpi);
     let update_card = RectI::new(
         left,
         update_card_top,
@@ -843,14 +868,20 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
         auto_update_top + row_height,
     );
 
-    let footer_top = footer_top(height, dpi);
-    let status_top = update_card.bottom + dip_px(12, dpi);
+    let status_top = update_card.bottom + dip_px(CARD_GAP_DIP, dpi);
     let status_card = RectI::new(
         left,
         status_top,
         right,
         status_top + dip_px(STATUS_HEIGHT_DIP, dpi),
     );
+    // The footer stays bottom-anchored but never rides over the status card
+    // in short windows, and never loses its 8 DIP edge margin: in windows
+    // tall enough for the page (>= ~400 DIP) both constraints hold at once.
+    let height_i = i32::try_from(height).unwrap_or(0).max(0);
+    let footer_top = footer_top(height, dpi)
+        .max(status_card.bottom + dip_px(CARD_GAP_DIP, dpi))
+        .min((height_i - dip_px(8, dpi) - dip_px(34, dpi)).max(0));
     let (cancel, save) = footer_rects(right, footer_top, dpi);
 
     SettingsLayout {
@@ -942,7 +973,7 @@ impl Drop for SelectedObject {
 struct Fonts {
     heading: OwnedFont,
     label: OwnedFont,
-    small: OwnedFont,
+
     status: OwnedFont,
     caption: OwnedFont,
     row_value: OwnedFont,
@@ -953,7 +984,7 @@ impl Fonts {
         Ok(Self {
             heading: create_font(16.0, FW_SEMIBOLD, unit)?,
             label: create_font(13.5, FW_SEMIBOLD, unit)?,
-            small: create_font(11.5, FW_NORMAL, unit)?,
+
             status: create_font(12.0, FW_NORMAL, unit)?,
             caption: create_font(10.5, FW_SEMIBOLD, unit)?,
             row_value: create_font(16.0, FW_SEMIBOLD, unit)?,
@@ -1558,11 +1589,9 @@ fn draw_header_action_button(
     rect: RectI,
     unit: f32,
     action: WindowAction,
-    label: &str,
     hovered: bool,
     pressed: bool,
     focused: bool,
-    font: &OwnedFont,
 ) -> Result<(), WinError> {
     if rect.is_empty() {
         return Ok(());
@@ -1595,17 +1624,29 @@ fn draw_header_action_button(
     if let Some(background) = background {
         fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
     }
-    draw_text_ss(
+    // Compact icon instead of a text label (spec 2.0): a down-chevron into a
+    // tray for "hide to tray", a cross for "exit", drawn on the 24-DIP grid.
+    let painter = make_icon(
         dc,
-        label,
-        left,
-        top,
-        right,
-        bottom,
-        font,
+        (left + right) as f32 / 2.0,
+        (top + bottom) as f32 / 2.0,
+        14.0 * unit,
+        unit,
         foreground,
-        single_center_vcenter(),
-    )
+        1.5,
+    );
+    let segments: &[&[(f32, f32)]] = if action == WindowAction::Exit {
+        &[&[(7.5, 7.5), (16.5, 16.5)], &[(16.5, 7.5), (7.5, 16.5)]]
+    } else {
+        &[
+            &[(5.5, 8.5), (12.0, 15.0), (18.5, 8.5)],
+            &[(4.5, 19.5), (19.5, 19.5)],
+        ]
+    };
+    for segment in segments {
+        painter.polyline(segment, 1.0)?;
+    }
+    Ok(())
 }
 
 fn draw_header_actions(
@@ -1613,29 +1654,15 @@ fn draw_header_actions(
     width: u32,
     dpi: u32,
     unit: f32,
-    fonts: &Fonts,
     header: &HeaderSurface,
 ) -> Result<(), WinError> {
     let layout = header_actions_layout(width, dpi);
-    for (action, label) in [
-        (WindowAction::HideToTray, "隐藏到托盘"),
-        (WindowAction::Exit, "退出"),
-    ] {
+    for action in WindowAction::ALL {
         let rect = layout.rect(action);
         let hovered = header.hovered_action == Some(action);
         let pressed = header.pressed_action == Some(action) && hovered;
         let focused = header.focused_action == Some(action);
-        draw_header_action_button(
-            dc,
-            rect,
-            unit,
-            action,
-            label,
-            hovered,
-            pressed,
-            focused,
-            &fonts.small,
-        )?;
+        draw_header_action_button(dc, rect, unit, action, hovered, pressed, focused)?;
     }
     Ok(())
 }
@@ -1840,7 +1867,9 @@ fn draw_tab_bar(
         if header.focused_tab == Some(tab) {
             draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
         }
-        if !active && (hovered || pressed) {
+        // Active state is a filled pill (Toolbox style); hover/press tint it
+        // one step darker on both active and inactive tabs.
+        if active || hovered || pressed {
             fill_round_rect_ss(
                 dc,
                 left,
@@ -1871,20 +1900,6 @@ fn draw_tab_bar(
             foreground,
             single_center_vcenter(),
         )?;
-        if active {
-            let underline_width = (20.0 * unit).round() as i32;
-            let underline_height = (2.0 * unit).round().max(1.0) as i32;
-            let center_x = (left + right) / 2;
-            let underline_top = bottom - underline_height;
-            fill_rect_ss(
-                dc,
-                center_x - underline_width / 2,
-                underline_top,
-                center_x + underline_width / 2,
-                underline_top + underline_height,
-                col!(accent),
-            )?;
-        }
     }
     Ok(())
 }
@@ -1897,8 +1912,22 @@ fn draw_window_header(
     fonts: &Fonts,
     header: &HeaderSurface,
 ) -> Result<(), WinError> {
+    // Header background strip: a full-width band in the card color with a
+    // hairline divider, so the tab row reads as its own surface (spec 2.0).
+    let tabs = tab_bar_layout(width, dpi);
+    let strip_bottom = tabs.bar.bottom + dip_px(CARD_GAP_DIP, dpi);
+    fill_rect_ss(dc, 0, 0, ss(width as i32), ss(strip_bottom), col!(card_bg))?;
+    let hairline = (1.0 * unit).round().max(1.0) as i32;
+    fill_rect_ss(
+        dc,
+        0,
+        ss(strip_bottom) - hairline,
+        ss(width as i32),
+        ss(strip_bottom),
+        col!(divider),
+    )?;
     draw_tab_bar(dc, width, dpi, unit, fonts, header)?;
-    draw_header_actions(dc, width, dpi, unit, fonts, header)
+    draw_header_actions(dc, width, dpi, unit, header)
 }
 
 fn draw_status_card(
@@ -2462,10 +2491,10 @@ mod tests {
     #[test]
     fn tab_bar_layout_hit_tests_every_tab_and_scales_with_dpi() {
         let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-        assert_eq!(tabs.bar.left, 24);
-        assert_eq!(tabs.bar.right, 240);
-        assert_eq!(tabs.bar.top, 24);
-        assert_eq!(tabs.bar.bottom, 60);
+        assert_eq!(tabs.bar.left, 16);
+        assert_eq!(tabs.bar.right, 184);
+        assert_eq!(tabs.bar.top, 12);
+        assert_eq!(tabs.bar.bottom, 42);
         assert_eq!(tabs.home.right, tabs.hotkey.left);
         assert_eq!(tabs.hotkey.right, tabs.settings.left);
         assert_eq!(tabs.settings.right, tabs.bar.right - 4);
@@ -2482,10 +2511,10 @@ mod tests {
         assert_eq!(scaled.home.right, scaled.hotkey.left);
         assert_eq!(scaled.hotkey.right, scaled.settings.left);
         assert_eq!(scaled.settings.right, scaled.bar.right - 6);
-        assert_eq!(scaled.bar.left, 36);
-        assert_eq!(scaled.bar.right, 360);
-        assert_eq!(scaled.bar.top, 36);
-        assert_eq!(scaled.bar.bottom, 90);
+        assert_eq!(scaled.bar.left, 24);
+        assert_eq!(scaled.bar.right, 276);
+        assert_eq!(scaled.bar.top, 18);
+        assert_eq!(scaled.bar.bottom, 63);
         for tab in MainTab::ALL {
             let rect = scaled.rect(tab);
             let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
@@ -2495,17 +2524,20 @@ mod tests {
 
     #[test]
     fn header_actions_layout_places_buttons_right_aligned_and_scales_with_dpi() {
-        let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-        let actions = header_actions_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-        assert_eq!(actions.hide.left, 336);
-        assert_eq!(actions.hide.width(), 94);
-        assert_eq!(actions.hide.height(), 32);
-        assert_eq!(actions.hide.top, 26);
-        assert_eq!(actions.hide.bottom, 58);
-        assert_eq!(actions.hide.right + 8, actions.exit.left);
-        assert_eq!(actions.exit.left, 438);
-        assert_eq!(actions.exit.width(), 58);
-        assert_eq!(actions.exit.right, 520 - 24);
+        // Geometry at a width that fits: buttons hug the right edge, clear of
+        // the tab strip, and every button hit-tests its own center.
+        let wide = 600i32;
+        let tabs = tab_bar_layout(wide as u32, 96);
+        let actions = header_actions_layout(wide as u32, 96);
+        assert_eq!(actions.hide.left, wide - 78);
+        assert_eq!(actions.hide.width(), 28);
+        assert_eq!(actions.hide.height(), 28);
+        assert_eq!(actions.hide.top, 13);
+        assert_eq!(actions.hide.bottom, 41);
+        assert_eq!(actions.hide.right + 6, actions.exit.left);
+        assert_eq!(actions.exit.left, wide - 44);
+        assert_eq!(actions.exit.width(), 28);
+        assert_eq!(actions.exit.right, wide - 16);
         assert_eq!(
             tabs.bar.top + tabs.bar.height() / 2,
             actions.hide.top + actions.hide.height() / 2
@@ -2517,14 +2549,36 @@ mod tests {
             assert_eq!(actions.hit_test(center), Some(action));
         }
         assert_eq!(actions.hit_test(PointI::new(4, 4)), None);
-        assert_eq!(actions.hit_test(PointI::new(300, 42)), None);
+        assert_eq!(actions.hit_test(PointI::new(tabs.bar.right + 8, 42)), None);
+
+        // Too narrow: the group collapses to empty rects so it can never sit
+        // on top of the tabs; the tray menu keeps both functions.
+        let narrow = header_actions_layout(240, 96);
+        assert_eq!(narrow.hide.width(), 0);
+        assert_eq!(narrow.exit.width(), 0);
+        for action in WindowAction::ALL {
+            let rect = narrow.rect(action);
+            assert_eq!(
+                narrow.hit_test(PointI::new(
+                    rect.left + rect.width() / 2,
+                    rect.top + rect.height() / 2
+                )),
+                None
+            );
+        }
+
+        // Whatever the product width is, the invariant holds: either the
+        // actions are hidden, or they start at least 12 DIP clear of the tabs.
+        let current_tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
+        let current = header_actions_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
+        assert!(current.hide.width() == 0 || current.hide.left >= current_tabs.bar.right + 12);
 
         let scaled_tabs = tab_bar_layout(780, 144);
         let scaled = header_actions_layout(780, 144);
         assert!(scaled.hide.left > scaled_tabs.bar.right);
         assert!(scaled.hide.width() > actions.hide.width());
-        assert_eq!(scaled.exit.right, 780 - 36);
-        assert_eq!(scaled.hide.right + 12, scaled.exit.left);
+        assert_eq!(scaled.exit.right, 780 - 24);
+        assert_eq!(scaled.hide.right + 9, scaled.exit.left);
         for action in WindowAction::ALL {
             let rect = scaled.rect(action);
             let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
@@ -2534,19 +2588,19 @@ mod tests {
 
     #[test]
     fn main_layout_hit_tests_actions_and_scales_with_dpi() {
-        let layout = main_layout(520, 280, 96);
+        let layout = main_layout(MAIN_CLIENT_WIDTH_DIP as u32, 280, 96);
         assert_eq!(layout.start.width(), 120);
         assert_eq!(layout.start.height(), 34);
-        assert_eq!(layout.hero_title.left, 44);
+        assert_eq!(layout.hero_title.left, 36);
         assert_eq!(layout.hero_title.right + 16, layout.start.left);
-        assert_eq!(layout.start.left, 360);
-        assert_eq!(layout.start.right, 480);
-        assert_eq!(layout.start.top, 84);
-        assert_eq!(layout.start.bottom, 118);
-        assert_eq!(layout.hero.top, 74);
-        assert_eq!(layout.hero.bottom, 128);
-        assert_eq!(layout.status.top, 140);
-        assert_eq!(layout.status.bottom, 166);
+        assert_eq!(layout.start.left, MAIN_CLIENT_WIDTH_DIP - 152);
+        assert_eq!(layout.start.right, MAIN_CLIENT_WIDTH_DIP - 32);
+        assert_eq!(layout.start.top, 68);
+        assert_eq!(layout.start.bottom, 102);
+        assert_eq!(layout.hero.top, 58);
+        assert_eq!(layout.hero.bottom, 112);
+        assert_eq!(layout.status.top, 120);
+        assert_eq!(layout.status.bottom, 146);
         let center = PointI::new(
             layout.start.left + layout.start.width() / 2,
             layout.start.top + layout.start.height() / 2,
@@ -2555,14 +2609,17 @@ mod tests {
         assert_eq!(layout.hit_test(PointI::new(2, 2)), None);
         assert_eq!(layout.hit_test(PointI::new(100, 140)), None);
 
-        let scaled = main_layout(780, 420, 144);
+        let scaled = main_layout(MAIN_CLIENT_WIDTH_DIP as u32 * 144 / 96, 420, 144);
         assert_eq!(
             scaled.start.left,
             (layout.start.left as f32 * 1.5).round() as i32
         );
         assert!(scaled.start.width() > layout.start.width());
-        assert_eq!(scaled.start.right, 720);
-        assert_eq!(scaled.status.bottom, 249);
+        assert_eq!(scaled.start.right, (MAIN_CLIENT_WIDTH_DIP - 32) * 144 / 96);
+        assert_eq!(
+            scaled.status.bottom,
+            (layout.status.bottom as f32 * 1.5).round() as i32
+        );
         assert!(scaled.status.top > scaled.hero.bottom);
     }
 
@@ -2573,28 +2630,28 @@ mod tests {
             MAIN_CLIENT_HEIGHT_DIP as u32,
             96,
         );
-        assert_eq!(layout.hotkey_card.left, 24);
-        assert_eq!(layout.hotkey_card.right, 520 - 24);
-        assert_eq!(layout.hotkey_card.top, 74);
-        assert_eq!(layout.hotkey_card.bottom, 174);
-        assert_eq!(layout.hotkey_title.left, 44);
+        assert_eq!(layout.hotkey_card.left, 16);
+        assert_eq!(layout.hotkey_card.right, MAIN_CLIENT_WIDTH_DIP - 16);
+        assert_eq!(layout.hotkey_card.top, 58);
+        assert_eq!(layout.hotkey_card.bottom, 158);
+        assert_eq!(layout.hotkey_title.left, 36);
         assert_eq!(layout.hotkey_title.right + 16, layout.hotkey.left);
-        assert_eq!(layout.pin_hotkey_title.left, 44);
+        assert_eq!(layout.pin_hotkey_title.left, 36);
         assert_eq!(layout.pin_hotkey_title.right + 16, layout.pin_hotkey.left);
-        assert_eq!(layout.hotkey.left, 280);
-        assert_eq!(layout.hotkey.right, 480);
+        assert_eq!(layout.hotkey.left, MAIN_CLIENT_WIDTH_DIP - 232);
+        assert_eq!(layout.hotkey.right, MAIN_CLIENT_WIDTH_DIP - 32);
         assert_eq!(layout.hotkey.width(), 200);
         assert_eq!(layout.hotkey.height(), 44);
-        assert_eq!(layout.hotkey.top, 78);
-        assert_eq!(layout.hotkey.bottom, 122);
-        assert_eq!(layout.pin_hotkey.left, 280);
-        assert_eq!(layout.pin_hotkey.right, 480);
-        assert_eq!(layout.pin_hotkey.top, 126);
-        assert_eq!(layout.pin_hotkey.bottom, 170);
-        assert_eq!(layout.save.top, 382);
-        assert_eq!(layout.save.bottom, 416);
-        assert_eq!(layout.status_card.top, 186);
-        assert_eq!(layout.status_card.bottom, 238);
+        assert_eq!(layout.hotkey.top, 62);
+        assert_eq!(layout.hotkey.bottom, 106);
+        assert_eq!(layout.pin_hotkey.left, MAIN_CLIENT_WIDTH_DIP - 232);
+        assert_eq!(layout.pin_hotkey.right, MAIN_CLIENT_WIDTH_DIP - 32);
+        assert_eq!(layout.pin_hotkey.top, 110);
+        assert_eq!(layout.pin_hotkey.bottom, 154);
+        assert_eq!(layout.save.top, MAIN_CLIENT_HEIGHT_DIP - 46);
+        assert_eq!(layout.save.bottom, MAIN_CLIENT_HEIGHT_DIP - 12);
+        assert_eq!(layout.status_card.top, 166);
+        assert_eq!(layout.status_card.bottom, 218);
         assert!(layout.hotkey.left > layout.hotkey_card.left);
         assert!(layout.hotkey.right < layout.hotkey_card.right);
         assert!(layout.status_card.top > layout.hotkey_card.bottom);
@@ -2625,25 +2682,27 @@ mod tests {
             SETTINGS_CLIENT_HEIGHT_DIP as u32,
             96,
         );
-        assert_eq!(layout.options_card.left, 24);
-        assert_eq!(layout.options_card.right, 520 - 24);
-        assert_eq!(layout.options_card.top, 74);
-        assert_eq!(layout.options_card.bottom, 194);
+        assert_eq!(layout.options_card.left, 16);
+        assert_eq!(layout.options_card.right, MAIN_CLIENT_WIDTH_DIP - 16);
+        assert_eq!(layout.options_card.top, 58);
+        assert_eq!(layout.options_card.bottom, 178);
         assert_eq!(layout.autostart.height(), 36);
         assert_eq!(layout.hide_ui.height(), 36);
         assert_eq!(layout.disable_notifications.height(), 36);
-        assert_eq!(layout.autostart.top, 80);
-        assert_eq!(layout.autostart.bottom, 116);
-        assert_eq!(layout.hide_ui.top, 116);
-        assert_eq!(layout.hide_ui.bottom, 152);
-        assert_eq!(layout.disable_notifications.top, 152);
-        assert_eq!(layout.disable_notifications.bottom, 188);
-        assert_eq!(layout.update.top, 212);
-        assert_eq!(layout.auto_update.bottom, 284);
-        assert_eq!(layout.save.top, 382);
-        assert_eq!(layout.save.bottom, 416);
-        assert_eq!(layout.status_card.top, 302);
-        assert_eq!(layout.status_card.bottom, 354);
+        assert_eq!(layout.autostart.top, 64);
+        assert_eq!(layout.autostart.bottom, 100);
+        assert_eq!(layout.hide_ui.top, 100);
+        assert_eq!(layout.hide_ui.bottom, 136);
+        assert_eq!(layout.disable_notifications.top, 136);
+        assert_eq!(layout.disable_notifications.bottom, 172);
+        assert_eq!(layout.update.top, 192);
+        assert_eq!(layout.auto_update.bottom, 264);
+        // The footer adapts: it never rides over the status card and keeps
+        // its edge margin in short windows (spec 7.1).
+        assert!(layout.save.top > layout.status_card.bottom);
+        assert!(layout.save.bottom <= MAIN_CLIENT_HEIGHT_DIP - 8);
+        assert_eq!(layout.status_card.top, 278);
+        assert_eq!(layout.status_card.bottom, 330);
         for control in SettingsControl::TAB_ORDER {
             let rect = layout.rect(control);
             assert!(rect.width() > 0 && rect.height() > 0);
@@ -2656,8 +2715,8 @@ mod tests {
         assert!(layout.status_card.top > layout.options_card.bottom);
         assert!(layout.hide_ui.right > layout.hide_ui.left);
         let scaled = settings_layout(780, 450, 144);
-        assert_eq!(scaled.options_card.left, 36);
-        assert_eq!(scaled.options_card.right, 780 - 36);
+        assert_eq!(scaled.options_card.left, 24);
+        assert_eq!(scaled.options_card.right, 780 - 24);
         assert_eq!(scaled.autostart.height(), 54);
     }
 
@@ -2813,23 +2872,37 @@ mod tests {
         );
     }
 
-    fn assert_active_tab_accent(bitmap: &Bitmap, tab: RectI) {
-        assert_accent_pixel(
-            bitmap,
-            (tab.left + tab.width() / 2) as usize,
-            (tab.bottom - 1) as usize,
+    /// The active tab is a filled pill (spec 2.0): probe its background just
+    /// inside the left edge, clear of the centered label.
+    fn assert_active_tab_pill(bitmap: &Bitmap, tab: RectI, pill: COLORREF) {
+        let x = (tab.left + 3) as usize;
+        let y = (tab.top + tab.height() / 2) as usize;
+        let index = (y * bitmap.width() as usize + x) * 4;
+        let expected = (
+            u32::from((pill.0 & 0xFF) as u8),
+            u32::from(((pill.0 >> 8) & 0xFF) as u8),
+            u32::from(((pill.0 >> 16) & 0xFF) as u8),
         );
+        let actual = (
+            u32::from(bitmap.data()[index + 2]),
+            u32::from(bitmap.data()[index + 1]),
+            u32::from(bitmap.data()[index]),
+        );
+        assert_eq!(actual, expected, "expected active-tab pill background");
     }
 
     #[test]
     fn renders_opaque_main_hotkey_and_settings_frames() {
         let main = render_main_window(&sample_main_surface()).expect("render main");
-        assert_eq!((main.width(), main.height()), (520, 432));
+        assert_eq!(
+            (main.width(), main.height()),
+            (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
+        );
         let top_left = &main.data()[0..4];
         assert_eq!(top_left[3], 255);
         assert!(top_left[2] > 240 && top_left[1] > 240 && top_left[0] > 240);
         let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-        assert_active_tab_accent(&main, tabs.home);
+        assert_active_tab_pill(&main, tabs.home, rgb(0xEC, 0xEE, 0xF2));
 
         let hotkey_surface = HotkeyWindowSurface {
             width: MAIN_CLIENT_WIDTH_DIP as u32,
@@ -2852,10 +2925,21 @@ mod tests {
             focused: Some(HotkeyControl::Hotkey),
         };
         let hotkey = render_hotkey_window(&hotkey_surface).expect("render hotkey");
-        assert_eq!((hotkey.width(), hotkey.height()), (520, 432));
+        assert_eq!(
+            (hotkey.width(), hotkey.height()),
+            (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
+        );
         assert_eq!(hotkey.data()[3], 255);
-        assert_active_tab_accent(&hotkey, tabs.hotkey);
-        assert_accent_at(&hotkey, hotkey_layout(520, 432, 96).save);
+        assert_active_tab_pill(&hotkey, tabs.hotkey, rgb(0xEC, 0xEE, 0xF2));
+        assert_accent_at(
+            &hotkey,
+            hotkey_layout(
+                MAIN_CLIENT_WIDTH_DIP as u32,
+                MAIN_CLIENT_HEIGHT_DIP as u32,
+                96,
+            )
+            .save,
+        );
 
         let settings_surface = SettingsWindowSurface {
             width: SETTINGS_CLIENT_WIDTH_DIP as u32,
@@ -2876,10 +2960,21 @@ mod tests {
             focused: Some(SettingsControl::Autostart),
         };
         let settings = render_settings_window(&settings_surface).expect("render settings");
-        assert_eq!((settings.width(), settings.height()), (520, 432));
+        assert_eq!(
+            (settings.width(), settings.height()),
+            (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
+        );
         assert_eq!(settings.data()[3], 255);
-        assert_active_tab_accent(&settings, tabs.settings);
-        assert_accent_at(&settings, settings_layout(520, 432, 96).save);
+        assert_active_tab_pill(&settings, tabs.settings, rgb(0xEC, 0xEE, 0xF2));
+        assert_accent_at(
+            &settings,
+            settings_layout(
+                MAIN_CLIENT_WIDTH_DIP as u32,
+                MAIN_CLIENT_HEIGHT_DIP as u32,
+                96,
+            )
+            .save,
+        );
     }
 
     #[test]
@@ -2887,13 +2982,24 @@ mod tests {
         let mut surface = sample_main_surface();
         surface.theme = Theme::Dark;
         let dark = render_main_window(&surface).expect("render dark main");
-        assert_eq!((dark.width(), dark.height()), (520, 432));
+        assert_eq!(
+            (dark.width(), dark.height()),
+            (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
+        );
         let top_left = &dark.data()[0..4];
         assert_eq!(top_left[3], 255);
         assert!(top_left[0] < 60 && top_left[1] < 60 && top_left[2] < 60);
         let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-        assert_active_tab_accent(&dark, tabs.home);
-        assert_accent_at(&dark, main_layout(520, 432, 96).start);
+        assert_active_tab_pill(&dark, tabs.home, rgb(0x2C, 0x30, 0x38));
+        assert_accent_at(
+            &dark,
+            main_layout(
+                MAIN_CLIENT_WIDTH_DIP as u32,
+                MAIN_CLIENT_HEIGHT_DIP as u32,
+                96,
+            )
+            .start,
+        );
 
         let light_surface = sample_main_surface();
         let light = render_main_window(&light_surface).expect("render light main");
