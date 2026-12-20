@@ -1,15 +1,18 @@
 name: Release
 
 # Manually trigger from the GitHub Actions tab ("Run workflow") to build and
-# publish a release, or push a v* tag. The release ships the single-file exe
-# zip plus its SHA256, with docs/RELEASE_NOTES.md as the release body.
+# publish a release, or push a v* tag. The version comes from Cargo.toml:
+# leave the tag input empty and the workflow uses v<version> automatically;
+# if a tag is entered it must match Cargo.toml so releases never ship a
+# binary with mismatched version metadata. The release ships the single-file
+# exe zip plus its SHA256, with docs/RELEASE_NOTES.md as the release body.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
-        required: true
-        default: "v0.1.0"
+        description: "Release tag (leave empty to use the version from Cargo.toml)"
+        required: false
+        default: ""
       prerelease:
         description: "Mark as pre-release"
         type: boolean
@@ -29,6 +32,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $manifest = Get-Content 'Cargo.toml' -Raw
+          if ($manifest -notmatch '(?m)^version = "([^"]+)"') { throw 'version not found in Cargo.toml' }
+          $version = $Matches[1]
+          $tag = "${{ github.event.inputs.tag }}".Trim()
+          if (-not $tag -and '${{ github.ref_type }}' -eq 'tag') { $tag = '${{ github.ref_name }}' }
+          if (-not $tag) { $tag = "v$version" }
+          if ($tag -ne "v$version") {
+            throw "tag '$tag' does not match Cargo.toml version 'v$version' (leave the input empty to use the code version)"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Output "releasing $tag (version $version from Cargo.toml)"
+
       - name: Install Rust toolchain
         run: |
           rustup show
@@ -40,8 +60,7 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
-          $version = $tag.TrimStart('v')
+          $version = '${{ steps.version.outputs.version }}'
           $dist = 'target\dist'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           $stage = Join-Path $dist 'stage'
@@ -66,8 +85,8 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
-          name: Dimple ${{ github.event.inputs.tag || github.ref_name }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Dimple ${{ steps.version.outputs.tag }}
           body_path: docs/RELEASE_NOTES.md
           prerelease: ${{ github.event.inputs.prerelease == 'true' }}
           files: |

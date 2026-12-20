@@ -18,7 +18,7 @@ Dimple 是轻量级 Windows 截图工具：热键截图、框选标注、复制/
 仓库自带两个 GitHub Actions 工作流（`.github/workflows/`）：
 
 - **CI**（`ci.yml`）：`main` 推送与 PR 自动执行 fmt/clippy/测试/release 构建，并上传 exe 构件；
-- **Release**（`release.yml`）：在 GitHub 仓库的 **Actions → Release → Run workflow** 手动执行（填入 tag，如 `v0.1.0`，可勾选预发布），自动构建打包并创建 GitHub Release —— 附 `dimple-<版本>-windows-x64.zip` 与 `.sha256`，Release 正文即本文；推 `v*` 标签同样触发。
+- **Release**（`release.yml`）：在 GitHub 仓库的 **Actions → Release → Run workflow** 手动执行 —— **tag 输入框留空即自动取 `Cargo.toml` 的版本**（GitHub 表单不支持动态默认值）；手填 tag 时强制与代码版本一致，否则直接失败，避免发布物与内嵌版本错配。可勾选预发布。自动构建打包并创建 GitHub Release —— 附 `dimple-<版本>-windows-x64.zip` 与 `.sha256`，Release 正文即本文；推 `v*` 标签同样触发（同样校验版本一致）。
 
 ## 功能概览
 
