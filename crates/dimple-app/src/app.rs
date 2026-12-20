@@ -138,10 +138,15 @@ const HIGHLIGHTER_ALPHA: u32 = 0x66;
 const MOSAIC_BLOCK_DIP: i32 = 12;
 const PIN_SHADOW_PADDING_DIP: i32 = 12;
 const PIN_PLACEMENT_OFFSET_DIP: i32 = 12;
-const PIN_ZOOM_MIN: i32 = 10;
+const PIN_ZOOM_MIN: i32 = 25;
 const PIN_ZOOM_MAX: i32 = 800;
 const PIN_ZOOM_STEP: i32 = 10;
 const PIN_DEFAULT_ZOOM: i32 = 100;
+/// Pin opacity bounds (interaction spec 5): the floor keeps a pin visible.
+const PIN_OPACITY_DEFAULT: i32 = 100;
+const PIN_OPACITY_MIN: i32 = 20;
+const PIN_OPACITY_MAX: i32 = 100;
+const PIN_OPACITY_STEP: i32 = 10;
 const PIN_MAX_DIMENSION: u32 = 16_384;
 const PIN_MAX_PIXEL_COUNT: i64 = 40_000_000;
 
@@ -469,6 +474,7 @@ struct PinState {
     handle: WindowHandle,
     source: Arc<Bitmap>,
     zoom_percent: i32,
+    opacity_percent: i32,
     display_size: SizeU,
     /// Image top-left in screen physical pixels; the shadow frame extends
     /// `shadow_padding` pixels around it.
@@ -555,6 +561,7 @@ struct CaptureState {
 struct SettingsUi {
     autostart: bool,
     hide_ui: bool,
+    disable_notifications: bool,
     auto_update: bool,
     update_title: String,
     update_label: String,
@@ -1192,6 +1199,7 @@ impl App {
             || settings.pending_pin != self.pin_hotkey
             || settings.autostart != self.context.config.autostart
             || settings.hide_ui != self.context.config.hide_ui_on_capture
+            || settings.disable_notifications != self.context.config.disable_notifications
     }
 
     fn header_surface(&self) -> HeaderSurface {
@@ -1374,6 +1382,7 @@ impl App {
                     header,
                     autostart: settings.autostart,
                     hide_ui: settings.hide_ui,
+                    disable_notifications: settings.disable_notifications,
                     auto_update: settings.auto_update,
                     update_title: &settings.update_title,
                     update_label: &settings.update_label,
@@ -1735,6 +1744,7 @@ impl App {
     }
 
     fn render_overlay(&mut self, index: usize) -> Result<(), String> {
+        let toolbar_screen = self.toolbar_layout().map(|layout| layout.bounds);
         let editing = self.phase == Phase::Editing;
         let selecting = self.phase == Phase::Selecting;
         let text_editing = self.text_edit.is_some();
@@ -1829,6 +1839,11 @@ impl App {
             .slots
             .get_mut(index)
             .ok_or_else(|| "截图遮罩索引无效".to_owned())?;
+        let slot_bounds = slot.bounds;
+        // The magnifier must not hide behind the toolbar window, so its
+        // rectangle is handed to the overlay for placement avoidance.
+        let toolbar_local =
+            toolbar_screen.map(|rect| rect.offset(-slot_bounds.left, -slot_bounds.top));
         if slot.renderer.is_none() {
             let renderer = OverlayRenderer::new(
                 gpu,
@@ -1856,6 +1871,7 @@ impl App {
                 handles: &handles,
                 selected_outline,
                 cursor: pointer_assist,
+                toolbar: toolbar_local,
             })
             .map_err(|error| error.to_string())
     }
@@ -3917,6 +3933,7 @@ impl App {
             handle,
             &bitmap,
             PointI::new(layout.bounds.left, layout.bounds.top),
+            255,
         )
         .map_err(|error| format!("更新工具栏窗口失败：{error}"))?;
         handle.show_inactive();
@@ -4745,6 +4762,7 @@ impl App {
         SettingsUi {
             autostart: self.context.config.autostart,
             hide_ui: self.context.config.hide_ui_on_capture,
+            disable_notifications: self.context.config.disable_notifications,
             auto_update: self.context.config.check_updates_on_start,
             update_title: format!("当前版本 {}", update::current_version()),
             update_label: self.update_action_label(),
@@ -4956,6 +4974,12 @@ impl App {
                 }
                 self.invalidate_main();
             }
+            SettingsControl::DisableNotifications => {
+                if let Some(settings) = self.settings.as_mut() {
+                    settings.disable_notifications = !settings.disable_notifications;
+                }
+                self.invalidate_main();
+            }
             SettingsControl::Update => self.on_update_action(),
             SettingsControl::AutoUpdate => {
                 if let Some(settings) = self.settings.as_mut() {
@@ -5099,15 +5123,21 @@ impl App {
             }
             return;
         }
-        let Some((candidate, candidate_pin, autostart_target, hide_ui_target)) =
-            self.settings.as_ref().map(|settings| {
-                (
-                    settings.pending_capture,
-                    settings.pending_pin,
-                    settings.autostart,
-                    settings.hide_ui,
-                )
-            })
+        let Some((
+            candidate,
+            candidate_pin,
+            autostart_target,
+            hide_ui_target,
+            disable_notifications_target,
+        )) = self.settings.as_ref().map(|settings| {
+            (
+                settings.pending_capture,
+                settings.pending_pin,
+                settings.autostart,
+                settings.hide_ui,
+                settings.disable_notifications,
+            )
+        })
         else {
             return;
         };
@@ -5221,6 +5251,7 @@ impl App {
         new_config.hotkeys.pin_clipboard = candidate_pin.map(|binding| binding.to_string());
         new_config.autostart = autostart_target;
         new_config.hide_ui_on_capture = hide_ui_target;
+        new_config.disable_notifications = disable_notifications_target;
         if let Some(settings) = self.settings.as_ref() {
             new_config.check_updates_on_start = settings.auto_update;
         }
@@ -5258,11 +5289,16 @@ impl App {
         } else {
             "已关闭"
         };
+        let disable_notifications_text = if disable_notifications_target {
+            "已开启"
+        } else {
+            "已关闭"
+        };
         let pin_text = candidate_pin
             .map(|binding| binding.to_string())
             .unwrap_or_else(|| "未设置".to_owned());
         self.set_status(&format!(
-            "设置已保存：截图热键 {candidate}，贴图热键{pin_text}，开机自启{autostart_text}，截图前自动隐藏窗口{hide_ui_text}。"
+            "设置已保存：截图热键 {candidate}，贴图热键{pin_text}，开机自启{autostart_text}，截图前自动隐藏窗口{hide_ui_text}，禁止通知{disable_notifications_text}。"
         ));
         log::info!("settings saved");
     }
@@ -5350,6 +5386,12 @@ impl App {
     }
 
     fn notify_tray(&self, title: &str, message: &str) {
+        if self.context.config.disable_notifications {
+            // Interaction spec 6: the switch only suppresses the popup; every
+            // failure is already logged and shown in a status line.
+            log::info!("tray notification suppressed ({title}): {message}");
+            return;
+        }
         if let Some(tray) = self.tray.as_ref() {
             if let Err(error) = tray.notify(title, message) {
                 log::warn!("failed to show tray notification: {error}");
@@ -5554,7 +5596,13 @@ impl App {
         )
         .map_err(|error| error.to_string())?;
         let handle = window.handle();
-        update_layered_window(handle, &frame, frame_pos).map_err(|error| error.to_string())?;
+        update_layered_window(
+            handle,
+            &frame,
+            frame_pos,
+            pin_constant_alpha(PIN_OPACITY_DEFAULT),
+        )
+        .map_err(|error| error.to_string())?;
         handle.show_inactive();
         self.pins.push(PinState {
             id,
@@ -5562,6 +5610,7 @@ impl App {
             handle,
             source,
             zoom_percent: zoom,
+            opacity_percent: PIN_OPACITY_DEFAULT,
             display_size,
             position,
             dpi,
@@ -5631,24 +5680,60 @@ impl App {
                 });
             }
             WindowEventKind::MouseWheel { delta, modifiers } => {
-                if !modifiers.control || delta == 0 {
+                if delta == 0 {
                     return;
                 }
+                let cursor = match cursor_position() {
+                    Ok(cursor) => cursor,
+                    Err(_) => return,
+                };
                 let pin = &self.pins[index];
                 if !pin.handle.is_foreground() {
+                    return;
+                }
+                // Only while the pointer actually covers the pin image, not
+                // just its shadow frame (interaction spec 5).
+                let image_rect = RectI::from_xywh(
+                    pin.position.x,
+                    pin.position.y,
+                    i32::try_from(pin.display_size.width).unwrap_or(0),
+                    i32::try_from(pin.display_size.height).unwrap_or(0),
+                );
+                if !image_rect.contains_point(cursor) {
                     return;
                 }
                 let steps = delta / 120;
                 if steps == 0 {
                     return;
                 }
-                let zoom = pin
-                    .zoom_percent
-                    .saturating_add(steps.saturating_mul(PIN_ZOOM_STEP))
-                    .clamp(PIN_ZOOM_MIN, PIN_ZOOM_MAX);
-                if zoom != pin.zoom_percent {
-                    if let Err(error) = self.set_pin_zoom(pin_id, zoom) {
-                        self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
+                if modifiers.control {
+                    // Ctrl+wheel: opacity, bounded so the pin stays visible.
+                    let opacity = stepped_pin_value(
+                        pin.opacity_percent,
+                        steps,
+                        PIN_OPACITY_STEP,
+                        PIN_OPACITY_MIN,
+                        PIN_OPACITY_MAX,
+                    );
+                    if opacity != pin.opacity_percent {
+                        if let Err(error) = self.set_pin_opacity(pin_id, opacity) {
+                            self.pin_operation_failed(&format!("无法调整贴图透明度：{error}"));
+                        }
+                    }
+                } else {
+                    // Wheel: zoom anchored at the cursor, bounded so the pin
+                    // never shrinks to invisibility.
+                    let zoom = stepped_pin_value(
+                        pin.zoom_percent,
+                        steps,
+                        PIN_ZOOM_STEP,
+                        PIN_ZOOM_MIN,
+                        PIN_ZOOM_MAX,
+                    );
+                    if zoom != pin.zoom_percent {
+                        if let Err(error) = self.set_pin_zoom(pin_id, zoom, Some(cursor)) {
+                            self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
+                        }
                     }
                 }
             }
@@ -5661,18 +5746,26 @@ impl App {
         }
     }
 
-    fn set_pin_zoom(&mut self, pin_id: u64, zoom_percent: i32) -> Result<(), String> {
+    /// Zooms a pin, keeping the image point under `anchor` fixed on screen
+    /// (interaction spec 5); `anchor` of `None` keeps the top-left position.
+    fn set_pin_zoom(
+        &mut self,
+        pin_id: u64,
+        zoom_percent: i32,
+        anchor: Option<PointI>,
+    ) -> Result<(), String> {
         let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
             return Err("贴图已不存在".to_owned());
         };
         let zoom = zoom_percent.clamp(PIN_ZOOM_MIN, PIN_ZOOM_MAX);
-        let (source, current_zoom, position, padding) = {
+        let (source, current_zoom, position, padding, opacity) = {
             let pin = &self.pins[index];
             (
                 Arc::clone(&pin.source),
                 pin.zoom_percent,
                 pin.position,
                 pin.shadow_padding,
+                pin.opacity_percent,
             )
         };
         if zoom == current_zoom {
@@ -5688,21 +5781,73 @@ impl App {
         };
         let (frame, padding) =
             pin::render_pin_frame(&scaled, padding).map_err(|error| error.to_string())?;
-        let monitors = enumerate_monitors().unwrap_or_default();
-        let new_position = nearest_pin_work_area(position, display_size, &monitors)
-            .map(|work_area| clamp_pin_position(position, display_size, work_area))
-            .unwrap_or(position);
+        // A cursor-anchored zoom must not be clamped back into the work area:
+        // the cursor is always on-screen, so the anchored image point stays
+        // visible, while pulling the pin in would fight the user's intent when
+        // part of it was deliberately moved off-screen. Unanchored changes
+        // (menu reset) still clamp so the pin cannot get lost.
+        let new_position = match anchor {
+            Some(cursor) => anchored_zoom_position(position, cursor, current_zoom, zoom),
+            None => {
+                let monitors = enumerate_monitors().unwrap_or_default();
+                nearest_pin_work_area(position, display_size, &monitors)
+                    .map(|work_area| clamp_pin_position(position, display_size, work_area))
+                    .unwrap_or(position)
+            }
+        };
         let frame_pos = PointI::new(
             new_position.x.saturating_sub(padding),
             new_position.y.saturating_sub(padding),
         );
         let handle = self.pins[index].handle;
-        update_layered_window(handle, &frame, frame_pos).map_err(|error| error.to_string())?;
+        update_layered_window(handle, &frame, frame_pos, pin_constant_alpha(opacity))
+            .map_err(|error| error.to_string())?;
         let pin = &mut self.pins[index];
         pin.zoom_percent = zoom;
         pin.display_size = display_size;
         pin.shadow_padding = padding;
         pin.position = new_position;
+        Ok(())
+    }
+
+    /// Adjusts pin opacity (interaction spec 5); the presentation multiplies
+    /// a constant alpha so no pixel data is re-rasterized by the change.
+    fn set_pin_opacity(&mut self, pin_id: u64, opacity_percent: i32) -> Result<(), String> {
+        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+            return Err("贴图已不存在".to_owned());
+        };
+        let opacity = opacity_percent.clamp(PIN_OPACITY_MIN, PIN_OPACITY_MAX);
+        if opacity == self.pins[index].opacity_percent {
+            return Ok(());
+        }
+        let (source, zoom, position, padding) = {
+            let pin = &self.pins[index];
+            (
+                Arc::clone(&pin.source),
+                pin.zoom_percent,
+                pin.position,
+                pin.shadow_padding,
+            )
+        };
+        let (width, height) = pin_display_dimensions(&source, zoom)?;
+        let scaled = if width == source.width() && height == source.height() {
+            source.as_ref().clone()
+        } else {
+            scale_bitmap(source.as_ref(), width, height)
+                .map_err(|error| format!("无法调整贴图透明度：{error}"))?
+        };
+        let (frame, padding) =
+            pin::render_pin_frame(&scaled, padding).map_err(|error| error.to_string())?;
+        let frame_pos = PointI::new(
+            position.x.saturating_sub(padding),
+            position.y.saturating_sub(padding),
+        );
+        let handle = self.pins[index].handle;
+        update_layered_window(handle, &frame, frame_pos, pin_constant_alpha(opacity))
+            .map_err(|error| error.to_string())?;
+        let pin = &mut self.pins[index];
+        pin.opacity_percent = opacity;
+        pin.shadow_padding = padding;
         Ok(())
     }
 
@@ -5772,7 +5917,12 @@ impl App {
             new_position.y.saturating_sub(padding),
         );
         let handle = self.pins[index].handle;
-        if let Err(error) = update_layered_window(handle, &frame, frame_pos) {
+        if let Err(error) = update_layered_window(
+            handle,
+            &frame,
+            frame_pos,
+            pin_constant_alpha(self.pins[index].opacity_percent),
+        ) {
             log::warn!("pin geometry refresh failed to update layered window: {error}");
             let _ = handle.move_to(pin_frame_bounds(
                 new_position,
@@ -6166,7 +6316,8 @@ fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                                     state.take_effects()
                                 }
                                 pin::PinMenuChoice::ResetZoom => {
-                                    if let Err(error) = state.set_pin_zoom(pin_id, PIN_DEFAULT_ZOOM)
+                                    if let Err(error) =
+                                        state.set_pin_zoom(pin_id, PIN_DEFAULT_ZOOM, None)
                                     {
                                         state.pin_operation_failed(&format!(
                                             "无法重置贴图缩放：{error}"
@@ -7616,10 +7767,50 @@ fn pin_shadow_padding(dpi: u32) -> i32 {
 
 /// Computes displayed physical pixel dimensions for a pin at `zoom_percent`,
 /// rejecting sizes above the safety limits before allocating bitmaps.
+/// Maps a pin opacity percentage to the layered window's constant alpha.
+fn pin_constant_alpha(opacity_percent: i32) -> u8 {
+    let percent = opacity_percent
+        .clamp(PIN_OPACITY_MIN, PIN_OPACITY_MAX)
+        .max(0) as u32;
+    ((percent * 255 + 50) / 100).min(255) as u8
+}
+
+/// Position of a pin after zooming so the image point under `cursor` stays
+/// at the same screen coordinate (interaction spec 5). Pure math: no work-area
+/// clamp, because the on-screen cursor already anchors the pin visibly.
+fn anchored_zoom_position(
+    position: PointI,
+    cursor: PointI,
+    current_zoom: i32,
+    zoom: i32,
+) -> PointI {
+    let rel_x = i64::from(cursor.x - position.x);
+    let rel_y = i64::from(cursor.y - position.y);
+    // Multiply before dividing: a precomputed integer ratio would truncate
+    // zoom-out (e.g. 50/100 == 0) and drop the anchor.
+    let current = i64::from(current_zoom.max(1));
+    let x = i64::from(cursor.x) - rel_x * i64::from(zoom) / current;
+    let y = i64::from(cursor.y) - rel_y * i64::from(zoom) / current;
+    PointI::new(
+        i32::try_from(x).unwrap_or(position.x),
+        i32::try_from(y).unwrap_or(position.y),
+    )
+}
+
+/// One wheel notch changes a bounded pin value by `step`, never leaving the
+/// `[min, max]` range (interaction spec 5).
+fn stepped_pin_value(current: i32, steps: i32, step: i32, min: i32, max: i32) -> i32 {
+    current
+        .saturating_add(steps.saturating_mul(step))
+        .clamp(min, max)
+}
+
 fn pin_display_dimensions(source: &Bitmap, zoom_percent: i32) -> Result<(u32, u32), String> {
     let zoom = i64::from(zoom_percent.clamp(PIN_ZOOM_MIN, PIN_ZOOM_MAX));
-    let width = ((i64::from(source.width()) * zoom + 50) / 100).max(1);
-    let height = ((i64::from(source.height()) * zoom + 50) / 100).max(1);
+    // Shrunk pins keep a visible floor; at 100% the mapping stays 1:1.
+    let floor = if zoom < 100 { 8 } else { 1 };
+    let width = ((i64::from(source.width()) * zoom + 50) / 100).max(floor);
+    let height = ((i64::from(source.height()) * zoom + 50) / 100).max(floor);
     if width > i64::from(PIN_MAX_DIMENSION)
         || height > i64::from(PIN_MAX_DIMENSION)
         || width.saturating_mul(height) > PIN_MAX_PIXEL_COUNT
@@ -9336,11 +9527,18 @@ mod tests {
             pin_display_dimensions(&source, 150).expect("150%"),
             (300, 150)
         );
-        assert_eq!(pin_display_dimensions(&source, 10).expect("10%"), (20, 10));
+        assert_eq!(
+            pin_display_dimensions(&source, PIN_ZOOM_MIN).expect("minimum zoom"),
+            (50, 25)
+        );
         assert_eq!(
             pin_display_dimensions(&source, PIN_ZOOM_MAX).expect("800%"),
             (1600, 800)
         );
+        // Shrunk pins keep a visible floor; at 100% the mapping stays 1:1.
+        let tiny = Bitmap::from_bgra8(4, 4, vec![0; 64]).expect("tiny");
+        assert_eq!(pin_display_dimensions(&tiny, PIN_ZOOM_MIN).unwrap(), (8, 8));
+        assert_eq!(pin_display_dimensions(&tiny, 100).unwrap(), (4, 4));
         let huge = Bitmap::from_bgra8(4096, 4096, vec![0; 4096 * 4096 * 4]).expect("huge");
         assert!(pin_display_dimensions(&huge, PIN_ZOOM_MAX).is_err());
 
@@ -9350,6 +9548,76 @@ mod tests {
         assert_eq!(pin_auto_fit_zoom(&large, work), 50);
         let tall = Bitmap::from_bgra8(100, 3200, vec![0; 100 * 3200 * 4]).expect("tall");
         assert_eq!(pin_auto_fit_zoom(&tall, work), 25);
+    }
+
+    #[test]
+    fn anchored_zoom_keeps_the_cursor_point_fixed_and_off_screen_parts_out() {
+        // The pin was moved so its left half sits off-screen (negative x).
+        let position = PointI::new(-300, 100);
+        let cursor = PointI::new(50, 200); // over the visible right half
+        let rel = PointI::new(cursor.x - position.x, cursor.y - position.y); // (350, 100)
+
+        // Zoom in: the image point under the cursor must not move.
+        let zoomed = anchored_zoom_position(position, cursor, 100, 200);
+        assert_eq!(
+            PointI::new(zoomed.x + rel.x * 2, zoomed.y + rel.y * 2),
+            cursor,
+            "anchor point drifted"
+        );
+        // Off-screen content stays off-screen instead of snapping back.
+        assert!(zoomed.x < 0);
+
+        // Zoom out keeps the anchor too, and never flips the sign toward
+        // pulling the pin fully on-screen.
+        let shrunk = anchored_zoom_position(position, cursor, 100, 50);
+        assert_eq!(
+            PointI::new(shrunk.x + rel.x / 2, shrunk.y + rel.y / 2),
+            cursor,
+            "anchor point drifted on zoom out"
+        );
+        assert!(shrunk.x < 0);
+
+        // On-screen pin stays on-screen when anchored (cursor on-screen).
+        let inside = anchored_zoom_position(PointI::new(100, 100), PointI::new(150, 150), 100, 300);
+        assert!(inside.x <= 150 && inside.y <= 150);
+    }
+
+    #[test]
+    fn pin_wheel_steps_stay_within_bounds() {
+        // Zoom: 25%–800%, one notch is 10 points; both directions clamp.
+        assert_eq!(
+            stepped_pin_value(100, 1, PIN_ZOOM_STEP, PIN_ZOOM_MIN, PIN_ZOOM_MAX),
+            110
+        );
+        assert_eq!(
+            stepped_pin_value(100, -1, PIN_ZOOM_STEP, PIN_ZOOM_MIN, PIN_ZOOM_MAX),
+            90
+        );
+        assert_eq!(
+            stepped_pin_value(30, -1, PIN_ZOOM_STEP, PIN_ZOOM_MIN, PIN_ZOOM_MAX),
+            PIN_ZOOM_MIN
+        );
+        assert_eq!(
+            stepped_pin_value(795, 1, PIN_ZOOM_STEP, PIN_ZOOM_MIN, PIN_ZOOM_MAX),
+            PIN_ZOOM_MAX
+        );
+        // Opacity: 20%–100%; the pin can never become invisible.
+        assert_eq!(
+            stepped_pin_value(100, -1, PIN_OPACITY_STEP, PIN_OPACITY_MIN, PIN_OPACITY_MAX),
+            90
+        );
+        assert_eq!(
+            stepped_pin_value(25, -3, PIN_OPACITY_STEP, PIN_OPACITY_MIN, PIN_OPACITY_MAX),
+            PIN_OPACITY_MIN
+        );
+        assert_eq!(
+            stepped_pin_value(95, 5, PIN_OPACITY_STEP, PIN_OPACITY_MIN, PIN_OPACITY_MAX),
+            PIN_OPACITY_MAX
+        );
+        // Constant alpha mirrors the percentage onto 0–255.
+        assert_eq!(pin_constant_alpha(PIN_OPACITY_DEFAULT), 255);
+        assert_eq!(pin_constant_alpha(PIN_OPACITY_MIN), 51);
+        assert_eq!(pin_constant_alpha(50), 128);
     }
 
     #[test]

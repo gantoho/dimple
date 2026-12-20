@@ -34,9 +34,10 @@ use crate::util::wide_string;
 const SS: i32 = 4;
 
 pub const MAIN_CLIENT_WIDTH_DIP: i32 = 520;
-/// Tall enough for the settings page with the update card (ADR-0024); every
-/// page shares this size and Tab switches never resize the window.
-pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 396;
+/// Tall enough for the settings page with the update card and the
+/// "disable notifications" row (ADR-0024); every page shares this size and
+/// Tab switches never resize the window.
+pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 432;
 pub const SETTINGS_CLIENT_WIDTH_DIP: i32 = MAIN_CLIENT_WIDTH_DIP;
 pub const SETTINGS_CLIENT_HEIGHT_DIP: i32 = MAIN_CLIENT_HEIGHT_DIP;
 const CARD_TOP_DIP: i32 = 74;
@@ -426,6 +427,7 @@ pub struct HotkeyWindowSurface<'a> {
 pub enum SettingsControl {
     Autostart,
     HideUi,
+    DisableNotifications,
     Update,
     AutoUpdate,
     Cancel,
@@ -433,9 +435,10 @@ pub enum SettingsControl {
 }
 
 impl SettingsControl {
-    pub const TAB_ORDER: [SettingsControl; 6] = [
+    pub const TAB_ORDER: [SettingsControl; 7] = [
         SettingsControl::Autostart,
         SettingsControl::HideUi,
+        SettingsControl::DisableNotifications,
         SettingsControl::Update,
         SettingsControl::AutoUpdate,
         SettingsControl::Cancel,
@@ -467,6 +470,7 @@ pub enum SettingsStatusTone {
 pub struct SettingsLayout {
     pub autostart: RectI,
     pub hide_ui: RectI,
+    pub disable_notifications: RectI,
     pub update: RectI,
     pub auto_update: RectI,
     pub cancel: RectI,
@@ -481,6 +485,7 @@ impl SettingsLayout {
         match control {
             SettingsControl::Autostart => self.autostart,
             SettingsControl::HideUi => self.hide_ui,
+            SettingsControl::DisableNotifications => self.disable_notifications,
             SettingsControl::Update => self.update,
             SettingsControl::AutoUpdate => self.auto_update,
             SettingsControl::Cancel => self.cancel,
@@ -504,6 +509,7 @@ pub struct SettingsWindowSurface<'a> {
     pub header: HeaderSurface,
     pub autostart: bool,
     pub hide_ui: bool,
+    pub disable_notifications: bool,
     pub auto_update: bool,
     /// Version shown as the update row title, e.g. `当前版本 0.1.0`.
     pub update_title: &'a str,
@@ -799,7 +805,7 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
     let left = margin;
     let right = (width_i - margin).max(left);
     let card_top = dip_px(CARD_TOP_DIP, dpi);
-    let options_card = RectI::new(left, card_top, right, card_top + dip_px(84, dpi));
+    let options_card = RectI::new(left, card_top, right, card_top + dip_px(120, dpi));
     let row_left = options_card.left + dip_px(6, dpi);
     let row_right = options_card.right - dip_px(6, dpi);
     let row_height = dip_px(36, dpi);
@@ -812,6 +818,13 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
     );
     let hide_ui_top = autostart.bottom;
     let hide_ui = RectI::new(row_left, hide_ui_top, row_right, hide_ui_top + row_height);
+    let disable_notifications_top = hide_ui.bottom;
+    let disable_notifications = RectI::new(
+        row_left,
+        disable_notifications_top,
+        row_right,
+        disable_notifications_top + row_height,
+    );
 
     let update_card_top = options_card.bottom + dip_px(12, dpi);
     let update_card = RectI::new(
@@ -843,6 +856,7 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
     SettingsLayout {
         autostart,
         hide_ui,
+        disable_notifications,
         update,
         auto_update,
         cancel,
@@ -2339,6 +2353,31 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         surface.focused == Some(SettingsControl::HideUi),
         &fonts,
     )?;
+    let divider_y = ss(layout.hide_ui.bottom);
+    fill_rect_ss(
+        dc,
+        ss(layout.options_card.left + dip_px(14, dpi)),
+        divider_y,
+        ss(layout.options_card.right - dip_px(14, dpi)),
+        divider_y + (1.0 * unit).round().max(1.0) as i32,
+        col!(divider),
+    )?;
+    let disable_notifications_hovered =
+        surface.hovered == Some(SettingsControl::DisableNotifications);
+    let disable_notifications_pressed = surface.pressed
+        == Some(SettingsControl::DisableNotifications)
+        && disable_notifications_hovered;
+    draw_option_row(
+        dc,
+        layout.disable_notifications,
+        unit,
+        "禁止通知",
+        surface.disable_notifications,
+        disable_notifications_hovered,
+        disable_notifications_pressed,
+        surface.focused == Some(SettingsControl::DisableNotifications),
+        &fonts,
+    )?;
 
     // Update card (ADR-0024)
     draw_card(
@@ -2552,8 +2591,8 @@ mod tests {
         assert_eq!(layout.pin_hotkey.right, 480);
         assert_eq!(layout.pin_hotkey.top, 126);
         assert_eq!(layout.pin_hotkey.bottom, 170);
-        assert_eq!(layout.save.top, 346);
-        assert_eq!(layout.save.bottom, 380);
+        assert_eq!(layout.save.top, 382);
+        assert_eq!(layout.save.bottom, 416);
         assert_eq!(layout.status_card.top, 186);
         assert_eq!(layout.status_card.bottom, 238);
         assert!(layout.hotkey.left > layout.hotkey_card.left);
@@ -2589,19 +2628,22 @@ mod tests {
         assert_eq!(layout.options_card.left, 24);
         assert_eq!(layout.options_card.right, 520 - 24);
         assert_eq!(layout.options_card.top, 74);
-        assert_eq!(layout.options_card.bottom, 158);
+        assert_eq!(layout.options_card.bottom, 194);
         assert_eq!(layout.autostart.height(), 36);
         assert_eq!(layout.hide_ui.height(), 36);
+        assert_eq!(layout.disable_notifications.height(), 36);
         assert_eq!(layout.autostart.top, 80);
         assert_eq!(layout.autostart.bottom, 116);
         assert_eq!(layout.hide_ui.top, 116);
         assert_eq!(layout.hide_ui.bottom, 152);
-        assert_eq!(layout.update.top, 176);
-        assert_eq!(layout.auto_update.bottom, 248);
-        assert_eq!(layout.save.top, 346);
-        assert_eq!(layout.save.bottom, 380);
-        assert_eq!(layout.status_card.top, 266);
-        assert_eq!(layout.status_card.bottom, 318);
+        assert_eq!(layout.disable_notifications.top, 152);
+        assert_eq!(layout.disable_notifications.bottom, 188);
+        assert_eq!(layout.update.top, 212);
+        assert_eq!(layout.auto_update.bottom, 284);
+        assert_eq!(layout.save.top, 382);
+        assert_eq!(layout.save.bottom, 416);
+        assert_eq!(layout.status_card.top, 302);
+        assert_eq!(layout.status_card.bottom, 354);
         for control in SettingsControl::TAB_ORDER {
             let rect = layout.rect(control);
             assert!(rect.width() > 0 && rect.height() > 0);
@@ -2782,7 +2824,7 @@ mod tests {
     #[test]
     fn renders_opaque_main_hotkey_and_settings_frames() {
         let main = render_main_window(&sample_main_surface()).expect("render main");
-        assert_eq!((main.width(), main.height()), (520, 396));
+        assert_eq!((main.width(), main.height()), (520, 432));
         let top_left = &main.data()[0..4];
         assert_eq!(top_left[3], 255);
         assert!(top_left[2] > 240 && top_left[1] > 240 && top_left[0] > 240);
@@ -2810,10 +2852,10 @@ mod tests {
             focused: Some(HotkeyControl::Hotkey),
         };
         let hotkey = render_hotkey_window(&hotkey_surface).expect("render hotkey");
-        assert_eq!((hotkey.width(), hotkey.height()), (520, 396));
+        assert_eq!((hotkey.width(), hotkey.height()), (520, 432));
         assert_eq!(hotkey.data()[3], 255);
         assert_active_tab_accent(&hotkey, tabs.hotkey);
-        assert_accent_at(&hotkey, hotkey_layout(520, 396, 96).save);
+        assert_accent_at(&hotkey, hotkey_layout(520, 432, 96).save);
 
         let settings_surface = SettingsWindowSurface {
             width: SETTINGS_CLIENT_WIDTH_DIP as u32,
@@ -2823,6 +2865,7 @@ mod tests {
             header: sample_header(MainTab::Settings),
             autostart: true,
             hide_ui: false,
+            disable_notifications: false,
             auto_update: false,
             update_title: "当前版本 0.1.0",
             update_label: "检查更新",
@@ -2833,10 +2876,10 @@ mod tests {
             focused: Some(SettingsControl::Autostart),
         };
         let settings = render_settings_window(&settings_surface).expect("render settings");
-        assert_eq!((settings.width(), settings.height()), (520, 396));
+        assert_eq!((settings.width(), settings.height()), (520, 432));
         assert_eq!(settings.data()[3], 255);
         assert_active_tab_accent(&settings, tabs.settings);
-        assert_accent_at(&settings, settings_layout(520, 396, 96).save);
+        assert_accent_at(&settings, settings_layout(520, 432, 96).save);
     }
 
     #[test]
@@ -2844,13 +2887,13 @@ mod tests {
         let mut surface = sample_main_surface();
         surface.theme = Theme::Dark;
         let dark = render_main_window(&surface).expect("render dark main");
-        assert_eq!((dark.width(), dark.height()), (520, 396));
+        assert_eq!((dark.width(), dark.height()), (520, 432));
         let top_left = &dark.data()[0..4];
         assert_eq!(top_left[3], 255);
         assert!(top_left[0] < 60 && top_left[1] < 60 && top_left[2] < 60);
         let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
         assert_active_tab_accent(&dark, tabs.home);
-        assert_accent_at(&dark, main_layout(520, 396, 96).start);
+        assert_accent_at(&dark, main_layout(520, 432, 96).start);
 
         let light_surface = sample_main_surface();
         let light = render_main_window(&light_surface).expect("render light main");

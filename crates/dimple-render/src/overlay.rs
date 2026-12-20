@@ -104,6 +104,9 @@ pub struct OverlayScene<'a> {
     pub handles: &'a [RectI],
     pub selected_outline: Option<RectI>,
     pub cursor: Option<PointI>,
+    /// Toolbar rectangle in overlay coordinates; the magnifier never covers
+    /// it (it would hide the loupe behind the toolbar window).
+    pub toolbar: Option<RectI>,
 }
 
 pub struct OverlayRenderer {
@@ -294,6 +297,7 @@ impl OverlayRenderer {
             handles: &[],
             selected_outline: None,
             cursor: None,
+            toolbar: None,
         })
     }
 
@@ -313,6 +317,7 @@ impl OverlayRenderer {
             handles,
             selected_outline,
             cursor,
+            toolbar,
         } = scene;
         let frame = self.frame.as_ref();
         let canvas = RectI::new(
@@ -364,7 +369,7 @@ impl OverlayRenderer {
                 preview.map(|preview| (preview, &self.preview_border_brush))
             };
 
-            if let (Some(frame), Some((region, border_brush))) = (frame, highlighted) {
+            if let (Some(frame), Some((region, _))) = (frame, highlighted) {
                 let full = D2D_RECT_F {
                     left: 0.0,
                     top: 0.0,
@@ -400,6 +405,21 @@ impl OverlayRenderer {
                         &self.annotation_stroke,
                     )?;
                 }
+            }
+
+            // The crosshair sits under the selection outline and handles so
+            // it can never hide the right/bottom border lines it aligns to.
+            if let Some(cursor) = cursor {
+                draw_crosshair(
+                    &self.context,
+                    cursor,
+                    canvas,
+                    &self.hint_background_brush,
+                    &self.assist_outline_brush,
+                );
+            }
+
+            if let Some((region, border_brush)) = highlighted {
                 draw_border(&self.context, region, border_brush);
                 if let Some(outline) = selected_outline {
                     draw_border(&self.context, outline, &self.preview_border_brush);
@@ -415,12 +435,16 @@ impl OverlayRenderer {
                 );
             }
 
+            // The magnifier is the topmost overlay element so its magnified
+            // content is never covered by the outline, handles or crosshair.
             if let (Some(frame), Some(cursor)) = (frame, cursor) {
-                draw_pointer_assist(
+                draw_loupe(
                     &self.context,
                     frame,
                     cursor,
                     canvas,
+                    selection,
+                    toolbar,
                     &self.hint_background_brush,
                     &self.assist_outline_brush,
                     &self.border_brush,
@@ -673,7 +697,17 @@ fn draw_border(context: &ID2D1DeviceContext, selection: RectI, brush: &ID2D1Soli
 /// pixel, so that pixel sits in the exact center cell of the loupe. Near
 /// screen edges the source is clipped to `canvas` and the destination shifts
 /// by the same amount, keeping the cursor pixel's true position visible.
-fn loupe_layout(cursor: PointI, canvas: RectI) -> (RectI, RectI, RectI) {
+///
+/// The box is placed on the side of the cursor with the least overlap with
+/// the selection interior and the toolbar, so the magnifier never covers the
+/// preview it exists to serve (e.g. anchors on the top/left edges put the
+/// loupe outside the selection).
+fn loupe_layout(
+    cursor: PointI,
+    canvas: RectI,
+    selection: Option<RectI>,
+    toolbar: Option<RectI>,
+) -> (RectI, RectI, RectI) {
     let half = LOUPE_SPAN / 2;
     let raw = RectI::new(
         cursor.x - half,
@@ -683,39 +717,94 @@ fn loupe_layout(cursor: PointI, canvas: RectI) -> (RectI, RectI, RectI) {
     );
     let src = raw.intersect(&canvas).unwrap_or(raw);
 
-    let mut left = cursor.x + LOUPE_OFFSET;
-    let mut top = cursor.y + LOUPE_OFFSET;
-    if left + LOUPE_SIZE > canvas.right {
-        left = cursor.x - LOUPE_OFFSET - LOUPE_SIZE;
-    }
-    if top + LOUPE_SIZE > canvas.bottom {
-        top = cursor.y - LOUPE_OFFSET - LOUPE_SIZE;
-    }
-    left = left.clamp(canvas.left, (canvas.right - LOUPE_SIZE).max(canvas.left));
-    top = top.clamp(canvas.top, (canvas.bottom - LOUPE_SIZE).max(canvas.top));
-    let box_rect = RectI::new(left, top, left + LOUPE_SIZE, top + LOUPE_SIZE);
+    let clamp = |mut left: i32, mut top: i32| {
+        left = left.clamp(canvas.left, (canvas.right - LOUPE_SIZE).max(canvas.left));
+        top = top.clamp(canvas.top, (canvas.bottom - LOUPE_SIZE).max(canvas.top));
+        RectI::new(left, top, left + LOUPE_SIZE, top + LOUPE_SIZE)
+    };
+    let overlap = |rect: &RectI| {
+        let mut area = 0i64;
+        for avoid in [selection, toolbar].into_iter().flatten() {
+            if let Some(hit) = rect.intersect(&avoid) {
+                area += i64::from(hit.width()) * i64::from(hit.height());
+            }
+        }
+        area
+    };
+    let ideals = [
+        (cursor.x + LOUPE_OFFSET, cursor.y + LOUPE_OFFSET),
+        (
+            cursor.x - LOUPE_OFFSET - LOUPE_SIZE,
+            cursor.y + LOUPE_OFFSET,
+        ),
+        (
+            cursor.x + LOUPE_OFFSET,
+            cursor.y - LOUPE_OFFSET - LOUPE_SIZE,
+        ),
+        (
+            cursor.x - LOUPE_OFFSET - LOUPE_SIZE,
+            cursor.y - LOUPE_OFFSET - LOUPE_SIZE,
+        ),
+    ];
+    let placed: Vec<(RectI, i64)> = ideals
+        .iter()
+        .map(|(left, top)| {
+            let box_rect = clamp(*left, *top);
+            let drift =
+                i64::from((box_rect.left - *left).abs()) + i64::from((box_rect.top - *top).abs());
+            (box_rect, drift)
+        })
+        .collect();
+    let box_rect = placed
+        .iter()
+        .min_by_key(|(rect, drift)| (overlap(rect), *drift))
+        .map(|(rect, _)| *rect)
+        .unwrap_or_else(|| clamp(cursor.x + LOUPE_OFFSET, cursor.y + LOUPE_OFFSET));
 
     let destination = RectI::new(
-        left + (src.left - raw.left) * LOUPE_ZOOM,
-        top + (src.top - raw.top) * LOUPE_ZOOM,
-        left + (src.right - raw.left) * LOUPE_ZOOM,
-        top + (src.bottom - raw.top) * LOUPE_ZOOM,
+        box_rect.left + (src.left - raw.left) * LOUPE_ZOOM,
+        box_rect.top + (src.top - raw.top) * LOUPE_ZOOM,
+        box_rect.left + (src.right - raw.left) * LOUPE_ZOOM,
+        box_rect.top + (src.bottom - raw.top) * LOUPE_ZOOM,
     );
     (src, destination, box_rect)
 }
 
-/// Draws the crosshair at the cursor and the magnifier loupe sampling the
-/// frozen frame (never the live screen).
-fn draw_pointer_assist(
+/// Marker strips showing where the selection border passes through the
+/// magnifier, mapped from overlay pixels to magnified cells.
+fn selection_marks_in_loupe(
+    destination: RectI,
+    selection: Option<RectI>,
+    src: RectI,
+) -> Vec<RectI> {
+    let Some(selection) = selection else {
+        return Vec::new();
+    };
+    let mut marks = Vec::new();
+    for x in [selection.left, selection.right] {
+        if x >= src.left && x < src.right {
+            let lx = destination.left + (x - src.left) * LOUPE_ZOOM;
+            marks.push(RectI::new(lx, destination.top, lx + 2, destination.bottom));
+        }
+    }
+    for y in [selection.top, selection.bottom] {
+        if y >= src.top && y < src.bottom {
+            let ly = destination.top + (y - src.top) * LOUPE_ZOOM;
+            marks.push(RectI::new(destination.left, ly, destination.right, ly + 2));
+        }
+    }
+    marks
+}
+
+/// Draws the crosshair at the cursor (dark backing, light core). It is drawn
+/// beneath the selection outline so the border lines stay visible.
+fn draw_crosshair(
     context: &ID2D1DeviceContext,
-    frame: &ID2D1Bitmap,
     cursor: PointI,
     canvas: RectI,
     fill: &ID2D1SolidColorBrush,
     outline: &ID2D1SolidColorBrush,
-    accent: &ID2D1SolidColorBrush,
 ) {
-    // Crosshair lines across the whole overlay (dark backing, light core).
     let strips = [
         RectI::new(cursor.x - 1, canvas.top, cursor.x + 1, canvas.bottom),
         RectI::new(canvas.left, cursor.y - 1, canvas.right, cursor.y + 1),
@@ -738,8 +827,23 @@ fn draw_pointer_assist(
             context.FillRectangle(&rect, fill);
         }
     }
+}
 
-    let (src, destination, box_rect) = loupe_layout(cursor, canvas);
+/// Draws the magnifier loupe sampling the frozen frame (never the live
+/// screen), with the selection border position marked inside.
+#[allow(clippy::too_many_arguments)]
+fn draw_loupe(
+    context: &ID2D1DeviceContext,
+    frame: &ID2D1Bitmap,
+    cursor: PointI,
+    canvas: RectI,
+    selection: Option<RectI>,
+    toolbar: Option<RectI>,
+    fill: &ID2D1SolidColorBrush,
+    outline: &ID2D1SolidColorBrush,
+    accent: &ID2D1SolidColorBrush,
+) {
+    let (src, destination, box_rect) = loupe_layout(cursor, canvas, selection, toolbar);
     // Box: light backing, dark border, magnified frozen frame, accent marks.
     let outer = selection_to_d2d(box_rect);
     let inner = selection_to_d2d(RectI::new(
@@ -760,6 +864,16 @@ fn draw_pointer_assist(
             Some(&selection_to_d2d(src)),
             None,
         );
+    }
+
+    // Show where the selection border passes through the magnified view so
+    // the user can preview the selection position while nudging handles.
+    for mark in selection_marks_in_loupe(destination, selection, src) {
+        let rect = selection_to_d2d(mark);
+        // SAFETY: Same as above.
+        unsafe {
+            context.FillRectangle(&rect, accent);
+        }
     }
 
     // The cursor pixel cell sits at the box center by construction.
@@ -847,13 +961,13 @@ mod tests {
 
         // Middle of the screen: full LOUPE_SPAN source, box at cursor +
         // offset, destination exactly fills the box (cursor cell centered).
-        let (src, dest, box_rect) = loupe_layout(PointI::new(500, 500), canvas);
+        let (src, dest, box_rect) = loupe_layout(PointI::new(500, 500), canvas, None, None);
         assert_eq!(src, RectI::new(488, 488, 513, 513));
         assert_eq!(box_rect, RectI::new(520, 520, 720, 720));
         assert_eq!(dest, box_rect);
 
         // Bottom-right corner: the box flips to the top-left of the cursor.
-        let (_, _, box_rect) = loupe_layout(PointI::new(1910, 1070), canvas);
+        let (_, _, box_rect) = loupe_layout(PointI::new(1910, 1070), canvas, None, None);
         assert_eq!(
             box_rect,
             RectI::new(
@@ -866,9 +980,54 @@ mod tests {
 
         // Left edge: the source clips at the canvas and the destination
         // shifts by the clipped amount, keeping the cursor pixel's position.
-        let (src, dest, box_rect) = loupe_layout(PointI::new(3, 500), canvas);
+        let (src, dest, box_rect) = loupe_layout(PointI::new(3, 500), canvas, None, None);
         assert_eq!(src, RectI::new(0, 488, 16, 513));
         assert_eq!(dest.left, box_rect.left + 9 * LOUPE_ZOOM);
         assert_eq!(dest.top, box_rect.top);
+    }
+
+    #[test]
+    fn loupe_moves_outside_the_selection_for_top_left_anchors() {
+        let canvas = RectI::new(0, 0, 1920, 1080);
+        let selection = RectI::new(300, 300, 900, 900);
+
+        // Anchors on the top-left corner, the top edge and the left edge all
+        // place the loupe outside the selection instead of covering it.
+        for cursor in [
+            PointI::new(300, 300),
+            PointI::new(600, 300),
+            PointI::new(300, 600),
+        ] {
+            let (_, _, box_rect) = loupe_layout(cursor, canvas, Some(selection), None);
+            assert!(
+                box_rect.intersect(&selection).is_none(),
+                "loupe at {cursor:?} overlaps the selection: {box_rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn loupe_avoids_the_toolbar() {
+        let canvas = RectI::new(0, 0, 1920, 1080);
+        let toolbar = RectI::new(0, 900, 1920, 1080);
+        let cursor = PointI::new(500, 880);
+        let (_, _, box_rect) = loupe_layout(cursor, canvas, None, Some(toolbar));
+        assert!(box_rect.intersect(&toolbar).is_none());
+    }
+
+    #[test]
+    fn selection_marks_map_border_positions_into_the_loupe() {
+        let canvas = RectI::new(0, 0, 1920, 1080);
+        let selection = RectI::new(500, 480, 510, 600);
+        let (src, dest, _) = loupe_layout(PointI::new(505, 500), canvas, Some(selection), None);
+        let marks = selection_marks_in_loupe(dest, Some(selection), src);
+
+        // Both vertical edges fall inside the 25px source window; the
+        // horizontal edges are outside it and produce no marks.
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].left, dest.left + (500 - src.left) * LOUPE_ZOOM);
+        assert_eq!(marks[1].left, dest.left + (510 - src.left) * LOUPE_ZOOM);
+        assert_eq!(marks[0].top, dest.top);
+        assert_eq!(marks[0].bottom, dest.bottom);
     }
 }

@@ -52,6 +52,10 @@ pub struct AppConfig {
     /// again even when the binary's embedded version lags behind (guards
     /// against update loops across mismatched version metadata).
     pub updated_to: Option<String>,
+    /// Suppress every tray notification (interaction spec 6). Failures are
+    /// still logged and shown in the status line where one exists. Off by
+    /// default.
+    pub disable_notifications: bool,
 }
 
 impl Default for AppConfig {
@@ -63,6 +67,7 @@ impl Default for AppConfig {
             hide_ui_on_capture: true,
             check_updates_on_start: false,
             updated_to: None,
+            disable_notifications: false,
         }
     }
 }

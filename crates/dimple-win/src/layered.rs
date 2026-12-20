@@ -15,14 +15,18 @@ use crate::gdi::{MemoryDc, OwnedBitmap, ScreenDc, SelectedBitmapGuard};
 use crate::window::WindowHandle;
 
 /// Replaces a layered window's pixels with a premultiplied BGRA8 bitmap.
+/// Presents `frame` on a layered, per-pixel-alpha window at `screen_position`.
 ///
 /// `frame` must be the complete surface including padding for shadows. The
-/// window must have been created with `WS_EX_LAYERED` (see `WindowKind::Pin`).
-/// This function is meant for the UI thread.
+/// `constant_alpha` scales the whole surface's opacity (255 = fully opaque)
+/// without touching pixel data, so pin transparency costs no re-rasterization.
+/// The window must have been created with `WS_EX_LAYERED` (see
+/// `WindowKind::Pin`). This function is meant for the UI thread.
 pub fn update_layered_window(
     window: WindowHandle,
     frame: &Bitmap,
     screen_position: PointI,
+    constant_alpha: u8,
 ) -> Result<(), WinError> {
     let width =
         i32::try_from(frame.width()).map_err(|_| WinError::invalid("layered window width"))?;
@@ -81,7 +85,7 @@ pub fn update_layered_window(
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
-        SourceConstantAlpha: 255,
+        SourceConstantAlpha: constant_alpha,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
 
