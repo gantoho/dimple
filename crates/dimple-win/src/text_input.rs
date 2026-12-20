@@ -473,6 +473,12 @@ impl TextInput {
         Ok(Self { hwnd, state })
     }
 
+    /// The raw window handle, used to recognize the input as a session
+    /// window while it is open (interaction spec 3.1).
+    pub fn raw_hwnd(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+
     /// The current text as typed by the user, with `\n` line breaks.
     pub fn text(&self) -> String {
         window_text(self.hwnd)

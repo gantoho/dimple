@@ -16,6 +16,9 @@ pub enum WinError {
 
     #[error(transparent)]
     Image(#[from] ImageError),
+
+    #[error("更新失败：{0}")]
+    Update(String),
 }
 
 impl WinError {
@@ -29,6 +32,10 @@ impl WinError {
 
     pub(crate) fn last_os_error(context: &'static str) -> Self {
         Self::api(context, windows::core::Error::from_thread())
+    }
+
+    pub fn update(message: impl Into<String>) -> Self {
+        Self::Update(message.into())
     }
 }
 

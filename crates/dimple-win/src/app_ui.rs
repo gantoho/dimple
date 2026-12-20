@@ -17,7 +17,7 @@ use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BS_SOLID, CLIP_DEFAULT_PRECIS,
     CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
     DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteObject, DrawTextW, Ellipse,
     ExtCreatePen, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, GetStockObject, HBRUSH, HDC,
     HFONT, HGDIOBJ, HPEN, LOGBRUSH, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PS_ENDCAP_ROUND,
@@ -34,7 +34,9 @@ use crate::util::wide_string;
 const SS: i32 = 4;
 
 pub const MAIN_CLIENT_WIDTH_DIP: i32 = 520;
-pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 300;
+/// Tall enough for the settings page with the update card (ADR-0024); every
+/// page shares this size and Tab switches never resize the window.
+pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 396;
 pub const SETTINGS_CLIENT_WIDTH_DIP: i32 = MAIN_CLIENT_WIDTH_DIP;
 pub const SETTINGS_CLIENT_HEIGHT_DIP: i32 = MAIN_CLIENT_HEIGHT_DIP;
 const CARD_TOP_DIP: i32 = 74;
@@ -424,14 +426,18 @@ pub struct HotkeyWindowSurface<'a> {
 pub enum SettingsControl {
     Autostart,
     HideUi,
+    Update,
+    AutoUpdate,
     Cancel,
     Save,
 }
 
 impl SettingsControl {
-    pub const TAB_ORDER: [SettingsControl; 4] = [
+    pub const TAB_ORDER: [SettingsControl; 6] = [
         SettingsControl::Autostart,
         SettingsControl::HideUi,
+        SettingsControl::Update,
+        SettingsControl::AutoUpdate,
         SettingsControl::Cancel,
         SettingsControl::Save,
     ];
@@ -461,9 +467,12 @@ pub enum SettingsStatusTone {
 pub struct SettingsLayout {
     pub autostart: RectI,
     pub hide_ui: RectI,
+    pub update: RectI,
+    pub auto_update: RectI,
     pub cancel: RectI,
     pub save: RectI,
     options_card: RectI,
+    update_card: RectI,
     status_card: RectI,
 }
 
@@ -472,6 +481,8 @@ impl SettingsLayout {
         match control {
             SettingsControl::Autostart => self.autostart,
             SettingsControl::HideUi => self.hide_ui,
+            SettingsControl::Update => self.update,
+            SettingsControl::AutoUpdate => self.auto_update,
             SettingsControl::Cancel => self.cancel,
             SettingsControl::Save => self.save,
         }
@@ -493,6 +504,11 @@ pub struct SettingsWindowSurface<'a> {
     pub header: HeaderSurface,
     pub autostart: bool,
     pub hide_ui: bool,
+    pub auto_update: bool,
+    /// Version shown as the update row title, e.g. `当前版本 0.1.0`.
+    pub update_title: &'a str,
+    /// Label of the update action, e.g. `检查更新` or `下载并更新 v0.2.0`.
+    pub update_label: &'a str,
     pub status: &'a str,
     pub status_tone: SettingsStatusTone,
     pub hovered: Option<SettingsControl>,
@@ -797,8 +813,25 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
     let hide_ui_top = autostart.bottom;
     let hide_ui = RectI::new(row_left, hide_ui_top, row_right, hide_ui_top + row_height);
 
+    let update_card_top = options_card.bottom + dip_px(12, dpi);
+    let update_card = RectI::new(
+        left,
+        update_card_top,
+        right,
+        update_card_top + dip_px(84, dpi),
+    );
+    let update_top = update_card.top + dip_px(6, dpi);
+    let update = RectI::new(row_left, update_top, row_right, update_top + row_height);
+    let auto_update_top = update.bottom;
+    let auto_update = RectI::new(
+        row_left,
+        auto_update_top,
+        row_right,
+        auto_update_top + row_height,
+    );
+
     let footer_top = footer_top(height, dpi);
-    let status_top = options_card.bottom + dip_px(12, dpi);
+    let status_top = update_card.bottom + dip_px(12, dpi);
     let status_card = RectI::new(
         left,
         status_top,
@@ -810,9 +843,12 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
     SettingsLayout {
         autostart,
         hide_ui,
+        update,
+        auto_update,
         cancel,
         save,
         options_card,
+        update_card,
         status_card,
     }
 }
@@ -1211,6 +1247,12 @@ fn single_left_vcenter() -> DRAW_TEXT_FORMAT {
 
 fn single_left_vcenter_ellipsis() -> DRAW_TEXT_FORMAT {
     DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_END_ELLIPSIS.0)
+}
+
+fn single_right_vcenter_ellipsis() -> DRAW_TEXT_FORMAT {
+    DRAW_TEXT_FORMAT(
+        DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_END_ELLIPSIS.0,
+    )
 }
 
 fn single_center_vcenter() -> DRAW_TEXT_FORMAT {
@@ -1692,6 +1734,74 @@ fn draw_option_row(
         col!(text_primary),
         single_left_vcenter_ellipsis(),
     )
+}
+
+/// Row whose right side carries an accent-colored action label (e.g. 检查更新
+/// / 下载并更新 vX.Y.Z) instead of a checkbox (interaction spec 3.8).
+#[allow(clippy::too_many_arguments)]
+fn draw_action_row(
+    dc: HDC,
+    row: RectI,
+    unit: f32,
+    title: &str,
+    action: &str,
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+    fonts: &Fonts,
+) -> Result<(), WinError> {
+    if row.is_empty() {
+        return Ok(());
+    }
+    let left = ss(row.left);
+    let top = ss(row.top);
+    let right = ss(row.right);
+    let bottom = ss(row.bottom);
+    let radius = 8.0 * unit;
+    if pressed || hovered {
+        fill_round_rect_ss(
+            dc,
+            left,
+            top,
+            right,
+            bottom,
+            radius,
+            if pressed {
+                col!(row_pressed_bg)
+            } else {
+                col!(row_hover_bg)
+            },
+        )?;
+    }
+    if focused {
+        draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
+    }
+    let text_left = left + (10.0 * unit).round() as i32;
+    let text_right = right - (10.0 * unit).round() as i32;
+    let mid = text_left + (text_right - text_left) / 2;
+    draw_text_ss(
+        dc,
+        title,
+        text_left,
+        top,
+        mid,
+        bottom,
+        &fonts.label,
+        col!(text_primary),
+        single_left_vcenter_ellipsis(),
+    )?;
+    draw_text_ss(
+        dc,
+        action,
+        mid,
+        top,
+        text_right,
+        bottom,
+        &fonts.label,
+        col!(accent),
+        single_right_vcenter_ellipsis(),
+    )?;
+    Ok(())
 }
 
 fn draw_tab_bar(
@@ -2230,6 +2340,52 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         &fonts,
     )?;
 
+    // Update card (ADR-0024)
+    draw_card(
+        dc,
+        layout.update_card,
+        12.0,
+        unit,
+        col!(card_bg),
+        col!(card_border),
+    )?;
+    let update_hovered = surface.hovered == Some(SettingsControl::Update);
+    let update_pressed = surface.pressed == Some(SettingsControl::Update) && update_hovered;
+    draw_action_row(
+        dc,
+        layout.update,
+        unit,
+        surface.update_title,
+        surface.update_label,
+        update_hovered,
+        update_pressed,
+        surface.focused == Some(SettingsControl::Update),
+        &fonts,
+    )?;
+    let divider_y = ss(layout.update.bottom);
+    fill_rect_ss(
+        dc,
+        ss(layout.update_card.left + dip_px(14, dpi)),
+        divider_y,
+        ss(layout.update_card.right - dip_px(14, dpi)),
+        divider_y + (1.0 * unit).round().max(1.0) as i32,
+        col!(divider),
+    )?;
+    let auto_update_hovered = surface.hovered == Some(SettingsControl::AutoUpdate);
+    let auto_update_pressed =
+        surface.pressed == Some(SettingsControl::AutoUpdate) && auto_update_hovered;
+    draw_option_row(
+        dc,
+        layout.auto_update,
+        unit,
+        "启动时检查更新",
+        surface.auto_update,
+        auto_update_hovered,
+        auto_update_pressed,
+        surface.focused == Some(SettingsControl::AutoUpdate),
+        &fonts,
+    )?;
+
     draw_status_card(
         dc,
         layout.status_card,
@@ -2396,8 +2552,8 @@ mod tests {
         assert_eq!(layout.pin_hotkey.right, 480);
         assert_eq!(layout.pin_hotkey.top, 126);
         assert_eq!(layout.pin_hotkey.bottom, 170);
-        assert_eq!(layout.save.top, 250);
-        assert_eq!(layout.save.bottom, 284);
+        assert_eq!(layout.save.top, 346);
+        assert_eq!(layout.save.bottom, 380);
         assert_eq!(layout.status_card.top, 186);
         assert_eq!(layout.status_card.bottom, 238);
         assert!(layout.hotkey.left > layout.hotkey_card.left);
@@ -2440,10 +2596,12 @@ mod tests {
         assert_eq!(layout.autostart.bottom, 116);
         assert_eq!(layout.hide_ui.top, 116);
         assert_eq!(layout.hide_ui.bottom, 152);
-        assert_eq!(layout.save.top, 250);
-        assert_eq!(layout.save.bottom, 284);
-        assert_eq!(layout.status_card.top, 170);
-        assert_eq!(layout.status_card.bottom, 222);
+        assert_eq!(layout.update.top, 176);
+        assert_eq!(layout.auto_update.bottom, 248);
+        assert_eq!(layout.save.top, 346);
+        assert_eq!(layout.save.bottom, 380);
+        assert_eq!(layout.status_card.top, 266);
+        assert_eq!(layout.status_card.bottom, 318);
         for control in SettingsControl::TAB_ORDER {
             let rect = layout.rect(control);
             assert!(rect.width() > 0 && rect.height() > 0);
@@ -2624,7 +2782,7 @@ mod tests {
     #[test]
     fn renders_opaque_main_hotkey_and_settings_frames() {
         let main = render_main_window(&sample_main_surface()).expect("render main");
-        assert_eq!((main.width(), main.height()), (520, 300));
+        assert_eq!((main.width(), main.height()), (520, 396));
         let top_left = &main.data()[0..4];
         assert_eq!(top_left[3], 255);
         assert!(top_left[2] > 240 && top_left[1] > 240 && top_left[0] > 240);
@@ -2652,10 +2810,10 @@ mod tests {
             focused: Some(HotkeyControl::Hotkey),
         };
         let hotkey = render_hotkey_window(&hotkey_surface).expect("render hotkey");
-        assert_eq!((hotkey.width(), hotkey.height()), (520, 300));
+        assert_eq!((hotkey.width(), hotkey.height()), (520, 396));
         assert_eq!(hotkey.data()[3], 255);
         assert_active_tab_accent(&hotkey, tabs.hotkey);
-        assert_accent_at(&hotkey, hotkey_layout(520, 300, 96).save);
+        assert_accent_at(&hotkey, hotkey_layout(520, 396, 96).save);
 
         let settings_surface = SettingsWindowSurface {
             width: SETTINGS_CLIENT_WIDTH_DIP as u32,
@@ -2665,6 +2823,9 @@ mod tests {
             header: sample_header(MainTab::Settings),
             autostart: true,
             hide_ui: false,
+            auto_update: false,
+            update_title: "当前版本 0.1.0",
+            update_label: "检查更新",
             status: "无法注册截图热键：冲突。请重新输入，或按 Esc 取消。",
             status_tone: SettingsStatusTone::Warning,
             hovered: Some(SettingsControl::Save),
@@ -2672,10 +2833,10 @@ mod tests {
             focused: Some(SettingsControl::Autostart),
         };
         let settings = render_settings_window(&settings_surface).expect("render settings");
-        assert_eq!((settings.width(), settings.height()), (520, 300));
+        assert_eq!((settings.width(), settings.height()), (520, 396));
         assert_eq!(settings.data()[3], 255);
         assert_active_tab_accent(&settings, tabs.settings);
-        assert_accent_at(&settings, settings_layout(520, 300, 96).save);
+        assert_accent_at(&settings, settings_layout(520, 396, 96).save);
     }
 
     #[test]
@@ -2683,13 +2844,13 @@ mod tests {
         let mut surface = sample_main_surface();
         surface.theme = Theme::Dark;
         let dark = render_main_window(&surface).expect("render dark main");
-        assert_eq!((dark.width(), dark.height()), (520, 300));
+        assert_eq!((dark.width(), dark.height()), (520, 396));
         let top_left = &dark.data()[0..4];
         assert_eq!(top_left[3], 255);
         assert!(top_left[0] < 60 && top_left[1] < 60 && top_left[2] < 60);
         let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
         assert_active_tab_accent(&dark, tabs.home);
-        assert_accent_at(&dark, main_layout(520, 300, 96).start);
+        assert_accent_at(&dark, main_layout(520, 396, 96).start);
 
         let light_surface = sample_main_surface();
         let light = render_main_window(&light_surface).expect("render light main");

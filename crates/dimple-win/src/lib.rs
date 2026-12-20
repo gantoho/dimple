@@ -22,6 +22,7 @@ pub mod text_input;
 pub mod theme;
 pub mod toolbar;
 pub mod tray;
+pub mod update;
 pub mod util;
 pub mod window;
 pub mod window_regions;

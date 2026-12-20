@@ -30,7 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW, GetShellWindow,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HTCLIENT, IDC_ARROW,
+    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HTCLIENT, IDC_ARROW,
     IDI_APPLICATION, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, LoadIconW, MSG,
     PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_MINIMIZE,
     SHOW_WINDOW_CMD, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
@@ -130,6 +130,25 @@ pub enum CursorShape {
     SizeNesw,
     SizeNs,
     SizeWe,
+}
+
+/// Returns the raw handle of the foreground window (0 when unavailable).
+pub fn foreground_window_raw() -> isize {
+    // SAFETY: Side-effect-free query; the handle is only compared by value.
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// Returns the raw owner handle of the window behind `raw` (0 when none).
+pub fn window_owner_raw(raw: isize) -> isize {
+    // SAFETY: Side-effect-free query on a handle value.
+    unsafe {
+        GetWindow(
+            HWND(raw as *mut core::ffi::c_void),
+            windows::Win32::UI::WindowsAndMessaging::GW_OWNER,
+        )
+        .map(|owner| owner.0 as isize)
+        .unwrap_or(0)
+    }
 }
 
 thread_local! {

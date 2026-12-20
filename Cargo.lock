@@ -54,6 +54,8 @@ name = "dimple-win"
 version = "0.1.0"
 dependencies = [
  "dimple-core",
+ "serde",
+ "serde_json",
  "thiserror",
  "windows",
 ]
