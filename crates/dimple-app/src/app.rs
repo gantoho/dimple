@@ -4941,6 +4941,21 @@ impl App {
         self.update_busy = false;
         match outcome {
             UpdateOutcome::Check(result) => match result {
+                Ok(Some(release))
+                    if self
+                        .context
+                        .config
+                        .updated_to
+                        .as_deref()
+                        .is_some_and(|tag| tag.trim_start_matches('v') == release.version) =>
+                {
+                    // Already installed through self-update; never offer the
+                    // same tag again even if embedded versions lag behind.
+                    self.update_available = None;
+                    if self.settings.is_some() {
+                        self.set_settings_status("已是最新版本。");
+                    }
+                }
                 Ok(Some(release)) => {
                     let message =
                         format!("发现新版本 v{}；点击“下载并更新”升级。", release.version);
@@ -4956,6 +4971,7 @@ impl App {
                     }
                 }
                 Err(error) => {
+                    log::warn!("update check failed: {error}");
                     if self.settings.is_some() {
                         self.set_settings_status(&format!("检查更新失败：{error}。"));
                     }
@@ -4963,6 +4979,12 @@ impl App {
             },
             UpdateOutcome::Download(result) => match result {
                 Ok((zip, sha)) => {
+                    // Record the installed tag before restarting so the same
+                    // release is never offered twice (ADR-0024).
+                    if let Some(release) = self.update_available.as_ref() {
+                        self.context.config.updated_to = Some(release.version.clone());
+                        let _ = self.context.config.save(&self.context.paths.settings_file);
+                    }
                     let exe = match update::current_exe_path() {
                         Ok(exe) => exe,
                         Err(error) => {
@@ -4972,6 +4994,7 @@ impl App {
                     };
                     if let Err(error) = update::spawn_updater(std::process::id(), &zip, &sha, &exe)
                     {
+                        log::warn!("update install failed: {error}");
                         self.set_settings_status(&format!("更新失败：{error}。"));
                         return;
                     }
@@ -4982,6 +5005,7 @@ impl App {
                     self.request_exit();
                 }
                 Err(error) => {
+                    log::warn!("update download failed: {error}");
                     if self.settings.is_some() {
                         self.set_settings_status(&format!("下载更新失败：{error}。"));
                     }
