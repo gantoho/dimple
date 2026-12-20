@@ -45,6 +45,9 @@ pub struct AppConfig {
     /// composition so the frozen frame never contains Dimple itself (ADR-0003).
     /// When false the window stays visible and may appear in the screenshot.
     pub hide_ui_on_capture: bool,
+    /// Silently check GitHub Releases at startup and report only in the
+    /// settings page when a newer version exists (ADR-0024). Off by default.
+    pub check_updates_on_start: bool,
 }
 
 impl Default for AppConfig {
@@ -54,6 +57,7 @@ impl Default for AppConfig {
             hotkeys: HotkeyConfig::default(),
             autostart: false,
             hide_ui_on_capture: true,
+            check_updates_on_start: false,
         }
     }
 }

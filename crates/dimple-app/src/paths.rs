@@ -27,3 +27,8 @@ impl AppPaths {
         })
     }
 }
+
+/// Cache directory for downloaded update packages (ADR-0024).
+pub fn update_cache_dir() -> Result<PathBuf, StartupError> {
+    Ok(dimple_data_dir()?.join("update"))
+}

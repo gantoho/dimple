@@ -47,10 +47,11 @@ use dimple_win::toolbar::{
     ToolbarPanelItem, ToolbarSlider, ToolbarSurface, hsv_to_argb, render_toolbar,
 };
 use dimple_win::tray::{self, TrayEvent, TrayIcon, TrayMenuChoice};
+use dimple_win::update::{self, ReleaseInfo};
 use dimple_win::window::{
     CursorShape, KeyModifiers, Window, WindowConfig, WindowEvent, WindowEventKind, WindowHandle,
-    WindowKind, discard_pending_events, offscreen_helper_bounds, outer_size_for_client,
-    request_quit, run_message_loop, set_cursor_shape,
+    WindowKind, discard_pending_events, foreground_window_raw, offscreen_helper_bounds,
+    outer_size_for_client, request_quit, run_message_loop, set_cursor_shape, window_owner_raw,
 };
 use dimple_win::window_regions::{WindowRegion, WindowRegionKind, top_level_window_regions};
 
@@ -85,6 +86,7 @@ const VK_Y: u32 = 0x59;
 const APP_MESSAGE_BASE: u32 = 0x8000;
 const MSG_CAPTURE_READY: u32 = APP_MESSAGE_BASE + 10;
 const MSG_COPY_READY: u32 = APP_MESSAGE_BASE + 11;
+const MSG_UPDATE_READY: u32 = APP_MESSAGE_BASE + 16;
 const MSG_SAVE_READY: u32 = APP_MESSAGE_BASE + 12;
 const MSG_PIN_CLIPBOARD_READY: u32 = APP_MESSAGE_BASE + 13;
 const MSG_PIN_COPY_READY: u32 = APP_MESSAGE_BASE + 14;
@@ -484,6 +486,12 @@ struct CopyPayload {
 
 type CopyResult = Result<CopyPayload, String>;
 
+/// Result of one background update task (ADR-0024).
+enum UpdateOutcome {
+    Check(Result<Option<ReleaseInfo>, String>),
+    Download(Result<(std::path::PathBuf, std::path::PathBuf), String>),
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PinDrag {
     cursor_origin: PointI,
@@ -584,6 +592,9 @@ struct CaptureState {
 struct SettingsUi {
     autostart: bool,
     hide_ui: bool,
+    auto_update: bool,
+    update_title: String,
+    update_label: String,
     status: String,
     status_tone: SettingsStatusTone,
     recording: bool,
@@ -620,6 +631,10 @@ struct App {
     restore_main: bool,
     pending_capture: Option<Receiver<CaptureResult>>,
     pending_copy: Option<Receiver<CopyResult>>,
+    pending_update: Option<Receiver<UpdateOutcome>>,
+    /// A newer published release found by the update check (ADR-0024).
+    update_available: Option<ReleaseInfo>,
+    update_busy: bool,
     pending_save: Option<SavingState>,
     pending_pin_clipboard: Option<Receiver<Result<Bitmap, String>>>,
     pending_pin_copy: Option<PinCopyState>,
@@ -692,6 +707,9 @@ impl App {
             restore_main: false,
             pending_capture: None,
             pending_copy: None,
+            pending_update: None,
+            update_available: None,
+            update_busy: false,
             pending_save: None,
             pending_pin_clipboard: None,
             pending_pin_copy: None,
@@ -885,6 +903,11 @@ impl App {
             "Dimple {} interactive shell ready",
             env!("CARGO_PKG_VERSION")
         );
+        // Optional silent update check (ADR-0024): only records the result for
+        // the settings page; never downloads or prompts.
+        if self.context.config.check_updates_on_start {
+            self.check_update_now(true);
+        }
         Ok(())
     }
 
@@ -1388,6 +1411,9 @@ impl App {
                     header,
                     autostart: settings.autostart,
                     hide_ui: settings.hide_ui,
+                    auto_update: settings.auto_update,
+                    update_title: &settings.update_title,
+                    update_label: &settings.update_label,
                     status: &settings.status,
                     status_tone: settings.status_tone,
                     hovered: setting_control_of(self.main_hovered),
@@ -1418,6 +1444,10 @@ impl App {
         }
         if message == MSG_COPY_READY {
             self.on_copy_ready();
+            return;
+        }
+        if message == MSG_UPDATE_READY {
+            self.on_update_ready();
             return;
         }
         if message == MSG_SAVE_READY {
@@ -1913,11 +1943,9 @@ impl App {
             WindowEventKind::MouseUp { x, y, modifiers } if self.phase == Phase::Editing => {
                 self.on_editing_pointer_up(index, PointI::new(x, y), modifiers.shift);
             }
-            WindowEventKind::MouseRightUp { .. }
-                if self.phase == Phase::Editing && self.text_edit.is_some() =>
-            {
-                self.cancel_text_edit();
-            }
+            WindowEventKind::Activated { active: false } => self.on_session_deactivated(),
+            WindowEventKind::DisplayChanged => self.on_session_display_changed(),
+            WindowEventKind::MouseRightUp { .. } => self.on_right_click(),
             WindowEventKind::KeyDown {
                 virtual_key,
                 modifiers,
@@ -2284,6 +2312,105 @@ impl App {
             self.show_toolbar();
         }
         changed
+    }
+
+    /// Right-click cancels any in-progress gesture and nothing else: no
+    /// menus, and no effect when idle (interaction spec 3.6). Text input has
+    /// its own right-button semantics (move / abandon) on its control.
+    fn on_right_click(&mut self) {
+        if self.phase == Phase::Editing && self.text_edit.is_some() {
+            self.cancel_text_edit();
+            return;
+        }
+        match self.phase {
+            Phase::Selecting
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.anchor.is_some()) =>
+            {
+                self.cancel_selection_gesture();
+            }
+            Phase::Editing
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.adjust.is_some()) =>
+            {
+                self.cancel_selection_adjust();
+            }
+            Phase::Editing
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.annotation_adjust.is_some()) =>
+            {
+                self.cancel_annotation_adjust();
+            }
+            Phase::Editing
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.shape_anchor.is_some()) =>
+            {
+                self.cancel_shape_gesture();
+            }
+            _ => {}
+        }
+    }
+
+    /// Focus moved away from a session window: the session is cancelled
+    /// unless the focus landed on another session window (interaction spec
+    /// 3.1). It is released silently — nothing is written to the clipboard
+    /// or disk.
+    fn on_session_deactivated(&mut self) {
+        if !matches!(self.phase, Phase::Selecting | Phase::Editing) {
+            return;
+        }
+        // While the text input is open, its input-method windows may take
+        // focus; the edit lifecycle (commit/cancel) governs it instead.
+        if self.text_edit.is_some() {
+            return;
+        }
+        if self.session_window_focused() {
+            return;
+        }
+        log::info!("session cancelled: focus moved to another window");
+        self.finish_capture("已取消截图。");
+    }
+
+    /// Monitor topology changed during a session: the frozen frames no longer
+    /// match the desktop, so the session is cancelled silently (interaction
+    /// spec 3.6). Copy/save tasks already derived from the frozen frames are
+    /// left to finish on their own.
+    fn on_session_display_changed(&mut self) {
+        if !matches!(self.phase, Phase::Selecting | Phase::Editing) {
+            return;
+        }
+        log::info!("session cancelled: display configuration changed");
+        self.finish_capture("已取消截图。");
+    }
+
+    /// Whether the foreground window belongs to the session: an overlay, the
+    /// toolbar, the text input, or a dialog owned by one of them.
+    fn session_window_focused(&self) -> bool {
+        let Some(capture) = self.capture.as_ref() else {
+            return true;
+        };
+        let mut roots: Vec<isize> = capture
+            .slots
+            .iter()
+            .map(|slot| slot.handle.raw_handle())
+            .collect();
+        if let Some(toolbar) = capture.toolbar.as_ref() {
+            roots.push(toolbar.handle.raw_handle());
+        }
+        if let Some(edit) = self.text_edit.as_ref() {
+            roots.push(edit.input.raw_hwnd());
+        }
+        let foreground = foreground_window_raw();
+        let owner = window_owner_raw(foreground);
+        roots.contains(&foreground) || roots.contains(&owner)
     }
 
     fn cancel_selection_gesture(&mut self) {
@@ -3234,7 +3361,11 @@ impl App {
         }
 
         match event.kind {
-            WindowEventKind::Paint | WindowEventKind::Activated { .. } => {}
+            WindowEventKind::Paint => {}
+            WindowEventKind::Activated { active: false } => self.on_session_deactivated(),
+            WindowEventKind::Activated { .. } => {}
+            WindowEventKind::DisplayChanged => self.on_session_display_changed(),
+            WindowEventKind::MouseRightUp { .. } => self.on_right_click(),
             WindowEventKind::KeyDown {
                 virtual_key,
                 modifiers,
@@ -4700,6 +4831,9 @@ impl App {
         SettingsUi {
             autostart: self.context.config.autostart,
             hide_ui: self.context.config.hide_ui_on_capture,
+            auto_update: self.context.config.check_updates_on_start,
+            update_title: format!("当前版本 {}", update::current_version()),
+            update_label: self.update_action_label(),
             status: String::new(),
             status_tone: SettingsStatusTone::Info,
             recording: false,
@@ -4709,6 +4843,156 @@ impl App {
             recording_restore_capture: false,
             recording_restore_pin: false,
         }
+    }
+
+    /// Label of the update action row: busy state, the download action for a
+    /// discovered release, or the plain check action (interaction spec 3.8).
+    fn update_action_label(&self) -> String {
+        if self.update_busy {
+            return "检查中…".to_owned();
+        }
+        match self.update_available.as_ref() {
+            Some(release) => format!("下载并更新 v{}", release.version),
+            None => "检查更新".to_owned(),
+        }
+    }
+
+    /// Update action row: check for updates, or download and install the
+    /// release already found (ADR-0024).
+    fn on_update_action(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        if self.update_available.is_some() {
+            self.download_update();
+        } else {
+            self.check_update_now(false);
+        }
+    }
+
+    /// Runs the release check on a worker thread so the UI never blocks on
+    /// the network. `quiet` only records the result for the settings page.
+    fn check_update_now(&mut self, quiet: bool) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        let (sender, receiver) = mpsc::channel();
+        self.pending_update = Some(receiver);
+        let current = update::current_version().to_owned();
+        let main_handle = self.main_handle;
+        std::thread::spawn(move || {
+            let outcome = UpdateOutcome::Check(
+                update::check_for_update(&current).map_err(|error| error.to_string()),
+            );
+            let _ = sender.send(outcome);
+            if let Some(handle) = main_handle {
+                let _ = handle.post_app_message(MSG_UPDATE_READY, 0, 0);
+            }
+        });
+        if !quiet {
+            if let Some(settings) = self.settings.as_mut() {
+                settings.update_label = "检查中…".to_owned();
+            }
+            self.invalidate_main();
+        }
+    }
+
+    /// Downloads the release assets on a worker thread (ADR-0024).
+    fn download_update(&mut self) {
+        let Some(release) = self.update_available.clone() else {
+            return;
+        };
+        self.update_busy = true;
+        if let Some(settings) = self.settings.as_mut() {
+            settings.update_label = "下载中…".to_owned();
+            settings.status = "正在下载新版本…".to_owned();
+            settings.status_tone = SettingsStatusTone::Info;
+        }
+        self.invalidate_main();
+        let (sender, receiver) = mpsc::channel();
+        self.pending_update = Some(receiver);
+        let main_handle = self.main_handle;
+        std::thread::spawn(move || {
+            let outcome = UpdateOutcome::Download((|| {
+                let dir = crate::paths::update_cache_dir().map_err(|error| error.to_string())?;
+                std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+                let zip = dir.join(format!("dimple-{}-windows-x64.zip", release.version));
+                let sha = dir.join(format!("dimple-{}-windows-x64.zip.sha256", release.version));
+                update::download(&release.zip_url, &zip).map_err(|error| error.to_string())?;
+                update::download(&release.sha256_url, &sha).map_err(|error| error.to_string())?;
+                Ok((zip, sha))
+            })());
+            let _ = sender.send(outcome);
+            if let Some(handle) = main_handle {
+                let _ = handle.post_app_message(MSG_UPDATE_READY, 0, 0);
+            }
+        });
+    }
+
+    /// Consumes the finished update task and advances the flow (ADR-0024).
+    fn on_update_ready(&mut self) {
+        let Some(receiver) = self.pending_update.take() else {
+            return;
+        };
+        let Ok(outcome) = receiver.try_recv() else {
+            return;
+        };
+        self.update_busy = false;
+        match outcome {
+            UpdateOutcome::Check(result) => match result {
+                Ok(Some(release)) => {
+                    let message =
+                        format!("发现新版本 v{}；点击“下载并更新”升级。", release.version);
+                    self.update_available = Some(release);
+                    if self.settings.is_some() {
+                        self.set_settings_status(&message);
+                    }
+                }
+                Ok(None) => {
+                    self.update_available = None;
+                    if self.settings.is_some() {
+                        self.set_settings_status("已是最新版本。");
+                    }
+                }
+                Err(error) => {
+                    if self.settings.is_some() {
+                        self.set_settings_status(&format!("检查更新失败：{error}。"));
+                    }
+                }
+            },
+            UpdateOutcome::Download(result) => match result {
+                Ok((zip, sha)) => {
+                    let exe = match update::current_exe_path() {
+                        Ok(exe) => exe,
+                        Err(error) => {
+                            self.set_settings_status(&format!("更新失败：{error}。"));
+                            return;
+                        }
+                    };
+                    if let Err(error) = update::spawn_updater(std::process::id(), &zip, &sha, &exe)
+                    {
+                        self.set_settings_status(&format!("更新失败：{error}。"));
+                        return;
+                    }
+                    if self.settings.is_some() {
+                        self.set_settings_status("更新已就绪，正在重启…");
+                    }
+                    self.invalidate_main();
+                    self.request_exit();
+                }
+                Err(error) => {
+                    if self.settings.is_some() {
+                        self.set_settings_status(&format!("下载更新失败：{error}。"));
+                    }
+                }
+            },
+        }
+        let label = self.update_action_label();
+        if let Some(settings) = self.settings.as_mut() {
+            settings.update_label = label;
+        }
+        self.invalidate_main();
     }
 
     fn invoke_hotkey_control(&mut self, control: HotkeyControl) {
@@ -4731,6 +5015,13 @@ impl App {
             SettingsControl::HideUi => {
                 if let Some(settings) = self.settings.as_mut() {
                     settings.hide_ui = !settings.hide_ui;
+                }
+                self.invalidate_main();
+            }
+            SettingsControl::Update => self.on_update_action(),
+            SettingsControl::AutoUpdate => {
+                if let Some(settings) = self.settings.as_mut() {
+                    settings.auto_update = !settings.auto_update;
                 }
                 self.invalidate_main();
             }
@@ -4992,6 +5283,9 @@ impl App {
         new_config.hotkeys.pin_clipboard = candidate_pin.map(|binding| binding.to_string());
         new_config.autostart = autostart_target;
         new_config.hide_ui_on_capture = hide_ui_target;
+        if let Some(settings) = self.settings.as_ref() {
+            new_config.check_updates_on_start = settings.auto_update;
+        }
         if let Err(error) = new_config.save(&self.context.paths.settings_file) {
             let autostart_rollback = exe
                 .as_ref()
