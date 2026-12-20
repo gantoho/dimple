@@ -1,0 +1,75 @@
+name: Release
+
+# Manually trigger from the GitHub Actions tab ("Run workflow") to build and
+# publish a release, or push a v* tag. The release ships the single-file exe
+# zip plus its SHA256, with docs/RELEASE_NOTES.md as the release body.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+      prerelease:
+        description: "Mark as pre-release"
+        type: boolean
+        default: false
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          rustup show
+          rustup component add rustfmt clippy
+
+      - name: Build
+        run: cargo build --release -p dimple-app
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          $version = $tag.TrimStart('v')
+          $dist = 'target\dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $stage = Join-Path $dist 'stage'
+          Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'target\release\dimple.exe' (Join-Path $stage 'dimple.exe') -Force
+          Copy-Item 'README.md' (Join-Path $stage 'README.md') -Force
+          $zip = Join-Path $dist "dimple-$version-windows-x64.zip"
+          Remove-Item $zip -Force -ErrorAction SilentlyContinue
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+          Remove-Item $stage -Recurse -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path ($zip + '.sha256') -Value ("$hash  dimple-$version-windows-x64.zip") -Encoding ascii
+          # Sanity check: the archive must contain the exe.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Join-Path (Get-Location) $zip))
+          $names = $archive.Entries | ForEach-Object { $_.FullName }
+          $archive.Dispose()
+          if ($names -notcontains 'dimple.exe') { throw "archive missing dimple.exe (entries: $($names -join ', '))" }
+          Write-Output ("packaged " + $zip + " sha256 " + $hash)
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: Dimple ${{ github.event.inputs.tag || github.ref_name }}
+          body_path: docs/RELEASE_NOTES.md
+          prerelease: ${{ github.event.inputs.prerelease == 'true' }}
+          files: |
+            target/dist/dimple-*-windows-x64.zip
+            target/dist/dimple-*-windows-x64.zip.sha256
