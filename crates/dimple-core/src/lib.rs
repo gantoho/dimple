@@ -1,6 +1,7 @@
 //! Platform-independent models and image primitives for Dimple.
 
 pub mod annotation;
+pub mod document;
 pub mod error;
 pub mod geometry;
 pub mod image;

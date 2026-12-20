@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use dimple_core::{
     Annotation, AnnotationShape, AnnotationStyle, Bitmap, PointI, RectI, SizeU, TextExtent,
-    sample_mosaic_blocks,
+    document::Document, sample_mosaic_blocks,
 };
 use dimple_render::{
     GpuContext, OverlayRenderer, OverlayScene, decode_dib, decode_png_scaled, encode_png,
@@ -216,9 +216,7 @@ struct AdjustGesture {
     kind: AdjustKind,
     anchor: PointI,
     start_rect: RectI,
-    start_annotations: Vec<Annotation>,
-    start_undo: Vec<AnnotationEdit>,
-    start_redo: Vec<AnnotationEdit>,
+    start_document: Document,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,39 +240,6 @@ struct AnnotationAdjustGesture {
     start_annotation: Annotation,
     started: bool,
     mosaic_source: Option<Bitmap>,
-}
-
-/// One reversible annotation command. Indices refer to the annotation list at
-/// the moment the command is applied; LIFO undo/redo keeps them valid.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum AnnotationEdit {
-    Add {
-        index: usize,
-        annotation: Annotation,
-    },
-    Delete {
-        index: usize,
-        annotation: Annotation,
-    },
-    Replace {
-        index: usize,
-        before: Annotation,
-        after: Annotation,
-    },
-}
-
-impl AnnotationEdit {
-    fn translate(&mut self, dx: i32, dy: i32) {
-        match self {
-            AnnotationEdit::Add { annotation, .. } | AnnotationEdit::Delete { annotation, .. } => {
-                annotation.translate(dx, dy)
-            }
-            AnnotationEdit::Replace { before, after, .. } => {
-                before.translate(dx, dy);
-                after.translate(dx, dy);
-            }
-        }
-    }
 }
 
 struct StyleEditOrigin {
@@ -575,9 +540,7 @@ struct CaptureState {
     cursor: Option<PointI>,
     cursor_monitor: Option<usize>,
     hint: String,
-    annotations: Vec<Annotation>,
-    undo_edits: Vec<AnnotationEdit>,
-    redo_edits: Vec<AnnotationEdit>,
+    document: Document,
     selected_annotation: Option<usize>,
     annotation_adjust: Option<AnnotationAdjustGesture>,
     style_edit_origin: Option<StyleEditOrigin>,
@@ -1728,9 +1691,7 @@ impl App {
             cursor_monitor: None,
             drag_threshold: mouse_drag_threshold(),
             hint: DEFAULT_OVERLAY_HINT.to_owned(),
-            annotations: Vec::new(),
-            undo_edits: Vec::new(),
-            redo_edits: Vec::new(),
+            document: Document::default(),
             selected_annotation: None,
             annotation_adjust: None,
             style_edit_origin: None,
@@ -1799,7 +1760,7 @@ impl App {
         // handles are drawn while it is open.
         let selected_annotation = capture
             .selected_annotation
-            .and_then(|index| capture.annotations.get(index));
+            .and_then(|index| capture.document.items.get(index));
         let (handles, selected_outline): (Vec<RectI>, Option<RectI>) =
             if editing && !text_editing && capture.active_monitor == Some(index) {
                 match selection {
@@ -1829,14 +1790,15 @@ impl App {
             .text_edit
             .as_ref()
             .and_then(|edit| edit.edit_index)
-            .filter(|hidden| *hidden < capture.annotations.len());
+            .filter(|hidden| *hidden < capture.document.items.len());
         let owned_annotations: Vec<Annotation>;
         let annotations: &[Annotation] = match editing_hidden {
             Some(hidden) => {
                 // The primitive being re-edited is hidden while its text is
                 // shown by the native text input (display and input are one).
                 owned_annotations = capture
-                    .annotations
+                    .document
+                    .items
                     .iter()
                     .enumerate()
                     .filter(|(index, _)| *index != hidden)
@@ -1844,7 +1806,7 @@ impl App {
                     .collect();
                 &owned_annotations
             }
-            None => &capture.annotations,
+            None => &capture.document.items,
         };
         let draft = capture.draft.as_ref();
         // Pointer assist (crosshair + magnifier): shown while framing and
@@ -2457,9 +2419,7 @@ impl App {
                 return;
             };
             capture.selection = Some(adjust.start_rect);
-            capture.annotations = adjust.start_annotations;
-            capture.undo_edits = adjust.start_undo;
-            capture.redo_edits = adjust.start_redo;
+            capture.document = adjust.start_document;
             capture.hint = selection_hint(capture.selection);
             capture.active_monitor
         } else {
@@ -2476,7 +2436,7 @@ impl App {
             let Some(adjust) = capture.annotation_adjust.take() else {
                 return;
             };
-            if let Some(annotation) = capture.annotations.get_mut(adjust.index) {
+            if let Some(annotation) = capture.document.items.get_mut(adjust.index) {
                 *annotation = adjust.start_annotation;
             }
             capture.hint = editing_hint(capture.selection, true);
@@ -2513,11 +2473,10 @@ impl App {
         let Some(origin) = capture.style_edit_origin.take() else {
             return false;
         };
-        let Some(edit) = style_edit_from_origin(origin, &capture.annotations) else {
+        let Some(edit) = style_edit_from_origin(origin, &capture.document.items) else {
             return false;
         };
-        capture.undo_edits.push(edit);
-        capture.redo_edits.clear();
+        capture.document.record_replace(edit.0, edit.1, edit.2);
         true
     }
 
@@ -2551,7 +2510,7 @@ impl App {
         let Some(tool) = self
             .capture
             .as_ref()
-            .and_then(|capture| capture.annotations.get(index))
+            .and_then(|capture| capture.document.items.get(index))
             .and_then(|annotation| annotation_tool_for_shape(&annotation.shape))
         else {
             return false;
@@ -2566,7 +2525,7 @@ impl App {
             self.active_dpi(),
         );
         let changed = if let Some(capture) = self.capture.as_mut() {
-            let Some(annotation) = capture.annotations.get_mut(index) else {
+            let Some(annotation) = capture.document.items.get_mut(index) else {
                 return false;
             };
             if annotation.style == style {
@@ -2601,7 +2560,7 @@ impl App {
         let index = index.filter(|index| {
             self.capture
                 .as_ref()
-                .is_some_and(|capture| *index < capture.annotations.len())
+                .is_some_and(|capture| *index < capture.document.items.len())
         });
         if self
             .capture
@@ -2615,7 +2574,7 @@ impl App {
             .and_then(|index| {
                 self.capture
                     .as_ref()
-                    .and_then(|capture| capture.annotations.get(index))
+                    .and_then(|capture| capture.document.items.get(index))
             })
             .and_then(|annotation| {
                 annotation_tool_for_shape(&annotation.shape).map(|tool| (tool, annotation.style))
@@ -2654,17 +2613,13 @@ impl App {
             let Some(index) = capture.selected_annotation else {
                 return;
             };
-            if index >= capture.annotations.len() {
+            if index >= capture.document.items.len() {
                 capture.selected_annotation = None;
                 capture.style_edit_origin = None;
                 capture.hint = selection_hint(capture.selection);
                 capture.active_monitor
             } else {
-                let annotation = capture.annotations.remove(index);
-                capture
-                    .undo_edits
-                    .push(AnnotationEdit::Delete { index, annotation });
-                capture.redo_edits.clear();
+                capture.document.remove(index);
                 capture.selected_annotation = None;
                 capture.style_edit_origin = None;
                 capture.hint = selection_hint(capture.selection);
@@ -2814,9 +2769,7 @@ impl App {
                         kind: AdjustKind::Resize(handle),
                         anchor: point,
                         start_rect: selection,
-                        start_annotations: capture.annotations.clone(),
-                        start_undo: capture.undo_edits.clone(),
-                        start_redo: capture.redo_edits.clone(),
+                        start_document: capture.document.clone(),
                     });
                 }
                 self.invalidate_capture_monitor(index);
@@ -2834,7 +2787,7 @@ impl App {
                 let handle = self
                     .capture
                     .as_ref()
-                    .and_then(|capture| capture.annotations.get(selected_index))
+                    .and_then(|capture| capture.document.items.get(selected_index))
                     .and_then(|annotation| {
                         hit_test_annotation_handle(annotation, local, selection_handle_size(dpi))
                     });
@@ -2851,7 +2804,7 @@ impl App {
             let hit_index = self
                 .capture
                 .as_ref()
-                .and_then(|capture| hit_test_annotation(&capture.annotations, local, dpi));
+                .and_then(|capture| hit_test_annotation(&capture.document.items, local, dpi));
             if let Some(hit_index) = hit_index {
                 // Selection mode selects and moves text on drag like any other
                 // annotation; a double-click re-opens it for editing.
@@ -2878,9 +2831,7 @@ impl App {
                     kind: AdjustKind::Move,
                     anchor: point,
                     start_rect: selection,
-                    start_annotations: capture.annotations.clone(),
-                    start_undo: capture.undo_edits.clone(),
-                    start_redo: capture.redo_edits.clone(),
+                    start_document: capture.document.clone(),
                 });
             }
             self.invalidate_capture_monitor(index);
@@ -2920,11 +2871,11 @@ impl App {
                 if let Some(hit_index) = self
                     .capture
                     .as_ref()
-                    .and_then(|capture| hit_test_annotation(&capture.annotations, local, dpi))
+                    .and_then(|capture| hit_test_annotation(&capture.document.items, local, dpi))
                     .filter(|hit_index| {
                         self.capture
                             .as_ref()
-                            .and_then(|capture| capture.annotations.get(*hit_index))
+                            .and_then(|capture| capture.document.items.get(*hit_index))
                             .is_some_and(|annotation| {
                                 matches!(annotation.shape, AnnotationShape::Text { .. })
                             })
@@ -2988,11 +2939,12 @@ impl App {
             return;
         };
         let local = point.offset(-selection.left, -selection.top);
-        let Some(hit_index) = hit_test_annotation(&capture.annotations, local, dpi) else {
+        let Some(hit_index) = hit_test_annotation(&capture.document.items, local, dpi) else {
             return;
         };
         let is_text = capture
-            .annotations
+            .document
+            .items
             .get(hit_index)
             .is_some_and(|annotation| matches!(annotation.shape, AnnotationShape::Text { .. }));
         if !is_text {
@@ -3004,7 +2956,7 @@ impl App {
             .and_then(|capture| capture.annotation_adjust.take());
         if let Some(adjust) = restore {
             if let Some(capture) = self.capture.as_mut() {
-                if let Some(annotation) = capture.annotations.get_mut(adjust.index) {
+                if let Some(annotation) = capture.document.items.get_mut(adjust.index) {
                     *annotation = adjust.start_annotation;
                 }
                 capture.hint =
@@ -3025,7 +2977,7 @@ impl App {
         let is_mosaic = self
             .capture
             .as_ref()
-            .and_then(|capture| capture.annotations.get(annotation_index))
+            .and_then(|capture| capture.document.items.get(annotation_index))
             .is_some_and(|annotation| matches!(annotation.shape, AnnotationShape::Mosaic { .. }));
         let mosaic_source = if is_mosaic {
             match self.selection_image_excluding(annotation_index) {
@@ -3040,7 +2992,8 @@ impl App {
             None
         };
         let active = if let Some(capture) = self.capture.as_mut() {
-            let Some(start_annotation) = capture.annotations.get(annotation_index).cloned() else {
+            let Some(start_annotation) = capture.document.items.get(annotation_index).cloned()
+            else {
                 return;
             };
             capture.annotation_adjust = Some(AnnotationAdjustGesture {
@@ -3091,13 +3044,10 @@ impl App {
                     // origin. Recomputed only when the rectangle changes.
                     let dx = adjust.start_rect.left - rect.left;
                     let dy = adjust.start_rect.top - rect.top;
-                    let annotations = translated_annotations(&adjust.start_annotations, dx, dy);
-                    let undo = translated_edits(&adjust.start_undo, dx, dy);
-                    let redo = translated_edits(&adjust.start_redo, dx, dy);
+                    let mut document = adjust.start_document.clone();
+                    document.translate(dx, dy);
                     capture.selection = Some(rect);
-                    capture.annotations = annotations;
-                    capture.undo_edits = undo;
-                    capture.redo_edits = redo;
+                    capture.document = document;
                     capture.hint = selection_hint(capture.selection);
                     reposition_toolbar = true;
                 }
@@ -3111,7 +3061,7 @@ impl App {
                 let threshold = capture.drag_threshold;
                 let CaptureState {
                     annotation_adjust,
-                    annotations,
+                    document,
                     ..
                 } = capture;
                 let Some(adjust) = annotation_adjust.as_mut() else {
@@ -3129,7 +3079,7 @@ impl App {
                     adjust.canvas,
                     adjust.mosaic_source.as_ref(),
                 );
-                if let Some(annotation) = annotations.get_mut(adjust.index) {
+                if let Some(annotation) = document.items.get_mut(adjust.index) {
                     if *annotation != updated {
                         *annotation = updated;
                     }
@@ -3202,16 +3152,15 @@ impl App {
                         adjust.canvas,
                         adjust.mosaic_source.as_ref(),
                     );
-                    if let Some(annotation) = capture.annotations.get_mut(adjust.index) {
+                    if let Some(annotation) = capture.document.items.get_mut(adjust.index) {
                         let changed = updated != adjust.start_annotation;
                         *annotation = updated.clone();
                         if changed {
-                            capture.undo_edits.push(AnnotationEdit::Replace {
-                                index: adjust.index,
-                                before: adjust.start_annotation,
-                                after: updated,
-                            });
-                            capture.redo_edits.clear();
+                            capture.document.record_replace(
+                                adjust.index,
+                                adjust.start_annotation,
+                                updated,
+                            );
                             committed = true;
                         }
                     }
@@ -3251,13 +3200,7 @@ impl App {
                 capture.mosaic_source = None;
                 if drag_threshold_crossed(anchor, local, capture.drag_threshold) {
                     if let Some(draft) = capture.draft.take() {
-                        let index = capture.annotations.len();
-                        capture.annotations.push(draft.clone());
-                        capture.undo_edits.push(AnnotationEdit::Add {
-                            index,
-                            annotation: draft,
-                        });
-                        capture.redo_edits.clear();
+                        capture.document.commit(draft);
                         committed = true;
                     }
                 } else {
@@ -3283,15 +3226,9 @@ impl App {
             {
                 return;
             }
-            let Some(edit) = capture.undo_edits.pop() else {
-                return;
-            };
-            if !apply_annotation_edit(&mut capture.annotations, &edit, false) {
-                log::warn!("cannot undo annotation edit: stale index");
-                capture.undo_edits.push(edit);
+            if !capture.document.undo() {
                 return;
             }
-            capture.redo_edits.push(edit);
             capture.selected_annotation = None;
             capture.style_edit_origin = None;
             capture.hint = selection_hint(capture.selection);
@@ -3317,15 +3254,9 @@ impl App {
             {
                 return;
             }
-            let Some(edit) = capture.redo_edits.pop() else {
-                return;
-            };
-            if !apply_annotation_edit(&mut capture.annotations, &edit, true) {
-                log::warn!("cannot redo annotation edit: stale index");
-                capture.redo_edits.push(edit);
+            if !capture.document.redo() {
                 return;
             }
-            capture.undo_edits.push(edit);
             capture.selected_annotation = None;
             capture.style_edit_origin = None;
             capture.hint = selection_hint(capture.selection);
@@ -3767,7 +3698,8 @@ impl App {
             .map_err(|error| format!("无法截取选区：{error}"))?;
         if let Some(excluded) = excluded {
             let remaining: Vec<Annotation> = capture
-                .annotations
+                .document
+                .items
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| *index != excluded)
@@ -3779,10 +3711,10 @@ impl App {
             return rasterize_annotations(gpu, &base, &remaining)
                 .map_err(|error| format!("无法生成马赛克编辑源图：{error}"));
         }
-        if capture.annotations.is_empty() {
+        if capture.document.items.is_empty() {
             return Ok(base);
         }
-        rasterize_annotations(gpu, &base, &capture.annotations)
+        rasterize_annotations(gpu, &base, &capture.document.items)
             .map_err(|error| format!("无法生成最终图片：{error}"))
     }
 
@@ -3796,8 +3728,8 @@ impl App {
         let slot = capture.slots.get(active)?;
         let selection_screen = selection.offset(slot.bounds.left, slot.bounds.top);
         Some(build_toolbar_layout(
-            !capture.undo_edits.is_empty(),
-            !capture.redo_edits.is_empty(),
+            capture.document.can_undo(),
+            capture.document.can_redo(),
             capture.selected_annotation.is_some(),
             capture.style_panel,
             selection_screen,
@@ -4441,7 +4373,7 @@ impl App {
     /// caret where the user clicked.
     fn open_text_editor(&mut self, annotation_index: usize, click_local: Option<PointI>) {
         let Some((local, size, style, text)) = self.capture.as_ref().and_then(|capture| {
-            let annotation = capture.annotations.get(annotation_index)?;
+            let annotation = capture.document.items.get(annotation_index)?;
             match &annotation.shape {
                 AnnotationShape::Text {
                     position,
@@ -4563,31 +4495,20 @@ impl App {
         if let Some(capture) = self.capture.as_mut() {
             match info.edit_index {
                 Some(edit_index) => {
-                    if let Some(before) = capture
-                        .annotations
-                        .get(edit_index)
-                        .filter(|annotation| {
-                            matches!(annotation.shape, AnnotationShape::Text { .. })
-                        })
-                        .cloned()
-                    {
-                        capture.annotations[edit_index] = after.clone();
-                        capture.undo_edits.push(AnnotationEdit::Replace {
-                            index: edit_index,
-                            before,
-                            after,
-                        });
-                        capture.redo_edits.clear();
+                    let is_text =
+                        capture
+                            .document
+                            .items
+                            .get(edit_index)
+                            .is_some_and(|annotation| {
+                                matches!(annotation.shape, AnnotationShape::Text { .. })
+                            });
+                    if is_text {
+                        capture.document.replace(edit_index, after);
                     }
                 }
                 None => {
-                    let index = capture.annotations.len();
-                    capture.annotations.push(after.clone());
-                    capture.undo_edits.push(AnnotationEdit::Add {
-                        index,
-                        annotation: after,
-                    });
-                    capture.redo_edits.clear();
+                    capture.document.commit(after);
                 }
             }
         }
@@ -4598,14 +4519,7 @@ impl App {
     /// Removes a text primitive, recorded as one reversible delete.
     fn remove_text_annotation(&mut self, index: usize) {
         if let Some(capture) = self.capture.as_mut() {
-            if let Some(annotation) = capture.annotations.get(index) {
-                let annotation = annotation.clone();
-                capture.annotations.remove(index);
-                capture
-                    .undo_edits
-                    .push(AnnotationEdit::Delete { index, annotation });
-                capture.redo_edits.clear();
-            }
+            capture.document.remove(index);
         }
         self.invalidate_overlays();
         self.show_toolbar();
@@ -6728,81 +6642,6 @@ fn adjust_selection_rect(start: RectI, kind: AdjustKind, delta: PointI, canvas: 
     }
 }
 
-/// Clones annotation stacks with their selection-local geometry shifted so the
-/// primitives stay anchored to the same frozen screenshot pixels.
-fn translated_annotations(annotations: &[Annotation], dx: i32, dy: i32) -> Vec<Annotation> {
-    annotations
-        .iter()
-        .cloned()
-        .map(|mut annotation| {
-            annotation.translate(dx, dy);
-            annotation
-        })
-        .collect()
-}
-
-fn translated_edits(edits: &[AnnotationEdit], dx: i32, dy: i32) -> Vec<AnnotationEdit> {
-    edits
-        .iter()
-        .cloned()
-        .map(|mut edit| {
-            edit.translate(dx, dy);
-            edit
-        })
-        .collect()
-}
-
-fn apply_annotation_edit(
-    annotations: &mut Vec<Annotation>,
-    edit: &AnnotationEdit,
-    forward: bool,
-) -> bool {
-    match edit {
-        AnnotationEdit::Add { index, annotation } => {
-            if forward {
-                if *index > annotations.len() {
-                    return false;
-                }
-                annotations.insert(*index, annotation.clone());
-            } else {
-                if annotations.get(*index) != Some(annotation) {
-                    return false;
-                }
-                annotations.remove(*index);
-            }
-        }
-        AnnotationEdit::Delete { index, annotation } => {
-            if forward {
-                if annotations.get(*index) != Some(annotation) {
-                    return false;
-                }
-                annotations.remove(*index);
-            } else {
-                if *index > annotations.len() {
-                    return false;
-                }
-                annotations.insert(*index, annotation.clone());
-            }
-        }
-        AnnotationEdit::Replace {
-            index,
-            before,
-            after,
-        } => {
-            let (expected, replacement) = if forward {
-                (before, after)
-            } else {
-                (after, before)
-            };
-            if annotations.get(*index) != Some(expected) {
-                return false;
-            }
-            annotations[*index] = replacement.clone();
-        }
-    }
-    true
-}
-
 fn annotation_tool_for_shape(shape: &AnnotationShape) -> Option<AnnotationTool> {
     match shape {
         AnnotationShape::Rectangle { .. } => Some(AnnotationTool::Rectangle),
@@ -7030,16 +6869,12 @@ fn adjust_annotation(
 fn style_edit_from_origin(
     origin: StyleEditOrigin,
     annotations: &[Annotation],
-) -> Option<AnnotationEdit> {
+) -> Option<(usize, Annotation, Annotation)> {
     let after = annotations.get(origin.index)?.clone();
     if after == origin.before {
         None
     } else {
-        Some(AnnotationEdit::Replace {
-            index: origin.index,
-            before: origin.before,
-            after,
-        })
+        Some((origin.index, origin.before, after))
     }
 }
 
@@ -8219,41 +8054,6 @@ mod tests {
         assert_eq!(
             next_annotation_tool(Some(AnnotationTool::Rectangle), AnnotationTool::Ellipse),
             Some(AnnotationTool::Ellipse)
-        );
-    }
-
-    #[test]
-    fn translated_annotations_keep_primitives_anchored() {
-        let style = annotation_style(
-            AnnotationTool::Rectangle,
-            DEFAULT_ANNOTATION_COLOR,
-            DEFAULT_ANNOTATION_WIDTH_DIP,
-            96,
-        );
-        let annotations = vec![
-            Annotation::rectangle(RectI::new(5, 5, 10, 10), style),
-            Annotation::pen(vec![PointI::new(1, 1), PointI::new(2, 2)], style),
-        ];
-
-        let shifted = translated_annotations(&annotations, -2, 3);
-        assert_eq!(
-            shifted[0].shape,
-            AnnotationShape::Rectangle {
-                bounds: RectI::new(3, 8, 8, 13)
-            }
-        );
-        assert_eq!(
-            shifted[1].shape,
-            AnnotationShape::Pen {
-                points: vec![PointI::new(-1, 4), PointI::new(0, 5)]
-            }
-        );
-        // The snapshot source is not modified.
-        assert_eq!(
-            annotations[0].shape,
-            AnnotationShape::Rectangle {
-                bounds: RectI::new(5, 5, 10, 10)
-            }
         );
     }
 
@@ -9460,85 +9260,6 @@ mod tests {
     }
 
     #[test]
-    fn annotation_history_applies_undo_redo_and_translates_with_selection() {
-        let style = annotation_style(AnnotationTool::Rectangle, DEFAULT_ANNOTATION_COLOR, 3, 96);
-        let rect = Annotation::rectangle(RectI::new(1, 1, 11, 11), style);
-        let mut moved_rect = rect.clone();
-        moved_rect.translate(4, 5);
-        let add = AnnotationEdit::Add {
-            index: 0,
-            annotation: rect.clone(),
-        };
-        let replace = AnnotationEdit::Replace {
-            index: 0,
-            before: rect.clone(),
-            after: moved_rect.clone(),
-        };
-        let delete = AnnotationEdit::Delete {
-            index: 0,
-            annotation: moved_rect.clone(),
-        };
-
-        let mut annotations = Vec::new();
-        assert!(apply_annotation_edit(&mut annotations, &add, true));
-        assert_eq!(annotations, vec![rect.clone()]);
-        assert!(apply_annotation_edit(&mut annotations, &add, false));
-        assert!(annotations.is_empty());
-        assert!(apply_annotation_edit(&mut annotations, &add, true));
-
-        assert!(apply_annotation_edit(&mut annotations, &replace, true));
-        assert_eq!(annotations[0], moved_rect);
-        assert!(apply_annotation_edit(&mut annotations, &replace, false));
-        assert_eq!(annotations[0], rect);
-        assert!(apply_annotation_edit(&mut annotations, &replace, true));
-
-        assert!(apply_annotation_edit(&mut annotations, &delete, true));
-        assert!(annotations.is_empty());
-        assert!(apply_annotation_edit(&mut annotations, &delete, false));
-        assert_eq!(annotations[0], moved_rect);
-
-        let stale = AnnotationEdit::Delete {
-            index: 0,
-            annotation: rect.clone(),
-        };
-        let before_stale = annotations.clone();
-        assert!(!apply_annotation_edit(&mut annotations, &stale, true));
-        assert_eq!(annotations, before_stale);
-        let out_of_range = AnnotationEdit::Add {
-            index: 5,
-            annotation: rect.clone(),
-        };
-        assert!(!apply_annotation_edit(
-            &mut annotations,
-            &out_of_range,
-            true
-        ));
-        assert_eq!(annotations, before_stale);
-
-        let edits = vec![add, replace, delete];
-        let translated = translated_edits(&edits, 10, -5);
-        let mut expected_rect = rect.clone();
-        expected_rect.translate(10, -5);
-        let mut expected_moved = moved_rect.clone();
-        expected_moved.translate(10, -5);
-
-        let mut state = Vec::new();
-        assert!(apply_annotation_edit(&mut state, &translated[0], true));
-        assert_eq!(state, vec![expected_rect.clone()]);
-        assert!(apply_annotation_edit(&mut state, &translated[1], true));
-        assert_eq!(state, vec![expected_moved.clone()]);
-        assert!(apply_annotation_edit(&mut state, &translated[2], true));
-        assert!(state.is_empty());
-
-        assert!(apply_annotation_edit(&mut state, &translated[2], false));
-        assert_eq!(state, vec![expected_moved]);
-        assert!(apply_annotation_edit(&mut state, &translated[1], false));
-        assert_eq!(state, vec![expected_rect]);
-        assert!(apply_annotation_edit(&mut state, &translated[0], false));
-        assert!(state.is_empty());
-    }
-
-    #[test]
     fn style_reedit_helpers_preserve_highlight_and_merge_continuous_edits() {
         let base = DEFAULT_ANNOTATION_COLOR;
         let highlight = annotation_style(AnnotationTool::Highlighter, base, 4, 96);
@@ -9580,14 +9301,7 @@ mod tests {
         annotations[0].style = annotation_style(AnnotationTool::Rectangle, 0xFF00FF00, 3, 96);
         annotations[0].style = annotation_style(AnnotationTool::Rectangle, 0xFF00FF00, 5, 96);
         let edit = style_edit_from_origin(origin, &annotations).expect("style replace");
-        assert_eq!(
-            edit,
-            AnnotationEdit::Replace {
-                index: 0,
-                before,
-                after: annotations[0].clone()
-            }
-        );
+        assert_eq!(edit, (0, before, annotations[0].clone()));
 
         let unchanged_origin = StyleEditOrigin {
             index: 0,
