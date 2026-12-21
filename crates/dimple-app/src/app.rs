@@ -167,6 +167,7 @@ enum Phase {
 enum PinHotkeyAction {
     Ignore,
     PinCapture,
+    PinLiveSelection,
     PinClipboard,
 }
 
@@ -5858,14 +5859,77 @@ impl App {
     }
 
     fn on_pin_hotkey(&mut self) {
-        match pin_hotkey_action(self.phase, self.editing_gesture_in_progress()) {
+        let gesture_in_progress = if self.phase == Phase::Selecting {
+            self.selection_drag_in_progress()
+        } else {
+            self.editing_gesture_in_progress()
+        };
+        match pin_hotkey_action(self.phase, gesture_in_progress) {
             PinHotkeyAction::Ignore => {}
             PinHotkeyAction::PinCapture => {
                 self.clear_style_panel();
                 self.pin_capture(true);
             }
+            PinHotkeyAction::PinLiveSelection => self.pin_live_selection(),
             PinHotkeyAction::PinClipboard => self.try_pin_from_clipboard(),
         }
+    }
+
+    fn selection_drag_in_progress(&self) -> bool {
+        self.capture.as_ref().is_some_and(|capture| {
+            capture.anchor.is_some() && capture.drag_started && capture.selection.is_some()
+        })
+    }
+
+    /// The global pin hotkey during an active selection drag commits the
+    /// current mouse rectangle immediately, creates the pin, copies that final
+    /// image to the clipboard as in editing mode, and ends the capture session
+    /// without waiting for the physical mouse-up.
+    fn pin_live_selection(&mut self) {
+        let Some((index, canvas, anchor, mut current)) =
+            self.capture.as_ref().and_then(|capture| {
+                let index = capture.active_monitor?;
+                capture.slots.get(index)?;
+                let anchor = capture.anchor?;
+                let canvas = overlay_canvas(capture, index)?;
+                Some((index, canvas, anchor, capture.cursor?))
+            })
+        else {
+            return;
+        };
+        // Sample the real cursor now instead of relying on the last queued
+        // mouse-move event: the hotkey can arrive after the final movement but
+        // before that movement has been painted.
+        if let Ok(cursor) = cursor_position() {
+            if let Some(capture) = self.capture.as_ref() {
+                if let Some(slot) = capture.slots.get(index) {
+                    current = PointI::new(
+                        cursor.x.saturating_sub(slot.bounds.left),
+                        cursor.y.saturating_sub(slot.bounds.top),
+                    );
+                }
+            }
+        }
+        current = clamp_point(current, canvas);
+        let Some(selection) = RectI::from_inclusive_points(anchor, current, canvas) else {
+            return;
+        };
+        let old_preview_monitor = if let Some(capture) = self.capture.as_mut() {
+            capture.selection = Some(selection);
+            capture.selected_annotation = None;
+            capture.anchor = None;
+            capture.drag_started = false;
+            capture.press_region = None;
+            capture.preview = None;
+            capture.hint = selection_hint(Some(selection));
+            capture.preview_monitor.take()
+        } else {
+            return;
+        };
+        self.phase = Phase::Editing;
+        self.annotation_tool = None;
+        self.invalidate_preview_change(old_preview_monitor, index);
+        self.pin_capture(true);
     }
 
     fn try_pin_from_clipboard(&mut self) {
@@ -8437,6 +8501,7 @@ fn pin_hotkey_action(phase: Phase, gesture_in_progress: bool) -> PinHotkeyAction
     match phase {
         Phase::Idle => PinHotkeyAction::PinClipboard,
         Phase::Editing if !gesture_in_progress => PinHotkeyAction::PinCapture,
+        Phase::Selecting if gesture_in_progress => PinHotkeyAction::PinLiveSelection,
         _ => PinHotkeyAction::Ignore,
     }
 }
@@ -10255,6 +10320,10 @@ mod tests {
         assert_eq!(
             pin_hotkey_action(Phase::Selecting, false),
             PinHotkeyAction::Ignore
+        );
+        assert_eq!(
+            pin_hotkey_action(Phase::Selecting, true),
+            PinHotkeyAction::PinLiveSelection
         );
         assert_eq!(
             pin_hotkey_action(Phase::Copying, false),
