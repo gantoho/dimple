@@ -1167,7 +1167,7 @@ unsafe extern "system" fn window_proc(
         WM_MOUSEMOVE => {
             if matches!(
                 stored_window_kind(hwnd),
-                Some(StoredWindowKind::Toolbar | StoredWindowKind::Canvas)
+                Some(StoredWindowKind::Toolbar | StoredWindowKind::Canvas | StoredWindowKind::Pin)
             ) {
                 let mut tracking = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,

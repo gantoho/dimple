@@ -432,6 +432,7 @@ enum Effect {
         pin_id: u64,
         owner: WindowHandle,
         allow_reset: bool,
+        allow_edit: bool,
     },
     PinSaveDialog {
         pin_id: u64,
@@ -497,6 +498,14 @@ struct PinDrag {
     position_origin: PointI,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PinResize {
+    handle: SelectionHandle,
+    anchor: PointI,
+    start_zoom: i32,
+    start_rect: RectI,
+}
+
 struct PinState {
     id: u64,
     _window: Window,
@@ -516,6 +525,7 @@ struct PinState {
     dpi: u32,
     shadow_padding: i32,
     drag: Option<PinDrag>,
+    resize: Option<PinResize>,
 }
 
 struct PinCopyState {
@@ -641,6 +651,9 @@ struct App {
     pin_hotkey: Option<HotkeyBinding>,
     pin_hotkey_registered: bool,
     phase: Phase,
+    /// Pin being edited by the current capture-style editor session. The pin
+    /// window stays hidden until this session commits or is cancelled.
+    editing_pin_id: Option<u64>,
     restore_main: bool,
     pending_capture: Option<Receiver<CaptureResult>>,
     pending_capture_job: Option<JobHandle>,
@@ -724,6 +737,7 @@ impl App {
             pin_hotkey: None,
             pin_hotkey_registered: false,
             phase: Phase::Idle,
+            editing_pin_id: None,
             restore_main: false,
             pending_capture: None,
             pending_capture_job: None,
@@ -1882,7 +1896,6 @@ impl App {
         let capture = capture
             .as_mut()
             .ok_or_else(|| GraphicsFailure::Message("截图会话不可用".to_owned()))?;
-        let hint = capture.hint.clone();
         let selection = if capture.active_monitor == Some(index) {
             capture.selection
         } else {
@@ -1900,6 +1913,12 @@ impl App {
         let selected_annotation = capture
             .selected_annotation
             .and_then(|index| capture.document.items.get(index));
+        let hint = if self.editing_pin_id.is_some() {
+            "贴图编辑 · 选择工具继续标注 · Enter/Ctrl+C 更新并复制 · Ctrl+S 保存 · Esc 取消"
+                .to_owned()
+        } else {
+            capture.hint.clone()
+        };
         let (handles, selected_outline): (Vec<RectI>, Option<RectI>) =
             if editing && !text_editing && capture.active_monitor == Some(index) {
                 match selection {
@@ -1912,6 +1931,8 @@ impl App {
                                 .map(|rect| rect.offset(selection.left, selection.top))
                                 .collect();
                             (handles, annotation.bounds())
+                        } else if self.editing_pin_id.is_some() {
+                            (Vec::new(), None)
                         } else {
                             let handles = selection_handle_rects(selection, size)
                                 .iter()
@@ -2871,7 +2892,10 @@ impl App {
                         AdjustKind::Move => CursorShape::Move,
                         AdjustKind::Resize(handle) => selection_cursor_shape(handle),
                     }
-                } else if self.annotation_tool.is_none() && self.text_edit.is_none() {
+                } else if self.annotation_tool.is_none()
+                    && self.text_edit.is_none()
+                    && self.editing_pin_id.is_none()
+                {
                     match capture.selection {
                         Some(selection) => {
                             let handle_size = capture
@@ -2962,7 +2986,7 @@ impl App {
 
         // Selection resize handles win over moving and drawing when no
         // annotation is selected; a selected annotation uses its own handles.
-        if selected.is_none() {
+        if selected.is_none() && self.editing_pin_id.is_none() {
             if let Some(handle) =
                 hit_test_selection_handle(selection, point, selection_handle_size(dpi))
             {
@@ -3024,6 +3048,11 @@ impl App {
             }
             if selected.is_some() {
                 self.deselect_annotation();
+                return;
+            }
+            if self.editing_pin_id.is_some() {
+                // A pin-edit canvas has a fixed full-image selection: only
+                // annotation creation/selection is allowed here.
                 return;
             }
             // No annotation tool selected and nothing hit: dragging inside the
@@ -4377,7 +4406,7 @@ impl App {
             }
             None => "已复制到剪贴板。".to_owned(),
         };
-        self.finish_capture(&status);
+        self.finish_capture_success(&status);
     }
 
     fn take_effects(&mut self) -> Vec<Effect> {
@@ -4521,7 +4550,7 @@ impl App {
                     .unwrap_or_else(|| destination.display().to_string());
                 let hotkey = self.capture_hotkey.to_string();
                 let status = format!("已保存{file_name}。按 {hotkey} 可再次截图。");
-                self.finish_capture(&status);
+                self.finish_capture_success(&status);
             }
             Err(failure) => self.save_failed(failure),
         }
@@ -4955,10 +4984,84 @@ impl App {
         }
     }
 
+    fn restore_hidden_edit_pin(&mut self) {
+        if let Some(pin_id) = self.editing_pin_id.take() {
+            if let Some(pin) = self.pins.iter().find(|pin| pin.id == pin_id) {
+                pin.handle.show_inactive();
+                log::info!("pin edit cancelled; restored pin {pin_id}");
+            }
+        }
+    }
+
+    /// Replaces a pin's source with the edited canvas at the edit canvas origin
+    /// and 100% zoom. The visibility/opacity of the pin is preserved.
+    fn commit_pin_edit_image(&mut self, pin_id: u64, image: Bitmap) -> Result<(), String> {
+        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+            return Err("原贴图已不存在".to_owned());
+        };
+        let Some(capture) = self.capture.as_ref() else {
+            return Err("编辑画布不可用".to_owned());
+        };
+        let Some(slot) = capture.slots.first() else {
+            return Err("编辑画布不可用".to_owned());
+        };
+        let position = PointI::new(slot.bounds.left, slot.bounds.top);
+        let dpi = slot.dpi.max(96);
+        let source = Arc::new(image);
+        let display_size = SizeU::new(source.width(), source.height());
+        let (_, _) = pin_display_dimensions(&source, PIN_DEFAULT_ZOOM)?;
+        let padding = pin_shadow_padding(dpi);
+        let (frame, padding) =
+            pin::render_pin_frame(source.as_ref(), padding).map_err(|error| error.to_string())?;
+        let frame_pos = PointI::new(
+            position.x.saturating_sub(padding),
+            position.y.saturating_sub(padding),
+        );
+        let handle = self.pins[index].handle;
+        let opacity = self.pins[index].opacity_percent;
+        update_layered_window(handle, &frame, frame_pos, pin_constant_alpha(opacity))
+            .map_err(|error| error.to_string())?;
+        let pin = &mut self.pins[index];
+        pin.source = source;
+        pin.text = None;
+        pin.frame = frame;
+        pin.zoom_percent = PIN_DEFAULT_ZOOM;
+        pin.display_size = display_size;
+        pin.position = position;
+        pin.dpi = dpi;
+        pin.shadow_padding = padding;
+        pin.drag = None;
+        pin.resize = None;
+        handle.show_inactive();
+        self.editing_pin_id = None;
+        log::info!("pin image updated from edit session (id {pin_id})");
+        Ok(())
+    }
+
+    /// Called only for successful Copy/Save completion paths. On a pin-edit
+    /// session, rasterize the edited document once more and write it back to
+    /// the original pin before releasing the overlay.
+    fn finish_capture_success(&mut self, status: &str) {
+        if let Some(pin_id) = self.editing_pin_id {
+            let committed = match self.final_image() {
+                Ok(image) => self.commit_pin_edit_image(pin_id, image),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = committed {
+                log::warn!("pin edit commit failed after output completed: {error}");
+                self.restore_hidden_edit_pin();
+                self.finish_capture(&format!("{status} 但更新贴图失败：{error}"));
+                return;
+            }
+        }
+        self.finish_capture(status);
+    }
+
     fn finish_capture(&mut self, status: &str) {
         set_cursor_shape(CursorShape::Default);
         self.drop_text_edit();
         self.restore_session_ime();
+        self.restore_hidden_edit_pin();
         let restore_main = self.restore_main;
         self.cancel_capture_jobs();
         self.capture = None;
@@ -4977,6 +5080,7 @@ impl App {
         set_cursor_shape(CursorShape::Default);
         self.drop_text_edit();
         self.restore_session_ime();
+        self.restore_hidden_edit_pin();
         let restore_main = self.restore_main;
         self.cancel_capture_jobs();
         self.capture = None;
@@ -5040,6 +5144,7 @@ impl App {
         self.cancel_all_background_jobs();
         self.prepared_update = None;
         self.pins.clear();
+        self.editing_pin_id = None;
         self.effects.clear();
         self.capture = None;
         self.gpu = None;
@@ -5062,6 +5167,7 @@ impl App {
         self.cancel_all_background_jobs();
         self.prepared_update = None;
         self.pins.clear();
+        self.editing_pin_id = None;
         self.effects.clear();
         self.capture = None;
         self.gpu = None;
@@ -6198,6 +6304,7 @@ impl App {
             dpi,
             shadow_padding: padding,
             drag: None,
+            resize: None,
         });
         log::info!("pin created (id {id}, zoom {zoom}%, dpi {dpi})");
         Ok(PinCreateOutcome::Created(id))
@@ -6207,6 +6314,7 @@ impl App {
         let before = self.pins.len();
         self.pins.retain(|pin| pin.id != pin_id);
         if self.pins.len() != before {
+            set_cursor_shape(CursorShape::Default);
             log::info!("pin closed (id {pin_id})");
         }
     }
@@ -6224,33 +6332,83 @@ impl App {
                 let pin = &mut self.pins[index];
                 let _ = pin.handle.activate();
                 let _ = pin.handle.focus();
-                pin.drag = cursor.map(|cursor| PinDrag {
-                    cursor_origin: cursor,
-                    position_origin: pin.position,
+                let resize_handle = cursor.and_then(|cursor| {
+                    let rect = pin_image_rect(pin);
+                    hit_test_pin_resize(rect, cursor, pin_resize_band(pin.dpi, rect))
                 });
+                if let Some(handle) = resize_handle {
+                    let rect = pin_image_rect(pin);
+                    pin.resize = Some(PinResize {
+                        handle,
+                        anchor: pin_resize_anchor(rect, handle),
+                        start_zoom: pin.zoom_percent,
+                        start_rect: rect,
+                    });
+                    pin.drag = None;
+                    set_cursor_shape(selection_cursor_shape(handle));
+                } else {
+                    pin.resize = None;
+                    pin.drag = cursor.map(|cursor| PinDrag {
+                        cursor_origin: cursor,
+                        position_origin: pin.position,
+                    });
+                }
             }
             WindowEventKind::MouseMove { .. } => {
                 let Some(cursor) = cursor_position().ok() else {
                     return;
                 };
-                let pin = &mut self.pins[index];
-                let Some(drag) = pin.drag else {
+                if let Some(resize) = self.pins[index].resize {
+                    let zoom = pin_resize_target_zoom(resize, cursor);
+                    if zoom != self.pins[index].zoom_percent {
+                        let _ = self.set_pin_zoom(pin_id, zoom, Some(resize.anchor));
+                    }
+                    set_cursor_shape(selection_cursor_shape(resize.handle));
                     return;
-                };
-                let new_position = PointI::new(
-                    drag.position_origin
-                        .x
-                        .saturating_add(cursor.x.saturating_sub(drag.cursor_origin.x)),
-                    drag.position_origin
-                        .y
-                        .saturating_add(cursor.y.saturating_sub(drag.cursor_origin.y)),
+                }
+                let pin = &mut self.pins[index];
+                if let Some(drag) = pin.drag {
+                    let new_position = PointI::new(
+                        drag.position_origin
+                            .x
+                            .saturating_add(cursor.x.saturating_sub(drag.cursor_origin.x)),
+                        drag.position_origin
+                            .y
+                            .saturating_add(cursor.y.saturating_sub(drag.cursor_origin.y)),
+                    );
+                    pin.position = new_position;
+                    let bounds =
+                        pin_frame_bounds(new_position, pin.display_size, pin.shadow_padding);
+                    let _ = pin.handle.move_to(bounds);
+                    return;
+                }
+                let rect = pin_image_rect(pin);
+                let handle = hit_test_pin_resize(rect, cursor, pin_resize_band(pin.dpi, rect));
+                set_cursor_shape(
+                    handle
+                        .map(selection_cursor_shape)
+                        .unwrap_or(CursorShape::Default),
                 );
-                pin.position = new_position;
-                let bounds = pin_frame_bounds(new_position, pin.display_size, pin.shadow_padding);
-                let _ = pin.handle.move_to(bounds);
             }
             WindowEventKind::MouseUp { .. } => {
                 self.pins[index].drag = None;
+                self.pins[index].resize = None;
+                if let Ok(cursor) = cursor_position() {
+                    let pin = &self.pins[index];
+                    let rect = pin_image_rect(pin);
+                    let handle = hit_test_pin_resize(rect, cursor, pin_resize_band(pin.dpi, rect));
+                    set_cursor_shape(
+                        handle
+                            .map(selection_cursor_shape)
+                            .unwrap_or(CursorShape::Default),
+                    );
+                }
+            }
+            WindowEventKind::MouseLeave => {
+                let pin = &self.pins[index];
+                if pin.drag.is_none() && pin.resize.is_none() {
+                    set_cursor_shape(CursorShape::Default);
+                }
             }
             WindowEventKind::MouseDoubleClick { .. } => self.close_pin(pin_id),
             WindowEventKind::MouseRightUp { .. } => {
@@ -6259,6 +6417,7 @@ impl App {
                     pin_id,
                     owner: pin.handle,
                     allow_reset: pin.zoom_percent != PIN_DEFAULT_ZOOM,
+                    allow_edit: pin.text.is_none() && self.phase == Phase::Idle,
                 });
             }
             WindowEventKind::MouseWheel { delta, modifiers } => {
@@ -6451,6 +6610,7 @@ impl App {
             pin.dpi = dpi;
             pin.position = new_position;
             pin.drag = None;
+            pin.resize = None;
             let _ = pin.handle.move_to(pin_frame_bounds(
                 new_position,
                 pin.display_size,
@@ -6510,7 +6670,162 @@ impl App {
         pin.display_size = SizeU::new(width, height);
         pin.shadow_padding = padding;
         pin.drag = None;
+        pin.resize = None;
         pin.frame = frame;
+    }
+
+    /// Opens an image pin in the existing single-session annotation editor.
+    /// The persisted source bitmap is the base layer (previous annotations are
+    /// already baked into it); new annotations use a fresh Document.
+    fn begin_pin_edit(&mut self, pin_id: u64) {
+        if self.exiting
+            || self.phase != Phase::Idle
+            || self
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.recording)
+        {
+            return;
+        }
+        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+            return;
+        };
+        if self.pins[index].text.is_some() {
+            return;
+        }
+        let source = Arc::clone(&self.pins[index].source);
+        let pin_position = self.pins[index].position;
+        let monitors = enumerate_monitors().unwrap_or_default();
+        let Some(monitor) = pin_monitor_at(pin_position, &monitors) else {
+            self.pin_operation_failed("无法编辑贴图：没有可用显示器。");
+            return;
+        };
+        let max_width = u32::try_from(monitor.bounds.width()).unwrap_or(u32::MAX);
+        let max_height = u32::try_from(monitor.bounds.height()).unwrap_or(u32::MAX);
+        let (width, height) =
+            fit_pin_edit_dimensions(source.width(), source.height(), max_width, max_height);
+        let frame = if width == source.width() && height == source.height() {
+            source.as_ref().clone()
+        } else {
+            match scale_bitmap(source.as_ref(), width, height) {
+                Ok(bitmap) => bitmap,
+                Err(error) => {
+                    self.pin_operation_failed(&format!("无法准备贴图编辑画布：{error}"));
+                    return;
+                }
+            }
+        };
+        let width_i32 = i32::try_from(width).unwrap_or(i32::MAX);
+        let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
+        let max_x = monitor
+            .bounds
+            .right
+            .saturating_sub(width_i32)
+            .max(monitor.bounds.left);
+        let max_y = monitor
+            .bounds
+            .bottom
+            .saturating_sub(height_i32)
+            .max(monitor.bounds.top);
+        let origin = PointI::new(
+            pin_position.x.clamp(monitor.bounds.left, max_x),
+            pin_position.y.clamp(monitor.bounds.top, max_y),
+        );
+        let bounds = RectI::from_xywh(origin.x, origin.y, width_i32, height_i32);
+        let gpu = match GpuContext::new() {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                self.pin_operation_failed(&format!("无法初始化贴图编辑：{error}"));
+                return;
+            }
+        };
+        let weak = self.this.clone();
+        let window = match Window::create(
+            &WindowConfig {
+                title: "Dimple 贴图编辑",
+                bounds,
+                kind: WindowKind::Overlay,
+                visible: false,
+            },
+            move |event| {
+                if let Some(app) = weak.upgrade() {
+                    let effects = {
+                        let mut state = app.borrow_mut();
+                        state.on_overlay_event(event);
+                        state.take_effects()
+                    };
+                    for effect in effects {
+                        run_effect(&app, effect);
+                    }
+                }
+            },
+        ) {
+            Ok(window) => window,
+            Err(error) => {
+                self.pin_operation_failed(&format!("无法创建贴图编辑窗口：{error}"));
+                return;
+            }
+        };
+        let handle = window.handle();
+        let selection = RectI::from_origin_size(PointI::new(0, 0), SizeU::new(width, height));
+        let restore_main = self.main_visible;
+        if restore_main {
+            self.hide_main();
+        }
+        self.gpu = Some(gpu);
+        self.capture = Some(CaptureState {
+            toolbar: None,
+            slots: vec![OverlaySlot {
+                _window: window,
+                handle,
+                bounds,
+                work_area: monitor.work_area,
+                dpi: monitor.dpi.max(96),
+                frame,
+                renderer: None,
+            }],
+            selection: Some(selection),
+            anchor: None,
+            active_monitor: Some(0),
+            windows: Vec::new(),
+            preview: None,
+            preview_monitor: None,
+            press_region: None,
+            drag_started: false,
+            selection_gesture_cancelled: false,
+            drag_threshold: mouse_drag_threshold(),
+            cursor: None,
+            cursor_monitor: None,
+            hint: selection_hint(Some(selection)),
+            document: Document::default(),
+            mosaics_revision: 0,
+            selected_annotation: None,
+            annotation_adjust: None,
+            style_edit_origin: None,
+            draft: None,
+            shape_anchor: None,
+            line_angle_lock: None,
+            mosaic_source: None,
+            adjust: None,
+            style_panel: None,
+        });
+        self.phase = Phase::Editing;
+        self.editing_pin_id = Some(pin_id);
+        self.annotation_tool = None;
+        self.restore_main = restore_main;
+        self.force_session_ime();
+        self.pins[index].handle.hide();
+        if let Err(error) = self.render_overlay(0) {
+            self.report_failure(format!("无法绘制贴图编辑画布：{error}"));
+            return;
+        }
+        handle.show();
+        if !handle.activate() {
+            self.report_failure("无法激活贴图编辑窗口；已取消本次编辑。".to_owned());
+            return;
+        }
+        self.show_toolbar();
+        log::info!("pin edit session started (pin {pin_id}, {width}x{height})");
     }
 
     fn pin_capture(&mut self, copy_to_clipboard: bool) {
@@ -6543,6 +6858,24 @@ impl App {
                 return;
             }
         };
+        if let Some(pin_id) = self.editing_pin_id {
+            match self.commit_pin_edit_image(pin_id, image) {
+                Ok(()) => {
+                    let hotkey = self.capture_hotkey.to_string();
+                    let message = format!("已更新贴图。按 {hotkey} 可再次截图。");
+                    if copy_to_clipboard {
+                        self.begin_pin_copy(pin_id);
+                    }
+                    self.finish_capture(&message);
+                }
+                Err(error) => {
+                    log::warn!("pin edit update failed: {error}");
+                    self.show_capture_hint(format!("无法更新贴图：{error}。"));
+                    self.show_toolbar();
+                }
+            }
+            return;
+        }
         match self.create_pin(Arc::new(image), PIN_DEFAULT_ZOOM, position, None) {
             Ok(outcome) => {
                 let hotkey = self.capture_hotkey.to_string();
@@ -6900,6 +7233,7 @@ fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
             pin_id,
             owner,
             allow_reset,
+            allow_edit,
         } => {
             let exists = {
                 let state = app.borrow();
@@ -6910,7 +7244,7 @@ fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
             }
             let menu_result = {
                 let _modal = ModalScope::enter();
-                pin::show_pin_menu(owner, allow_reset)
+                pin::show_pin_menu(owner, allow_reset, allow_edit)
             };
             match menu_result {
                 Ok(Some(choice)) => {
@@ -6920,6 +7254,10 @@ fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                             Vec::new()
                         } else {
                             match choice {
+                                pin::PinMenuChoice::Edit => {
+                                    state.begin_pin_edit(pin_id);
+                                    Vec::new()
+                                }
                                 pin::PinMenuChoice::Copy => {
                                     state.begin_pin_copy(pin_id);
                                     Vec::new()
@@ -8485,6 +8823,22 @@ fn pin_display_dimensions(source: &Bitmap, zoom_percent: i32) -> Result<(u32, u3
     Ok((width as u32, height as u32))
 }
 
+/// Fits an edit canvas into the target monitor without upscaling. When a pin
+/// source is larger than the display, only this edit canvas is downscaled; the
+/// original pin remains untouched unless the user commits the edit.
+fn fit_pin_edit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    let max_width = max_width.max(1);
+    let max_height = max_height.max(1);
+    if width <= max_width && height <= max_height {
+        return (width.max(1), height.max(1));
+    }
+    let scale = (f64::from(max_width) / f64::from(width.max(1)))
+        .min(f64::from(max_height) / f64::from(height.max(1)));
+    let target_width = ((f64::from(width.max(1)) * scale).round() as u32).clamp(1, max_width);
+    let target_height = ((f64::from(height.max(1)) * scale).round() as u32).clamp(1, max_height);
+    (target_width, target_height)
+}
+
 fn pin_auto_fit_zoom(source: &Bitmap, work_area: RectI) -> i32 {
     let work_width = i64::from(work_area.width().max(1));
     let work_height = i64::from(work_area.height().max(1));
@@ -8504,6 +8858,103 @@ fn pin_hotkey_action(phase: Phase, gesture_in_progress: bool) -> PinHotkeyAction
         Phase::Selecting if gesture_in_progress => PinHotkeyAction::PinLiveSelection,
         _ => PinHotkeyAction::Ignore,
     }
+}
+
+fn pin_image_rect(pin: &PinState) -> RectI {
+    RectI::from_xywh(
+        pin.position.x,
+        pin.position.y,
+        i32::try_from(pin.display_size.width).unwrap_or(0),
+        i32::try_from(pin.display_size.height).unwrap_or(0),
+    )
+}
+
+fn pin_resize_band(dpi: u32, rect: RectI) -> i32 {
+    let preferred = scale_dip(6, dpi.max(96)).max(2);
+    preferred
+        .min((rect.width() / 3).max(1))
+        .min((rect.height() / 3).max(1))
+}
+
+fn hit_test_pin_resize(rect: RectI, point: PointI, band: i32) -> Option<SelectionHandle> {
+    if band <= 0 || !rect.contains_point(point) {
+        return None;
+    }
+    let left = point.x.saturating_sub(rect.left) < band;
+    let right = rect.right.saturating_sub(point.x) <= band;
+    let top = point.y.saturating_sub(rect.top) < band;
+    let bottom = rect.bottom.saturating_sub(point.y) <= band;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(SelectionHandle::TopLeft),
+        (_, true, true, _) => Some(SelectionHandle::TopRight),
+        (true, _, _, true) => Some(SelectionHandle::BottomLeft),
+        (_, true, _, true) => Some(SelectionHandle::BottomRight),
+        (true, _, _, _) => Some(SelectionHandle::Left),
+        (_, true, _, _) => Some(SelectionHandle::Right),
+        (_, _, true, _) => Some(SelectionHandle::Top),
+        (_, _, _, true) => Some(SelectionHandle::Bottom),
+        _ => None,
+    }
+}
+
+fn pin_resize_anchor(rect: RectI, handle: SelectionHandle) -> PointI {
+    let center_x = rect.left.saturating_add(rect.width() / 2);
+    let center_y = rect.top.saturating_add(rect.height() / 2);
+    match handle {
+        SelectionHandle::TopLeft => PointI::new(rect.right, rect.bottom),
+        SelectionHandle::TopRight => PointI::new(rect.left, rect.bottom),
+        SelectionHandle::BottomRight => PointI::new(rect.left, rect.top),
+        SelectionHandle::BottomLeft => PointI::new(rect.right, rect.top),
+        SelectionHandle::Left => PointI::new(rect.right, center_y),
+        SelectionHandle::Right => PointI::new(rect.left, center_y),
+        SelectionHandle::Top => PointI::new(center_x, rect.bottom),
+        SelectionHandle::Bottom => PointI::new(center_x, rect.top),
+    }
+}
+
+fn pin_resize_target_zoom(resize: PinResize, cursor: PointI) -> i32 {
+    let rect = resize.start_rect;
+    let width = f64::from(rect.width().max(1));
+    let height = f64::from(rect.height().max(1));
+    let horizontal = match resize.handle {
+        SelectionHandle::TopLeft => f64::from(rect.right.saturating_sub(cursor.x)) / width,
+        SelectionHandle::TopRight | SelectionHandle::BottomRight | SelectionHandle::Right => {
+            f64::from(cursor.x.saturating_sub(rect.left)) / width
+        }
+        SelectionHandle::Top | SelectionHandle::Bottom => 1.0,
+        SelectionHandle::BottomLeft | SelectionHandle::Left => {
+            f64::from(rect.right.saturating_sub(cursor.x)) / width
+        }
+    };
+    let vertical = match resize.handle {
+        SelectionHandle::TopLeft | SelectionHandle::TopRight | SelectionHandle::Top => {
+            f64::from(rect.bottom.saturating_sub(cursor.y)) / height
+        }
+        SelectionHandle::BottomRight | SelectionHandle::BottomLeft | SelectionHandle::Bottom => {
+            f64::from(cursor.y.saturating_sub(rect.top)) / height
+        }
+        SelectionHandle::Left | SelectionHandle::Right => 1.0,
+    };
+    let corner = matches!(
+        resize.handle,
+        SelectionHandle::TopLeft
+            | SelectionHandle::TopRight
+            | SelectionHandle::BottomRight
+            | SelectionHandle::BottomLeft
+    );
+    let ratio = if corner {
+        if (horizontal - 1.0).abs() >= (vertical - 1.0).abs() {
+            horizontal
+        } else {
+            vertical
+        }
+    } else if horizontal != 1.0 {
+        horizontal
+    } else {
+        vertical
+    };
+    let ratio = ratio.clamp(0.01, 20.0);
+    ((f64::from(resize.start_zoom) * ratio).round() as i32).clamp(PIN_ZOOM_MIN, PIN_ZOOM_MAX)
 }
 
 fn pin_frame_bounds(position: PointI, display_size: SizeU, padding: i32) -> RectI {
@@ -10332,6 +10783,85 @@ mod tests {
         assert_eq!(
             pin_hotkey_action(Phase::Saving, false),
             PinHotkeyAction::Ignore
+        );
+    }
+
+    #[test]
+    fn pin_edit_canvas_fits_without_upscaling() {
+        assert_eq!(fit_pin_edit_dimensions(800, 600, 1920, 1080), (800, 600));
+        assert_eq!(
+            fit_pin_edit_dimensions(3840, 2160, 1920, 1080),
+            (1920, 1080)
+        );
+        let (width, height) = fit_pin_edit_dimensions(4000, 2000, 1920, 1080);
+        assert_eq!(width, 1920);
+        assert_eq!(height, 960);
+        assert_eq!(fit_pin_edit_dimensions(1, 1, 0, 0), (1, 1));
+    }
+
+    #[test]
+    fn pin_edge_hit_test_prioritizes_corners_and_clamps_small_bands() {
+        let rect = RectI::new(100, 100, 300, 220);
+        assert_eq!(
+            hit_test_pin_resize(rect, PointI::new(102, 110), 6),
+            Some(SelectionHandle::Left)
+        );
+        assert_eq!(
+            hit_test_pin_resize(rect, PointI::new(102, 102), 6),
+            Some(SelectionHandle::TopLeft)
+        );
+        assert_eq!(
+            hit_test_pin_resize(rect, PointI::new(298, 218), 6),
+            Some(SelectionHandle::BottomRight)
+        );
+        assert_eq!(
+            hit_test_pin_resize(rect, PointI::new(200, 103), 6),
+            Some(SelectionHandle::Top)
+        );
+        assert_eq!(hit_test_pin_resize(rect, PointI::new(200, 160), 6), None);
+        assert_eq!(pin_resize_band(96, RectI::new(0, 0, 8, 8)), 2);
+        assert_eq!(hit_test_pin_resize(rect, PointI::new(99, 100), 6), None);
+    }
+
+    #[test]
+    fn pin_edge_resize_preserves_aspect_anchor_and_bounds() {
+        let rect = RectI::new(100, 100, 300, 200);
+        let resize = |handle| PinResize {
+            handle,
+            anchor: pin_resize_anchor(rect, handle),
+            start_zoom: 100,
+            start_rect: rect,
+        };
+        assert_eq!(
+            pin_resize_target_zoom(resize(SelectionHandle::BottomRight), PointI::new(400, 300)),
+            200
+        );
+        assert_eq!(
+            pin_resize_target_zoom(resize(SelectionHandle::BottomRight), PointI::new(400, 250)),
+            150
+        );
+        assert_eq!(
+            pin_resize_target_zoom(resize(SelectionHandle::Left), PointI::new(50, 160)),
+            125
+        );
+        assert_eq!(
+            pin_resize_target_zoom(
+                resize(SelectionHandle::BottomRight),
+                PointI::new(1000, 1000)
+            ),
+            PIN_ZOOM_MAX
+        );
+        assert_eq!(
+            pin_resize_target_zoom(resize(SelectionHandle::BottomRight), PointI::new(100, 100)),
+            PIN_ZOOM_MIN
+        );
+        assert_eq!(
+            pin_resize_anchor(rect, SelectionHandle::TopLeft),
+            PointI::new(300, 200)
+        );
+        assert_eq!(
+            pin_resize_anchor(rect, SelectionHandle::Right),
+            PointI::new(100, 150)
         );
     }
 

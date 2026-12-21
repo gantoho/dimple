@@ -17,6 +17,7 @@ const SHADOW_MAX_ALPHA: f32 = 0.38;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinMenuChoice {
+    Edit,
     Copy,
     SaveAs,
     ResetZoom,
@@ -27,15 +28,22 @@ const MENU_COPY: u32 = 201;
 const MENU_SAVE_AS: u32 = 202;
 const MENU_RESET_ZOOM: u32 = 203;
 const MENU_CLOSE: u32 = 204;
+const MENU_EDIT: u32 = 205;
 
 /// Shows the pin context menu at the cursor and returns the chosen action.
 pub fn show_pin_menu(
     owner: WindowHandle,
     allow_reset: bool,
+    allow_edit: bool,
 ) -> Result<Option<PinMenuChoice>, WinError> {
     // SAFETY: CreatePopupMenu takes no arguments and returns an owned menu handle.
     let menu: HMENU = unsafe { CreatePopupMenu() }.context("CreatePopupMenu")?;
     let result = (|| -> Result<Option<PinMenuChoice>, WinError> {
+        if allow_edit {
+            // SAFETY: The label is a static UTF-16 literal and `menu` is valid.
+            unsafe { AppendMenuW(menu, MF_STRING, MENU_EDIT as usize, w!("编辑")) }
+                .context("AppendMenuW(edit)")?;
+        }
         // SAFETY: The labels are static UTF-16 literals and `menu` is valid.
         unsafe { AppendMenuW(menu, MF_STRING, MENU_COPY as usize, w!("复制")) }
             .context("AppendMenuW(copy)")?;
@@ -107,6 +115,7 @@ pub fn show_pin_menu(
             }
         }
         Ok(match selected.0 as u32 {
+            MENU_EDIT => Some(PinMenuChoice::Edit),
             MENU_COPY => Some(PinMenuChoice::Copy),
             MENU_SAVE_AS => Some(PinMenuChoice::SaveAs),
             MENU_RESET_ZOOM => Some(PinMenuChoice::ResetZoom),
