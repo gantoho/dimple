@@ -1,4 +1,4 @@
-# Dimple v0.1.3 发布说明
+# Dimple v0.1.4 发布说明
 
 Dimple 是轻量级 Windows 截图与贴图工具：全局热键截图、框选标注、复制/保存/贴图、托盘常驻。
 
@@ -8,8 +8,8 @@ Dimple 是轻量级 Windows 截图与贴图工具：全局热键截图、框选�
 
 | 文件 | 说明 |
 | --- | --- |
-| `dimple-0.1.3-windows-x64.zip` | 单文件 `dimple.exe` + README，附带 SHA256 校验文件 |
-| 校验文件 | `dimple-0.1.3-windows-x64.zip.sha256` |
+| `dimple-0.1.4-windows-x64.zip` | 单文件 `dimple.exe` + README，附带 SHA256 校验文件 |
+| 校验文件 | `dimple-0.1.4-windows-x64.zip.sha256` |
 
 运行要求：Windows 10 1809 x64 及以上、无需管理员权限、无需安装额外运行时。发布工作流从 `Cargo.toml` 读取版本，手工输入 tag 时必须与代码版本一致；也可直接推送 `v*` 标签触发。
 
