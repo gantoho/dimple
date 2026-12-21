@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use dimple_core::Bitmap;
+use thiserror::Error;
 use windows::Win32::Foundation::{E_FAIL, GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BITMAPV5HEADER};
 use windows::Win32::System::DataExchange::{
@@ -27,7 +28,13 @@ use crate::window::WindowHandle;
 const CF_DIB: u32 = 8;
 /// Clipboard format value for `CF_DIBV5` (wingdi.h).
 const CF_DIBV5: u32 = 17;
+/// Clipboard format value for `CF_UNICODETEXT` (wingdi.h).
+const CF_UNICODETEXT: u32 = 13;
 const CLIPBOARD_OPEN_ATTEMPTS: usize = 5;
+/// Upper bound for one clipboard representation copied into UI-thread memory.
+/// The copy happens before worker decoding, so leaving this unbounded lets a
+/// very large clipboard payload bypass every downstream image-size check.
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Image bytes obtained from the clipboard on the UI thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,11 +43,31 @@ pub enum ClipboardImageData {
     Dib(Vec<u8>),
 }
 
-/// Reads image data from the clipboard without decoding it.
+/// Clipboard payload Dimple can turn into a pin. Images take priority over
+/// text, preserving the pre-text-pin behavior when an app offers both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardContent {
+    Image(ClipboardImageData),
+    Text(String),
+}
+
+/// Failure to publish a prepared image atomically with respect to concurrent
+/// clipboard writers.
+#[derive(Debug, Error)]
+pub enum PublishError {
+    #[error("剪贴板已被其他程序修改，未覆盖")]
+    Changed,
+    #[error(transparent)]
+    Platform(#[from] WinError),
+}
+
+/// Reads either image data or plain Unicode text from the clipboard without
+/// decoding the image on the UI thread.
 ///
 /// Only the UI thread should call this. `Ok(None)` means the clipboard has no
-/// supported image representation; `Err` reports a failure to access it.
-pub fn read_image(window: WindowHandle) -> Result<Option<ClipboardImageData>, WinError> {
+/// supported image or non-empty text representation; `Err` reports a failure
+/// to access it.
+pub fn read_content(window: WindowHandle) -> Result<Option<ClipboardContent>, WinError> {
     let mut opened = false;
     for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
         // SAFETY: The owner window belongs to the UI thread. The clipboard lock
@@ -64,16 +91,64 @@ pub fn read_image(window: WindowHandle) -> Result<Option<ClipboardImageData>, Wi
 
     if let Ok(format) = register_png_format() {
         if let Some(bytes) = read_format_bytes(format)? {
-            return Ok(Some(ClipboardImageData::Png(bytes)));
+            return Ok(Some(ClipboardContent::Image(ClipboardImageData::Png(
+                bytes,
+            ))));
         }
     }
     if let Some(bytes) = read_format_bytes(CF_DIBV5)? {
-        return Ok(Some(ClipboardImageData::Dib(bytes)));
+        return Ok(Some(ClipboardContent::Image(ClipboardImageData::Dib(
+            bytes,
+        ))));
     }
     if let Some(bytes) = read_format_bytes(CF_DIB)? {
-        return Ok(Some(ClipboardImageData::Dib(bytes)));
+        return Ok(Some(ClipboardContent::Image(ClipboardImageData::Dib(
+            bytes,
+        ))));
+    }
+    if let Some(text) = read_unicode_text()? {
+        return Ok(Some(ClipboardContent::Text(text)));
     }
     Ok(None)
+}
+
+fn read_unicode_text() -> Result<Option<String>, WinError> {
+    // SAFETY: The caller holds the clipboard open on this thread.
+    let handle = match unsafe { GetClipboardData(CF_UNICODETEXT) } {
+        Ok(handle) => handle,
+        Err(_) => return Ok(None),
+    };
+    let global = HGLOBAL(handle.0);
+    // SAFETY: The clipboard owns the block until the clipboard is closed.
+    let size = unsafe { GlobalSize(global) };
+    if size < 2 {
+        return Ok(None);
+    }
+    if size > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err(WinError::limit("剪贴板文字数据过大（上限 256 MiB）"));
+    }
+    // SAFETY: GlobalLock returns a pointer valid until GlobalUnlock below.
+    let pointer = unsafe { GlobalLock(global) };
+    if pointer.is_null() {
+        return Err(WinError::last_os_error("GlobalLock(CF_UNICODETEXT)"));
+    }
+    // SAFETY: Unicode text blocks are WCHAR arrays; GlobalSize is in bytes and
+    // the block stays owned by the clipboard while we copy the text.
+    let text = unsafe {
+        let units = slice::from_raw_parts(pointer.cast::<u16>(), size / 2);
+        let end = units
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(units.len());
+        let text = String::from_utf16_lossy(&units[..end]);
+        let _ = GlobalUnlock(global);
+        text
+    };
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
 }
 
 fn read_format_bytes(format: u32) -> Result<Option<Vec<u8>>, WinError> {
@@ -89,6 +164,9 @@ fn read_format_bytes(format: u32) -> Result<Option<Vec<u8>>, WinError> {
     let size = unsafe { GlobalSize(global) };
     if size == 0 {
         return Ok(None);
+    }
+    if size > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err(WinError::limit("剪贴板数据过大（上限 256 MiB）"));
     }
     // SAFETY: The block is a live clipboard allocation; GlobalLock returns a
     // pointer valid until the matching unlock below.
@@ -180,16 +258,26 @@ pub fn dibv5_bytes(image: &Bitmap) -> Result<Vec<u8>, WinError> {
 
 /// Publishes the DIBV5 and PNG representations in one clipboard transaction.
 ///
-/// The caller must verify that [`sequence_number`] has not changed since the
-/// image was prepared immediately before calling this function. The clipboard
-/// is opened with a short retry for transient ownership by another process.
-pub fn publish_image(window: WindowHandle, dib: &[u8], png: &[u8]) -> Result<(), WinError> {
+/// `expected_sequence` is captured when preparation starts. It is checked
+/// again while this thread owns the clipboard, immediately before
+/// `EmptyClipboard`, so a concurrent writer cannot slip in between the caller's
+/// check and the destructive publish step. The clipboard is opened with a
+/// short retry for transient ownership by another process.
+pub fn publish_image(
+    window: WindowHandle,
+    expected_sequence: u32,
+    dib: &[u8],
+    png: &[u8],
+) -> Result<(), PublishError> {
     if dib.is_empty() || png.is_empty() {
-        return Err(WinError::invalid("publish clipboard image"));
+        return Err(WinError::invalid("publish clipboard image").into());
     }
 
     let mut dib_buffer = GlobalBuffer::new(dib)?;
     let mut png_buffer = GlobalBuffer::new(png)?;
+    // Registering a format does not require ownership of the clipboard and
+    // cannot fail after we have already erased the previous contents.
+    let png_format = register_png_format()?;
 
     let mut opened = false;
     for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
@@ -204,19 +292,23 @@ pub fn publish_image(window: WindowHandle, dib: &[u8], png: &[u8]) -> Result<(),
                 let _ = source;
                 thread::sleep(Duration::from_millis(10));
             }
-            Err(source) => return Err(WinError::api("OpenClipboard", source)),
+            Err(source) => return Err(WinError::api("OpenClipboard", source).into()),
         }
     }
     if !opened {
-        return Err(WinError::invalid("OpenClipboard retry"));
+        return Err(WinError::invalid("OpenClipboard retry").into());
     }
     let guard = ClipboardGuard;
+
+    // Authoritative race check: no other process can modify the clipboard while
+    // this thread owns it.
+    if sequence_number() != expected_sequence {
+        return Err(PublishError::Changed);
+    }
 
     // SAFETY: This thread owns the clipboard here, and the window owner was
     // supplied to OpenClipboard. EmptyClipboard releases the previous owner.
     unsafe { EmptyClipboard() }.context("EmptyClipboard")?;
-
-    let png_format = register_png_format()?;
 
     // SAFETY: Both blocks are moveable global memory. SetClipboardData takes
     // ownership only on success, which is reflected immediately in the
@@ -234,10 +326,59 @@ pub fn publish_image(window: WindowHandle, dib: &[u8], png: &[u8]) -> Result<(),
         unsafe {
             let _ = EmptyClipboard();
         }
-        return Err(WinError::api("SetClipboardData(PNG)", error));
+        return Err(WinError::api("SetClipboardData(PNG)", error).into());
     }
     png_buffer.transferred = true;
 
+    drop(guard);
+    Ok(())
+}
+
+/// Publishes plain Unicode text in one clipboard transaction, with the same
+/// expected-sequence check inside the clipboard lock as [`publish_image`].
+/// Used when a text-pin's Copy action returns its original content.
+pub fn publish_text(
+    window: WindowHandle,
+    expected_sequence: u32,
+    text: &str,
+) -> Result<(), PublishError> {
+    if text.is_empty() {
+        return Err(WinError::invalid("publish clipboard text").into());
+    }
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `units` is a live, initialized UTF-16 buffer; the byte slice is
+    // only used immediately to copy into the movable global buffer.
+    let bytes = unsafe { slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2) };
+    let mut buffer = GlobalBuffer::new(bytes)?;
+
+    let mut opened = false;
+    for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
+        // SAFETY: UI thread owns the window and the lock is released by guard.
+        match unsafe { OpenClipboard(Some(window.hwnd())) } {
+            Ok(()) => {
+                opened = true;
+                break;
+            }
+            Err(_) if attempt + 1 < CLIPBOARD_OPEN_ATTEMPTS => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(source) => return Err(WinError::api("OpenClipboard", source).into()),
+        }
+    }
+    if !opened {
+        return Err(WinError::invalid("OpenClipboard retry").into());
+    }
+    let guard = ClipboardGuard;
+    if sequence_number() != expected_sequence {
+        return Err(PublishError::Changed);
+    }
+    // SAFETY: This thread owns the clipboard and will release it via `guard`.
+    unsafe { EmptyClipboard() }.context("EmptyClipboard")?;
+    // SAFETY: The global buffer is movable memory and ownership transfers on
+    // success, tracked by `transferred`.
+    unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(buffer.handle.0))) }
+        .context("SetClipboardData(CF_UNICODETEXT)")?;
+    buffer.transferred = true;
     drop(guard);
     Ok(())
 }

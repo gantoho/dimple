@@ -20,6 +20,22 @@ jobs:
           rustup show
           rustup component add rustfmt clippy
 
+      - name: Documentation consistency
+        shell: pwsh
+        run: |
+          $stale = @(
+            @{ Path = 'AGENTS.md'; Pattern = '无自动更新' },
+            @{ Path = 'README.md'; Pattern = '自动更新、插件系统' },
+            @{ Path = 'docs/ARCHITECTURE.md'; Pattern = '缩放限制 10%' },
+            @{ Path = 'docs/INTERACTION_SPEC.md'; Pattern = '自动更新、云同步' }
+          )
+          foreach ($check in $stale) {
+            if (Select-String -Path $check.Path -Pattern $check.Pattern -Quiet) {
+              throw "stale documentation phrase in $($check.Path): $($check.Pattern)"
+            }
+          }
+          Write-Output 'documentation scope markers are current'
+
       - name: Format
         run: cargo fmt --all -- --check
 
@@ -31,6 +47,13 @@ jobs:
 
       - name: Release build
         run: cargo build --release -p dimple-app
+
+      - name: Verify release executable budget
+        shell: pwsh
+        run: |
+          $size = (Get-Item 'target/release/dimple.exe').Length
+          Write-Output ("dimple.exe: {0:N0} bytes" -f $size)
+          if ($size -gt 5MB) { throw "release executable exceeds the 5 MiB budget" }
 
       - name: Upload exe
         uses: actions/upload-artifact@v4

@@ -6,6 +6,7 @@ use std::time::Duration;
 use dimple_core::PointI;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
@@ -18,6 +19,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::error::{WinError, WinResultExt};
+
+/// Generates an unpredictable process-local token with the system-preferred
+/// cryptographic RNG. Used to authenticate task wake-ups posted through the
+/// window message queue; a fixed app-defined message id alone is forgeable by
+/// any other process at the same integrity level.
+pub fn random_u64() -> Result<u64, WinError> {
+    let mut bytes = [0u8; 8];
+    // SAFETY: `bytes` is a valid writable buffer for its full length; using the
+    // system-preferred RNG needs no algorithm handle and has no initialization.
+    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if status.0 < 0 {
+        return Err(WinError::invalid("BCryptGenRandom"));
+    }
+    Ok(u64::from_ne_bytes(bytes))
+}
 
 /// Keeps the current thread in a single-threaded COM apartment.
 ///

@@ -6,6 +6,7 @@ mod app;
 mod cli;
 pub mod config;
 pub mod error;
+mod jobs;
 pub mod logging;
 pub mod paths;
 
@@ -43,13 +44,21 @@ pub fn initialize() -> Result<AppContext, StartupError> {
         }
     };
 
-    let loaded = match AppConfig::load(&paths.settings_file) {
+    let mut loaded = match AppConfig::load(&paths.settings_file) {
         Ok(loaded) => loaded,
         Err(error) => {
             log::error!("failed to load configuration: {error}");
             return Err(error.into());
         }
     };
+    if loaded
+        .config
+        .reconcile_pending_update(env!("CARGO_PKG_VERSION"))
+    {
+        if let Err(error) = loaded.config.save(&paths.settings_file) {
+            log::warn!("failed to persist confirmed update state: {error}");
+        }
+    }
 
     match &loaded.source {
         ConfigSource::Loaded => log::info!("configuration loaded"),
@@ -59,6 +68,15 @@ pub fn initialize() -> Result<AppContext, StartupError> {
         }
         ConfigSource::Recovered { backup: None } => {
             log::warn!("configuration was invalid; backup could not be created")
+        }
+        ConfigSource::Unsupported { found } => {
+            log::warn!(
+                "configuration schema {found} is newer than supported schema {}; using defaults without modifying the file",
+                crate::config::CONFIG_SCHEMA_VERSION
+            );
+        }
+        ConfigSource::Unavailable { kind } => {
+            log::warn!("configuration could not be read ({kind:?}); using defaults in memory");
         }
     }
 

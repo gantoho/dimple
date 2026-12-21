@@ -9,6 +9,12 @@
 
 use crate::annotation::Annotation;
 
+/// Upper bound on retained undo steps. Each step stores only vector/primitive
+/// data, never a bitmap, but unbounded sessions could still keep thousands of
+/// cloned strokes/text strings alive. Dropping the oldest step keeps replay
+/// order valid and bounds the stack.
+pub const MAX_UNDO_STEPS: usize = 512;
+
 /// One reversible document command. Indices refer to the item list at the
 /// moment the command is applied; LIFO undo/redo keeps them valid.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,15 +91,27 @@ pub struct Document {
     pub items: Vec<Annotation>,
     undo: Vec<DocumentEdit>,
     redo: Vec<DocumentEdit>,
+    /// Monotonic version of content-affecting edits (not selection
+    /// translation). Renderers use it to refresh derived caches such as
+    /// baked mosaic colors without rescanning the document on every paint.
+    revision: u64,
 }
 
 impl Document {
+    fn record_undo(&mut self, edit: DocumentEdit) {
+        self.undo.push(edit);
+        if self.undo.len() > MAX_UNDO_STEPS {
+            self.undo.remove(0);
+        }
+    }
+
     /// Commits a new primitive as one undoable command.
     pub fn commit(&mut self, annotation: Annotation) {
         let index = self.items.len();
         self.items.push(annotation.clone());
-        self.undo.push(DocumentEdit::Add { index, annotation });
+        self.record_undo(DocumentEdit::Add { index, annotation });
         self.redo.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Removes the primitive at `index` as one undoable command; returns the
@@ -103,11 +121,12 @@ impl Document {
             return None;
         }
         let annotation = self.items.remove(index);
-        self.undo.push(DocumentEdit::Delete {
+        self.record_undo(DocumentEdit::Delete {
             index,
             annotation: annotation.clone(),
         });
         self.redo.clear();
+        self.revision = self.revision.wrapping_add(1);
         Some(annotation)
     }
 
@@ -118,12 +137,13 @@ impl Document {
             return Some(before);
         }
         self.items[index] = after.clone();
-        self.undo.push(DocumentEdit::Replace {
+        self.record_undo(DocumentEdit::Replace {
             index,
             before,
             after,
         });
         self.redo.clear();
+        self.revision = self.revision.wrapping_add(1);
         Some(self.items[index].clone())
     }
 
@@ -133,12 +153,13 @@ impl Document {
         if before == after {
             return;
         }
-        self.undo.push(DocumentEdit::Replace {
+        self.record_undo(DocumentEdit::Replace {
             index,
             before,
             after,
         });
         self.redo.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Undoes the last command; `false` when there is nothing to undo or the
@@ -153,6 +174,7 @@ impl Document {
             return false;
         }
         self.redo.push(edit);
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -167,7 +189,12 @@ impl Document {
             return false;
         }
         self.undo.push(edit);
+        self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn can_undo(&self) -> bool {
@@ -307,6 +334,47 @@ mod tests {
         assert_eq!(document.items[0], expected_first);
         assert!(document.redo());
         assert_eq!(document.items[1], expected_before);
+    }
+
+    #[test]
+    fn revision_tracks_content_edits_but_not_selection_translation() {
+        let mut document = Document::default();
+        let initial = document.revision();
+        document.commit(rect_annotation(0));
+        let after_commit = document.revision();
+        assert_ne!(after_commit, initial);
+
+        document.translate(20, 30);
+        assert_eq!(document.revision(), after_commit);
+
+        document.replace(0, rect_annotation(40));
+        let after_replace = document.revision();
+        assert_ne!(after_replace, after_commit);
+        assert!(document.undo());
+        let after_undo = document.revision();
+        assert_ne!(after_undo, after_replace);
+        assert!(document.redo());
+        assert_ne!(document.revision(), after_undo);
+    }
+
+    #[test]
+    fn undo_history_is_bounded_without_corrupting_replay() {
+        let mut document = Document::default();
+        let total = MAX_UNDO_STEPS + 5;
+        for index in 0..total {
+            document.commit(rect_annotation(index as i32));
+        }
+        let mut undone = 0;
+        while document.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, MAX_UNDO_STEPS);
+        assert_eq!(document.items.len(), 5);
+        assert!(document.redo());
+        assert_eq!(
+            document.items.last().map(|item| item.bounds()),
+            Some(Some(RectI::new(5, 10, 25, 30)))
+        );
     }
 
     #[test]

@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use dimple_core::{
@@ -14,8 +13,9 @@ use dimple_core::{
     document::Document, sample_mosaic_blocks,
 };
 use dimple_render::{
-    GpuContext, OverlayRenderer, OverlayScene, decode_dib, decode_png_scaled, encode_png,
-    measure_text, rasterize_annotations, scale_bitmap,
+    GpuContext, MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES, OverlayRenderer, OverlayScene, RenderError,
+    clear_text_raster_cache, decode_dib, decode_png_scaled, encode_png, measure_text,
+    rasterize_annotations, render_text_pin, scale_bitmap,
 };
 use dimple_win::app_ui::{
     HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
@@ -27,15 +27,15 @@ use dimple_win::app_ui::{
 use dimple_win::autostart;
 use dimple_win::capture_gdi::capture_monitor;
 use dimple_win::client::present_window_frame;
-use dimple_win::clipboard::{self, ClipboardImageData};
+use dimple_win::clipboard::{self, ClipboardContent, ClipboardImageData, PublishError};
 use dimple_win::filedialog;
 use dimple_win::hotkey::{self, HotkeyBinding};
 use dimple_win::ime::{self, ImeState};
 use dimple_win::layered::update_layered_window;
 use dimple_win::monitor::{MonitorInfo, enumerate_monitors};
 use dimple_win::os::{
-    ComApartment, cursor_position, local_file_timestamp, mouse_drag_threshold, set_cursor_position,
-    settle_desktop_composition,
+    ComApartment, cursor_position, local_file_timestamp, mouse_drag_threshold, random_u64,
+    set_cursor_position, settle_desktop_composition,
 };
 use dimple_win::paths::pictures_dir;
 use dimple_win::pin;
@@ -49,13 +49,14 @@ use dimple_win::toolbar::{
 use dimple_win::tray::{self, TrayEvent, TrayIcon, TrayMenuChoice};
 use dimple_win::update::{self, ReleaseInfo};
 use dimple_win::window::{
-    CursorShape, KeyModifiers, Window, WindowConfig, WindowEvent, WindowEventKind, WindowHandle,
-    WindowKind, discard_pending_events, foreground_window_raw, offscreen_helper_bounds,
+    CursorShape, KeyModifiers, ModalScope, Window, WindowConfig, WindowEvent, WindowEventKind,
+    WindowHandle, WindowKind, foreground_window_raw, offscreen_helper_bounds,
     outer_size_for_client, request_quit, run_message_loop, set_cursor_shape, window_owner_raw,
 };
 use dimple_win::window_regions::{WindowRegion, WindowRegionKind, top_level_window_regions};
 
 use crate::cli::StartupCommand;
+use crate::jobs::{self, JobHandle, JobToken};
 use crate::{AppContext, StartupError, initialize};
 
 const WINDOW_TITLE: &str = "Dimple";
@@ -149,6 +150,8 @@ const PIN_OPACITY_MAX: i32 = 100;
 const PIN_OPACITY_STEP: i32 = 10;
 const PIN_MAX_DIMENSION: u32 = 16_384;
 const PIN_MAX_PIXEL_COUNT: i64 = 40_000_000;
+const PIN_MAX_COUNT: usize = 64;
+const PIN_MAX_TOTAL_SOURCE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -414,6 +417,7 @@ type SaveResult = Result<PathBuf, SaveFailure>;
 
 struct SavingState {
     receiver: Receiver<SaveResult>,
+    job: JobHandle,
     destination: PathBuf,
     cancel_requested: bool,
     close_after_save: bool,
@@ -462,6 +466,30 @@ enum UpdateOutcome {
     Download(Result<(std::path::PathBuf, std::path::PathBuf), String>),
 }
 
+/// A verified download waiting for the UI to become idle before handing the
+/// replacement to the detached updater.
+struct PreparedUpdate {
+    version: String,
+    zip: std::path::PathBuf,
+    sha256_file: std::path::PathBuf,
+}
+
+/// Failure while building a frame. Render errors stay typed so the caller can
+/// distinguish a lost graphics device from an ordinary composition error.
+enum GraphicsFailure {
+    Render(RenderError),
+    Message(String),
+}
+
+impl std::fmt::Display for GraphicsFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Render(error) => error.fmt(formatter),
+            Self::Message(message) => formatter.write_str(message),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PinDrag {
     cursor_origin: PointI,
@@ -473,6 +501,11 @@ struct PinState {
     _window: Window,
     handle: WindowHandle,
     source: Arc<Bitmap>,
+    /// Original Unicode text for a text/code pin. Image pins leave this `None`.
+    text: Option<Arc<String>>,
+    /// Last shadow-composited frame submitted to the layered window. Kept so
+    /// opacity changes only update the window's constant alpha.
+    frame: Bitmap,
     zoom_percent: i32,
     opacity_percent: i32,
     display_size: SizeU,
@@ -488,6 +521,12 @@ struct PinCopyState {
     receiver: Receiver<CopyResult>,
     sequence: u32,
     pending_clipboard_pin: bool,
+}
+
+/// Result of reading/decoding one clipboard pin request on a worker.
+enum PreparedClipboardPin {
+    Image(Bitmap),
+    Text { text: String, image: Bitmap },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,6 +545,7 @@ impl PinCreateOutcome {
 
 struct PendingPinSave {
     receiver: Receiver<SaveResult>,
+    job: JobHandle,
     destination: PathBuf,
 }
 
@@ -547,6 +587,7 @@ struct CaptureState {
     cursor_monitor: Option<usize>,
     hint: String,
     document: Document,
+    mosaics_revision: u64,
     selected_annotation: Option<usize>,
     annotation_adjust: Option<AnnotationAdjustGesture>,
     style_edit_origin: Option<StyleEditOrigin>,
@@ -580,6 +621,7 @@ struct App {
     this: Weak<RefCell<App>>,
     _instance: Option<SingleInstance>,
     command_message: u32,
+    message_token: usize,
     _main_window: Option<Window>,
     tray_menu_host: Option<Window>,
     main_handle: Option<WindowHandle>,
@@ -600,14 +642,20 @@ struct App {
     phase: Phase,
     restore_main: bool,
     pending_capture: Option<Receiver<CaptureResult>>,
+    pending_capture_job: Option<JobHandle>,
     pending_copy: Option<Receiver<CopyResult>>,
+    pending_copy_job: Option<JobHandle>,
     pending_update: Option<Receiver<UpdateOutcome>>,
+    pending_update_job: Option<JobHandle>,
     /// A newer published release found by the update check (ADR-0024).
     update_available: Option<ReleaseInfo>,
     update_busy: bool,
+    prepared_update: Option<PreparedUpdate>,
     pending_save: Option<SavingState>,
-    pending_pin_clipboard: Option<Receiver<Result<Bitmap, String>>>,
+    pending_pin_clipboard: Option<Receiver<Result<PreparedClipboardPin, String>>>,
+    pending_pin_clipboard_job: Option<JobHandle>,
     pending_pin_copy: Option<PinCopyState>,
+    pending_pin_copy_job: Option<JobHandle>,
     pending_pin_save: Option<PendingPinSave>,
     pins: Vec<PinState>,
     next_pin_id: u64,
@@ -656,6 +704,7 @@ impl App {
             this: Weak::new(),
             _instance: None,
             command_message: 0,
+            message_token: 0,
             _main_window: None,
             tray_menu_host: None,
             main_handle: None,
@@ -676,13 +725,19 @@ impl App {
             phase: Phase::Idle,
             restore_main: false,
             pending_capture: None,
+            pending_capture_job: None,
             pending_copy: None,
+            pending_copy_job: None,
             pending_update: None,
+            pending_update_job: None,
             update_available: None,
             update_busy: false,
+            prepared_update: None,
             pending_save: None,
             pending_pin_clipboard: None,
+            pending_pin_clipboard_job: None,
             pending_pin_copy: None,
+            pending_pin_copy_job: None,
             pending_pin_save: None,
             pins: Vec::new(),
             next_pin_id: 1,
@@ -705,6 +760,10 @@ impl App {
     }
 
     fn create_ui(&mut self, show_main: bool) -> Result<(), StartupError> {
+        // Every worker wake-up carries this unguessable token. Without it a
+        // same-user process could post an app-defined message id and make the
+        // UI poll the wrong pending task or commit/cancel unrelated state.
+        self.message_token = random_u64()? as usize;
         let configured_hotkey = self.context.config.hotkeys.capture.clone();
         let default_hotkey = HotkeyBinding::default();
         let (capture_hotkey, hotkey_config_error) = match HotkeyBinding::parse(&configured_hotkey) {
@@ -852,7 +911,7 @@ impl App {
         }
 
         if let Some(error) = &self.context.logging_error {
-            log::warn!("file logging unavailable: {error}");
+            setup_errors.push(format!("文件日志不可用：{error}"));
         }
 
         if !show_main && self.tray.is_none() {
@@ -911,6 +970,11 @@ impl App {
             // corner when the work area or resolution changes (ADR-0026).
             WindowEventKind::DisplayChanged => {
                 self.reposition_main_bottom_right();
+                return;
+            }
+            WindowEventKind::DpiChanged { .. } => {
+                self.reposition_main_bottom_right();
+                self.invalidate_main();
                 return;
             }
             WindowEventKind::AppMessage {
@@ -1215,6 +1279,7 @@ impl App {
             || settings.autostart != self.context.config.autostart
             || settings.hide_ui != self.context.config.hide_ui_on_capture
             || settings.disable_notifications != self.context.config.disable_notifications
+            || settings.auto_update != self.context.config.check_updates_on_start
     }
 
     fn header_surface(&self) -> HeaderSurface {
@@ -1426,42 +1491,82 @@ impl App {
             return;
         }
         if message == MSG_CAPTURE_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored capture wake with an invalid token");
+                return;
+            }
             self.on_capture_ready();
             return;
         }
         if message == MSG_COPY_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored copy wake with an invalid token");
+                return;
+            }
             self.on_copy_ready();
             return;
         }
         if message == MSG_UPDATE_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored update wake with an invalid token");
+                return;
+            }
             self.on_update_ready();
             return;
         }
         if message == MSG_SAVE_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored save wake with an invalid token");
+                return;
+            }
             self.on_save_ready();
             return;
         }
         if message == text_input::MSG_TEXT_COMMIT {
+            if lparam as usize != self.message_token {
+                log::warn!("ignored text commit with an invalid token");
+                return;
+            }
             self.commit_text_edit();
             return;
         }
         if message == text_input::MSG_TEXT_CANCEL {
+            if lparam as usize != self.message_token {
+                log::warn!("ignored text cancel with an invalid token");
+                return;
+            }
             self.cancel_text_edit();
             return;
         }
         if message == text_input::MSG_TEXT_MOVED {
-            self.on_text_input_moved(wparam as i32, lparam as i32);
+            if (wparam >> 32) as u32 != self.message_token as u32 {
+                log::warn!("ignored text move with an invalid token");
+                return;
+            }
+            self.on_text_input_moved(wparam as u32 as i32, lparam as i32);
             return;
         }
         if message == MSG_PIN_CLIPBOARD_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored pin-clipboard wake with an invalid token");
+                return;
+            }
             self.on_pin_clipboard_ready();
             return;
         }
         if message == MSG_PIN_COPY_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored pin-copy wake with an invalid token");
+                return;
+            }
             self.on_pin_copy_ready();
             return;
         }
         if message == MSG_PIN_SAVE_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored pin-save wake with an invalid token");
+                return;
+            }
             self.on_pin_save_ready();
             return;
         }
@@ -1578,7 +1683,8 @@ impl App {
         self.set_status("正在抓取屏幕。");
         log::info!("capture requested (restore main window: {restore_main})");
 
-        thread::spawn(move || {
+        let message_token = self.message_token;
+        let job = jobs::spawn_capture(move || {
             if restore_main {
                 // Wait until the hidden main window has actually been composed
                 // out of the desktop before BitBlt reads it (ADR-0003).
@@ -1605,11 +1711,14 @@ impl App {
                 })
             })();
             if sender.send(result).is_ok() {
-                if let Err(error) = main_handle.post_app_message(MSG_CAPTURE_READY, 0, 0) {
+                if let Err(error) =
+                    main_handle.post_app_message(MSG_CAPTURE_READY, message_token, 0)
+                {
                     log::warn!("failed to wake UI after capture: {error}");
                 }
             }
         });
+        self.pending_capture_job = Some(job);
     }
 
     fn on_capture_ready(&mut self) {
@@ -1627,7 +1736,7 @@ impl App {
             }
             Ok(Err(error)) => self.report_failure(format!("截图失败：{error}")),
             Err(TryRecvError::Empty) => {
-                self.report_failure("截图工作线程已发出完成消息，但结果尚未到达。".to_owned())
+                self.pending_capture = Some(receiver);
             }
             Err(TryRecvError::Disconnected) => {
                 self.report_failure("截图工作线程提前终止。".to_owned())
@@ -1716,6 +1825,7 @@ impl App {
             drag_threshold: mouse_drag_threshold(),
             hint: DEFAULT_OVERLAY_HINT.to_owned(),
             document: Document::default(),
+            mosaics_revision: 0,
             selected_annotation: None,
             annotation_adjust: None,
             style_edit_origin: None,
@@ -1758,16 +1868,19 @@ impl App {
         Ok(())
     }
 
-    fn render_overlay(&mut self, index: usize) -> Result<(), String> {
+    fn render_overlay(&mut self, index: usize) -> Result<(), GraphicsFailure> {
+        self.sync_mosaics()?;
         let toolbar_screen = self.toolbar_layout().map(|layout| layout.bounds);
         let editing = self.phase == Phase::Editing;
         let selecting = self.phase == Phase::Selecting;
         let text_editing = self.text_edit.is_some();
         let App { gpu, capture, .. } = self;
-        let gpu = gpu.as_ref().ok_or_else(|| "GPU 上下文不可用".to_owned())?;
+        let gpu = gpu
+            .as_ref()
+            .ok_or_else(|| GraphicsFailure::Message("GPU 上下文不可用".to_owned()))?;
         let capture = capture
             .as_mut()
-            .ok_or_else(|| "截图会话不可用".to_owned())?;
+            .ok_or_else(|| GraphicsFailure::Message("截图会话不可用".to_owned()))?;
         let hint = capture.hint.clone();
         let selection = if capture.active_monitor == Some(index) {
             capture.selection
@@ -1853,7 +1966,7 @@ impl App {
         let slot = capture
             .slots
             .get_mut(index)
-            .ok_or_else(|| "截图遮罩索引无效".to_owned())?;
+            .ok_or_else(|| GraphicsFailure::Message("截图遮罩索引无效".to_owned()))?;
         let slot_bounds = slot.bounds;
         // The magnifier must not hide behind the toolbar window, so its
         // rectangle is handed to the overlay for placement avoidance.
@@ -1866,17 +1979,17 @@ impl App {
                 slot.frame.width(),
                 slot.frame.height(),
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(GraphicsFailure::Render)?;
             slot.renderer = Some(renderer);
         }
         let renderer = slot
             .renderer
             .as_mut()
-            .ok_or_else(|| "渲染器初始化失败".to_owned())?;
+            .ok_or_else(|| GraphicsFailure::Message("渲染器初始化失败".to_owned()))?;
         renderer.set_hint(&hint);
         renderer
-            .set_frame(&slot.frame)
-            .map_err(|error| error.to_string())?;
+            .ensure_frame(&slot.frame)
+            .map_err(GraphicsFailure::Render)?;
         renderer
             .render_annotated(OverlayScene {
                 selection,
@@ -1888,7 +2001,60 @@ impl App {
                 cursor: pointer_assist,
                 toolbar: toolbar_local,
             })
-            .map_err(|error| error.to_string())
+            .map_err(GraphicsFailure::Render)
+    }
+
+    /// Paints an overlay, rebuilding the session GPU stack once if a device was
+    /// removed/reset. The frozen frames and Document stay on the CPU, so the
+    /// retry starts from the same model instead of asking the user to redo work.
+    fn paint_overlay_with_recovery(&mut self, index: usize) {
+        for attempt in 0..2 {
+            match self.render_overlay(index) {
+                Ok(()) => return,
+                Err(GraphicsFailure::Render(error)) if error.is_device_lost() && attempt == 0 => {
+                    log::warn!("overlay graphics device lost; rebuilding: {error}");
+                    if let Err(recovery_error) = self.rebuild_gpu_after_loss() {
+                        self.fail_capture_for_graphics_loss(&recovery_error);
+                        return;
+                    }
+                }
+                Err(error) => {
+                    let lost = matches!(
+                        &error,
+                        GraphicsFailure::Render(render_error) if render_error.is_device_lost()
+                    );
+                    log::warn!("overlay render failed: {error}");
+                    if lost {
+                        self.fail_capture_for_graphics_loss(&error.to_string());
+                    } else {
+                        self.show_capture_hint("遮罩绘制失败，请重试或按 Esc 取消。".to_owned());
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Replaces the UI-thread device and drops every renderer tied to the old
+    /// device. Each renderer lazily recreates its swap chain from the retained
+    /// CPU frame on the next paint.
+    fn rebuild_gpu_after_loss(&mut self) -> Result<(), String> {
+        let gpu = GpuContext::new().map_err(|error| error.to_string())?;
+        self.gpu = Some(gpu);
+        if let Some(capture) = self.capture.as_mut() {
+            for slot in &mut capture.slots {
+                slot.renderer = None;
+            }
+        }
+        self.invalidate_overlays();
+        log::info!("GPU stack rebuilt after device loss");
+        Ok(())
+    }
+
+    fn fail_capture_for_graphics_loss(&mut self, error: &str) {
+        let message = format!("图形设备丢失且无法恢复，已结束本次截图：{error}");
+        self.report_failure(message.clone());
+        self.notify_tray("Dimple 截图", &message);
     }
 
     fn on_overlay_event(&mut self, event: WindowEvent) {
@@ -1910,11 +2076,7 @@ impl App {
         };
 
         match event.kind {
-            WindowEventKind::Paint => {
-                if let Err(error) = self.render_overlay(index) {
-                    log::warn!("overlay render failed: {error}");
-                }
-            }
+            WindowEventKind::Paint => self.paint_overlay_with_recovery(index),
             WindowEventKind::MouseDown { x, y, .. } if self.phase == Phase::Selecting => {
                 self.on_pointer_down(index, PointI::new(x, y));
             }
@@ -1937,7 +2099,9 @@ impl App {
                 self.on_editing_pointer_up(index, PointI::new(x, y), modifiers.shift);
             }
             WindowEventKind::Activated { active: false } => self.on_session_deactivated(),
-            WindowEventKind::DisplayChanged => self.on_session_display_changed(),
+            WindowEventKind::DisplayChanged | WindowEventKind::DpiChanged { .. } => {
+                self.on_session_display_changed();
+            }
             WindowEventKind::MouseRightUp { .. } => self.on_right_click(),
             WindowEventKind::KeyDown {
                 virtual_key,
@@ -2374,10 +2538,13 @@ impl App {
 
     /// Monitor topology changed during a session: the frozen frames no longer
     /// match the desktop, so the session is cancelled silently (interaction
-    /// spec 3.6). Copy/save tasks already derived from the frozen frames are
-    /// left to finish on their own.
+    /// spec 3.6). Tasks already derived from the frozen frames keep their own
+    /// buffers, but their results are abandoned with the session.
     fn on_session_display_changed(&mut self) {
-        if !matches!(self.phase, Phase::Selecting | Phase::Editing) {
+        if !matches!(
+            self.phase,
+            Phase::Selecting | Phase::Editing | Phase::Copying | Phase::Saving
+        ) {
             return;
         }
         log::info!("session cancelled: display configuration changed");
@@ -2672,6 +2839,9 @@ impl App {
         // Dropping the receiver makes the worker's send fail, so it can never
         // post a completion message or publish to the clipboard later.
         self.pending_copy = None;
+        if let Some(job) = self.pending_copy_job.take() {
+            job.cancel();
+        }
         self.phase = Phase::Editing;
         let hint = self.current_editing_hint();
         if let Some(capture) = self.capture.as_mut() {
@@ -3011,7 +3181,7 @@ impl App {
             .and_then(|capture| capture.document.items.get(annotation_index))
             .is_some_and(|annotation| matches!(annotation.shape, AnnotationShape::Mosaic { .. }));
         let mosaic_source = if is_mosaic {
-            match self.selection_image_excluding(annotation_index) {
+            match self.mosaic_source_image(annotation_index) {
                 Ok(image) => Some(image),
                 Err(error) => {
                     log::warn!("cannot prepare mosaic edit source: {error}");
@@ -3326,7 +3496,9 @@ impl App {
             WindowEventKind::Paint => {}
             WindowEventKind::Activated { active: false } => self.on_session_deactivated(),
             WindowEventKind::Activated { .. } => {}
-            WindowEventKind::DisplayChanged => self.on_session_display_changed(),
+            WindowEventKind::DisplayChanged | WindowEventKind::DpiChanged { .. } => {
+                self.on_session_display_changed();
+            }
             WindowEventKind::MouseRightUp { .. } => self.on_right_click(),
             WindowEventKind::KeyDown {
                 virtual_key,
@@ -3698,55 +3870,131 @@ impl App {
         }
     }
 
-    fn final_image(&self) -> Result<Bitmap, String> {
+    fn final_image(&mut self) -> Result<Bitmap, String> {
         self.selection_image(None)
     }
 
-    fn selection_image_excluding(&self, excluded: usize) -> Result<Bitmap, String> {
-        self.selection_image(Some(excluded))
+    fn mosaic_source_image(&mut self, mosaic_index: usize) -> Result<Bitmap, String> {
+        self.selection_image(Some(mosaic_index))
     }
 
-    fn selection_image(&self, excluded: Option<usize>) -> Result<Bitmap, String> {
-        let gpu = self
-            .gpu
-            .as_ref()
-            .ok_or_else(|| "GPU 上下文不可用".to_owned())?;
-        let capture = self
-            .capture
-            .as_ref()
-            .ok_or_else(|| "截图会话不可用".to_owned())?;
-        let selection = capture.selection.ok_or_else(|| "没有选区".to_owned())?;
-        let active = capture
-            .active_monitor
-            .ok_or_else(|| "没有活动显示器".to_owned())?;
-        let slot = capture
-            .slots
-            .get(active)
-            .ok_or_else(|| "截图遮罩不可用".to_owned())?;
-        let base = slot
-            .frame
-            .crop(selection)
-            .map_err(|error| format!("无法截取选区：{error}"))?;
-        if let Some(excluded) = excluded {
-            let remaining: Vec<Annotation> = capture
+    fn selection_image(&mut self, mosaic_index: Option<usize>) -> Result<Bitmap, String> {
+        match self
+            .sync_mosaics()
+            .and_then(|()| self.selection_image_once(mosaic_index))
+        {
+            Ok(image) => Ok(image),
+            Err(GraphicsFailure::Render(error)) if error.is_device_lost() => {
+                log::warn!("graphics device lost while composing image; rebuilding: {error}");
+                if let Err(recovery_error) = self.rebuild_gpu_after_loss() {
+                    let message = format!("图形设备丢失且无法恢复：{recovery_error}");
+                    self.report_failure(message.clone());
+                    self.notify_tray("Dimple 截图", &message);
+                    return Err(message);
+                }
+                match self
+                    .sync_mosaics()
+                    .and_then(|()| self.selection_image_once(mosaic_index))
+                {
+                    Ok(image) => Ok(image),
+                    Err(GraphicsFailure::Render(error)) if error.is_device_lost() => {
+                        self.fail_capture_for_graphics_loss(&error.to_string());
+                        Err(format!("无法生成图片：{error}"))
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Re-samples baked mosaic blocks after content changes below them. Earlier
+    /// mosaics are refreshed first, so a later mosaic observes the same
+    /// composited layers that the final rasterizer will draw.
+    fn sync_mosaics(&mut self) -> Result<(), GraphicsFailure> {
+        let (revision, mosaics) = {
+            let Some(capture) = self.capture.as_ref() else {
+                return Ok(());
+            };
+            let revision = capture.document.revision();
+            if revision == capture.mosaics_revision {
+                return Ok(());
+            }
+            let mosaics: Vec<(usize, RectI, i32)> = capture
                 .document
                 .items
                 .iter()
                 .enumerate()
-                .filter(|(index, _)| *index != excluded)
-                .map(|(_, annotation)| annotation.clone())
+                .filter_map(|(index, annotation)| match &annotation.shape {
+                    AnnotationShape::Mosaic {
+                        bounds, block_size, ..
+                    } => Some((index, *bounds, *block_size)),
+                    _ => None,
+                })
                 .collect();
-            if remaining.is_empty() {
+            (revision, mosaics)
+        };
+        for (index, bounds, block_size) in mosaics {
+            let source = self.selection_image_once(Some(index))?;
+            let blocks = sample_mosaic_blocks(&source, bounds, block_size);
+            if let Some(capture) = self.capture.as_mut() {
+                if let Some(annotation) = capture.document.items.get_mut(index) {
+                    if let AnnotationShape::Mosaic {
+                        blocks: existing, ..
+                    } = &mut annotation.shape
+                    {
+                        *existing = blocks;
+                    }
+                }
+            }
+        }
+        if let Some(capture) = self.capture.as_mut() {
+            capture.mosaics_revision = revision;
+        }
+        Ok(())
+    }
+
+    fn selection_image_once(&self, mosaic_index: Option<usize>) -> Result<Bitmap, GraphicsFailure> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| GraphicsFailure::Message("GPU 上下文不可用".to_owned()))?;
+        let capture = self
+            .capture
+            .as_ref()
+            .ok_or_else(|| GraphicsFailure::Message("截图会话不可用".to_owned()))?;
+        let selection = capture
+            .selection
+            .ok_or_else(|| GraphicsFailure::Message("没有选区".to_owned()))?;
+        let active = capture
+            .active_monitor
+            .ok_or_else(|| GraphicsFailure::Message("没有活动显示器".to_owned()))?;
+        let slot = capture
+            .slots
+            .get(active)
+            .ok_or_else(|| GraphicsFailure::Message("截图遮罩不可用".to_owned()))?;
+        let base = slot
+            .frame
+            .crop(selection)
+            .map_err(|error| GraphicsFailure::Message(format!("无法截取选区：{error}")))?;
+        if let Some(mosaic_index) = mosaic_index {
+            // A mosaic resamples only the layers below it. Including layers
+            // above would bake their pixels into the blocks and then draw them
+            // again, producing double blending and ghost pixels.
+            let below = capture
+                .document
+                .items
+                .get(..mosaic_index.min(capture.document.items.len()))
+                .unwrap_or_default();
+            if below.is_empty() {
                 return Ok(base);
             }
-            return rasterize_annotations(gpu, &base, &remaining)
-                .map_err(|error| format!("无法生成马赛克编辑源图：{error}"));
+            return rasterize_annotations(gpu, &base, below).map_err(GraphicsFailure::Render);
         }
         if capture.document.items.is_empty() {
             return Ok(base);
         }
-        rasterize_annotations(gpu, &base, &capture.document.items)
-            .map_err(|error| format!("无法生成最终图片：{error}"))
+        rasterize_annotations(gpu, &base, &capture.document.items).map_err(GraphicsFailure::Render)
     }
 
     fn toolbar_layout(&self) -> Option<ToolbarLayout> {
@@ -4042,21 +4290,26 @@ impl App {
         }
         self.invalidate_overlays();
 
-        thread::spawn(move || {
+        let message_token = self.message_token;
+        let job = jobs::spawn_cpu(move |cancel| {
             let result = (|| -> Result<CopyPayload, String> {
                 // WIC and COM are initialized on this worker thread; the UI
                 // thread only opens the clipboard once both formats are ready.
                 let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
                 let dib = clipboard::dibv5_bytes(&cropped).map_err(|error| error.to_string())?;
+                if cancel.is_cancelled() {
+                    return Err("复制已取消".to_owned());
+                }
                 let png = encode_png(&cropped).map_err(|error| error.to_string())?;
                 Ok(CopyPayload { dib, png })
             })();
             if sender.send(result).is_ok() {
-                if let Err(error) = main_handle.post_app_message(MSG_COPY_READY, 0, 0) {
+                if let Err(error) = main_handle.post_app_message(MSG_COPY_READY, message_token, 0) {
                     log::warn!("failed to wake UI after clipboard encoding: {error}");
                 }
             }
         });
+        self.pending_copy_job = Some(job);
     }
 
     fn on_copy_ready(&mut self) {
@@ -4076,10 +4329,7 @@ impl App {
                 return;
             }
             Err(TryRecvError::Empty) => {
-                self.copy_failed(
-                    "复制工作线程已发出完成消息，但结果尚未到达。",
-                    "复制失败，按 Enter 重试，Esc 取消。",
-                );
+                self.pending_copy = Some(receiver);
                 return;
             }
             Err(TryRecvError::Disconnected) => {
@@ -4091,23 +4341,27 @@ impl App {
             }
         };
 
-        if clipboard::sequence_number() != self.copy_sequence {
-            self.copy_failed(
-                "剪贴板已被其他程序修改，未覆盖用户新内容",
-                "剪贴板已变化，未覆盖；按 Enter 重试，Esc 取消。",
-            );
-            return;
-        }
         let Some(main_handle) = self.main_handle else {
             self.copy_failed("主窗口不可用", "复制失败，按 Enter 重试，Esc 取消。");
             return;
         };
-        if let Err(error) = clipboard::publish_image(main_handle, &payload.dib, &payload.png) {
-            self.copy_failed(
-                &format!("写入剪贴板失败：{error}"),
-                "写入剪贴板失败，按 Enter 重试，Esc 取消。",
-            );
-            return;
+        match clipboard::publish_image(main_handle, self.copy_sequence, &payload.dib, &payload.png)
+        {
+            Ok(()) => {}
+            Err(PublishError::Changed) => {
+                self.copy_failed(
+                    "剪贴板已被其他程序修改，未覆盖用户新内容",
+                    "剪贴板已变化，未覆盖；按 Enter 重试，Esc 取消。",
+                );
+                return;
+            }
+            Err(PublishError::Platform(error)) => {
+                self.copy_failed(
+                    &format!("写入剪贴板失败：{error}"),
+                    "写入剪贴板失败，按 Enter 重试，Esc 取消。",
+                );
+                return;
+            }
         }
 
         let dimensions = self
@@ -4176,29 +4430,32 @@ impl App {
         self.hide_toolbar();
         let worker_destination = destination.clone();
         let (sender, receiver) = mpsc::channel();
-        self.pending_save = Some(SavingState {
-            receiver,
-            destination,
-            cancel_requested: false,
-            close_after_save: false,
-        });
         if let Some(capture) = self.capture.as_mut() {
             capture.hint = "正在保存。".to_owned();
         }
         self.invalidate_overlays();
         log::info!("save requested");
 
-        thread::spawn(move || {
-            let result = save_image_to_temp(&cropped, &worker_destination);
+        let message_token = self.message_token;
+        let job = jobs::spawn_cpu(move |cancel| {
+            let result =
+                save_image_to_temp_with_cancel(&cropped, &worker_destination, Some(&cancel));
             let temporary = result.as_ref().ok().cloned();
             if sender.send(result).is_ok() {
-                if let Err(error) = main_handle.post_app_message(MSG_SAVE_READY, 0, 0) {
+                if let Err(error) = main_handle.post_app_message(MSG_SAVE_READY, message_token, 0) {
                     log::warn!("failed to wake UI after saving: {error}");
                 }
             } else if let Some(temporary) = temporary {
                 // The UI abandoned this save before receiving the result.
                 let _ = fs::remove_file(temporary);
             }
+        });
+        self.pending_save = Some(SavingState {
+            receiver,
+            job,
+            destination,
+            cancel_requested: false,
+            close_after_save: false,
         });
     }
 
@@ -4209,23 +4466,24 @@ impl App {
         let Some(saving) = self.pending_save.take() else {
             return;
         };
-        let SavingState {
-            receiver,
-            destination,
-            cancel_requested,
-            close_after_save,
-        } = saving;
-        let result = match receiver.try_recv() {
+        let result = match saving.receiver.try_recv() {
             Ok(result) => result,
-            Err(TryRecvError::Empty) => Err(SaveFailure::new(
-                "保存结果尚未返回",
-                "save worker posted a completion message before its channel send",
-            )),
+            Err(TryRecvError::Empty) => {
+                self.pending_save = Some(saving);
+                return;
+            }
             Err(TryRecvError::Disconnected) => Err(SaveFailure::new(
                 "保存任务提前终止",
                 "save worker disconnected before sending a result",
             )),
         };
+        let SavingState {
+            receiver: _,
+            job: _,
+            destination,
+            cancel_requested,
+            close_after_save,
+        } = saving;
 
         if cancel_requested {
             match result {
@@ -4249,8 +4507,8 @@ impl App {
                     let summary = io_error_summary(&error).to_owned();
                     let detail = format!(
                         "failed to commit save {} -> {}: {error}",
-                        temporary.display(),
-                        destination.display()
+                        path_label(&temporary),
+                        path_label(&destination)
                     );
                     self.save_failed(SaveFailure::new(summary, detail));
                     return;
@@ -4279,6 +4537,7 @@ impl App {
             return;
         }
         saving.cancel_requested = true;
+        saving.job.cancel();
         if let Some(capture) = self.capture.as_mut() {
             capture.hint = "正在取消保存。".to_owned();
         }
@@ -4340,6 +4599,7 @@ impl App {
     fn copy_failed(&mut self, log_message: &str, hint: &str) {
         log::warn!("copy failed: {log_message}");
         self.pending_copy = None;
+        self.pending_copy_job = None;
         if !matches!(self.phase, Phase::Copying | Phase::Editing) {
             return;
         }
@@ -4388,6 +4648,86 @@ impl App {
         if let Some(state) = self.ime_modes.as_ref() {
             ime::close_keyboard(state);
         }
+    }
+
+    fn discard_pending_save(&mut self) {
+        if let Some(saving) = self.pending_save.take() {
+            saving.job.cancel();
+            if let Ok(Ok(temporary)) = saving.receiver.try_recv() {
+                let _ = fs::remove_file(temporary);
+            }
+        }
+    }
+
+    fn discard_pending_pin_save(&mut self) {
+        if let Some(saving) = self.pending_pin_save.take() {
+            saving.job.cancel();
+            if let Ok(Ok(temporary)) = saving.receiver.try_recv() {
+                let _ = fs::remove_file(temporary);
+            }
+        }
+    }
+
+    /// Gives an in-flight save a short bounded window to publish its temporary
+    /// path so this thread can remove it before process teardown. A queued task
+    /// is cancelled and returns immediately through a disconnected channel.
+    fn drain_pending_saves_for_exit(&mut self) {
+        const EXIT_SAVE_GRACE: Duration = Duration::from_secs(2);
+        if let Some(saving) = self.pending_save.take() {
+            saving.job.cancel();
+            match saving.receiver.recv_timeout(EXIT_SAVE_GRACE) {
+                Ok(Ok(temporary)) => {
+                    let _ = fs::remove_file(temporary);
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    log::warn!("save worker did not finish cleanup within the exit grace period");
+                }
+            }
+        }
+        if let Some(saving) = self.pending_pin_save.take() {
+            saving.job.cancel();
+            match saving.receiver.recv_timeout(EXIT_SAVE_GRACE) {
+                Ok(Ok(temporary)) => {
+                    let _ = fs::remove_file(temporary);
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    log::warn!(
+                        "pin save worker did not finish cleanup within the exit grace period"
+                    );
+                }
+            }
+        }
+    }
+
+    fn cancel_capture_jobs(&mut self) {
+        if let Some(job) = self.pending_capture_job.take() {
+            job.cancel();
+        }
+        self.pending_capture = None;
+        if let Some(job) = self.pending_copy_job.take() {
+            job.cancel();
+        }
+        self.pending_copy = None;
+        self.discard_pending_save();
+    }
+
+    fn cancel_all_background_jobs(&mut self) {
+        self.cancel_capture_jobs();
+        if let Some(job) = self.pending_update_job.take() {
+            job.cancel();
+        }
+        self.pending_update = None;
+        if let Some(job) = self.pending_pin_clipboard_job.take() {
+            job.cancel();
+        }
+        self.pending_pin_clipboard = None;
+        if let Some(job) = self.pending_pin_copy_job.take() {
+            job.cancel();
+        }
+        self.pending_pin_copy = None;
+        self.discard_pending_pin_save();
     }
 
     /// Opens the native text input at `local` (selection-local anchor).
@@ -4461,7 +4801,14 @@ impl App {
         let Some(main) = self.main_handle else {
             return;
         };
-        let input = match text_input::TextInput::create(overlay, screen, size, style.color, main) {
+        let input = match text_input::TextInput::create(
+            overlay,
+            screen,
+            size,
+            style.color,
+            main,
+            self.message_token,
+        ) {
             Ok(input) => input,
             Err(error) => {
                 log::warn!("failed to open text input: {error}");
@@ -4499,10 +4846,30 @@ impl App {
     /// Commits the text input (spec 3.5): empty text produces no primitive —
     /// and removes an existing one when it was being re-edited.
     fn commit_text_edit(&mut self) {
-        let Some(info) = self.text_edit.take() else {
+        let Some(info) = self.text_edit.as_ref() else {
             return;
         };
         let text = info.input.text();
+        let extent = if text.trim().is_empty() {
+            None
+        } else {
+            match measure_text(&text, info.size) {
+                Ok((width, height)) => Some(TextExtent::new(width, height)),
+                Err(error) => {
+                    log::warn!("failed to measure text annotation: {error}");
+                    // Keep the native EDIT alive so the user can shorten the
+                    // text. Never commit an estimated box for a primitive that
+                    // the renderer will reject on every later frame.
+                    self.show_capture_hint(
+                        "文本过大，无法生成标注；请缩短文本或减少换行。".to_owned(),
+                    );
+                    return;
+                }
+            }
+        };
+        let Some(info) = self.text_edit.take() else {
+            return;
+        };
         if let Err(error) = info.input.destroy() {
             log::warn!("failed to destroy text input: {error}");
         }
@@ -4516,13 +4883,7 @@ impl App {
             self.show_toolbar();
             return;
         }
-        let extent = match measure_text(&text, info.size) {
-            Ok((width, height)) => TextExtent::new(width, height),
-            Err(error) => {
-                log::warn!("failed to measure text annotation: {error}");
-                TextExtent::estimate(&text, info.size)
-            }
-        };
+        let extent = extent.unwrap_or_else(|| TextExtent::new(0, 0));
         let after = Annotation::text(info.anchor, text, info.size, extent, info.style);
         if let Some(capture) = self.capture.as_mut() {
             match info.edit_index {
@@ -4598,11 +4959,10 @@ impl App {
         self.drop_text_edit();
         self.restore_session_ime();
         let restore_main = self.restore_main;
-        self.pending_capture = None;
-        self.pending_copy = None;
-        self.pending_save = None;
+        self.cancel_capture_jobs();
         self.capture = None;
         self.gpu = None;
+        clear_text_raster_cache();
         self.phase = Phase::Idle;
         self.restore_main = false;
         if restore_main {
@@ -4617,11 +4977,10 @@ impl App {
         self.drop_text_edit();
         self.restore_session_ime();
         let restore_main = self.restore_main;
-        self.pending_capture = None;
-        self.pending_copy = None;
-        self.pending_save = None;
+        self.cancel_capture_jobs();
         self.capture = None;
         self.gpu = None;
+        clear_text_raster_cache();
         self.phase = Phase::Idle;
         self.restore_main = false;
         if restore_main || self.active_tab == MainTab::Home {
@@ -4676,16 +5035,14 @@ impl App {
         self.exiting = true;
         self.drop_text_edit();
         self.restore_session_ime();
-        self.pending_capture = None;
-        self.pending_copy = None;
-        self.pending_save = None;
-        self.pending_pin_clipboard = None;
-        self.pending_pin_copy = None;
-        self.pending_pin_save = None;
+        self.drain_pending_saves_for_exit();
+        self.cancel_all_background_jobs();
+        self.prepared_update = None;
         self.pins.clear();
         self.effects.clear();
         self.capture = None;
         self.gpu = None;
+        clear_text_raster_cache();
         self.settings = None;
         self.active_tab = MainTab::Home;
         self.phase = Phase::Idle;
@@ -4700,12 +5057,9 @@ impl App {
     fn shutdown(&mut self) {
         self.drop_text_edit();
         self.restore_session_ime();
-        self.pending_capture = None;
-        self.pending_copy = None;
-        self.pending_save = None;
-        self.pending_pin_clipboard = None;
-        self.pending_pin_copy = None;
-        self.pending_pin_save = None;
+        self.drain_pending_saves_for_exit();
+        self.cancel_all_background_jobs();
+        self.prepared_update = None;
         self.pins.clear();
         self.effects.clear();
         self.capture = None;
@@ -4795,6 +5149,9 @@ impl App {
     /// Label of the update action row: busy state, the download action for a
     /// discovered release, or the plain check action (interaction spec 3.8).
     fn update_action_label(&self) -> String {
+        if let Some(prepared) = self.prepared_update.as_ref() {
+            return format!("重启并安装 v{}", prepared.version);
+        }
         if self.update_busy {
             return "检查中…".to_owned();
         }
@@ -4808,6 +5165,16 @@ impl App {
     /// release already found (ADR-0024).
     fn on_update_action(&mut self) {
         if self.update_busy {
+            return;
+        }
+        if self.prepared_update.is_some() {
+            if self.phase != Phase::Idle {
+                self.set_settings_status("请先结束当前截图，再安装已下载的更新。");
+                return;
+            }
+            if let Some(prepared) = self.prepared_update.take() {
+                self.install_prepared_update(prepared);
+            }
             return;
         }
         if self.update_available.is_some() {
@@ -4828,15 +5195,17 @@ impl App {
         self.pending_update = Some(receiver);
         let current = update::current_version().to_owned();
         let main_handle = self.main_handle;
-        std::thread::spawn(move || {
+        let message_token = self.message_token;
+        let job = jobs::spawn_network(move || {
             let outcome = UpdateOutcome::Check(
                 update::check_for_update(&current).map_err(|error| error.to_string()),
             );
             let _ = sender.send(outcome);
             if let Some(handle) = main_handle {
-                let _ = handle.post_app_message(MSG_UPDATE_READY, 0, 0);
+                let _ = handle.post_app_message(MSG_UPDATE_READY, message_token, 0);
             }
         });
+        self.pending_update_job = Some(job);
         if !quiet {
             if let Some(settings) = self.settings.as_mut() {
                 settings.update_label = "检查中…".to_owned();
@@ -4860,7 +5229,8 @@ impl App {
         let (sender, receiver) = mpsc::channel();
         self.pending_update = Some(receiver);
         let main_handle = self.main_handle;
-        std::thread::spawn(move || {
+        let message_token = self.message_token;
+        let job = jobs::spawn_network(move || {
             let outcome = UpdateOutcome::Download((|| {
                 let dir = crate::paths::update_cache_dir().map_err(|error| error.to_string())?;
                 std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
@@ -4872,9 +5242,10 @@ impl App {
             })());
             let _ = sender.send(outcome);
             if let Some(handle) = main_handle {
-                let _ = handle.post_app_message(MSG_UPDATE_READY, 0, 0);
+                let _ = handle.post_app_message(MSG_UPDATE_READY, message_token, 0);
             }
         });
+        self.pending_update_job = Some(job);
     }
 
     /// Consumes the finished update task and advances the flow (ADR-0024).
@@ -4882,9 +5253,24 @@ impl App {
         let Some(receiver) = self.pending_update.take() else {
             return;
         };
-        let Ok(outcome) = receiver.try_recv() else {
-            return;
+        let outcome = match receiver.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => {
+                self.pending_update = Some(receiver);
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.update_busy = false;
+                self.pending_update = None;
+                self.pending_update_job = None;
+                if self.settings.is_some() {
+                    self.set_settings_status("更新任务提前终止，请重试。");
+                }
+                self.invalidate_main();
+                return;
+            }
         };
+        self.pending_update_job = None;
         self.update_busy = false;
         match outcome {
             UpdateOutcome::Check(result) => match result {
@@ -4926,30 +5312,26 @@ impl App {
             },
             UpdateOutcome::Download(result) => match result {
                 Ok((zip, sha)) => {
-                    // Record the installed tag before restarting so the same
-                    // release is never offered twice (ADR-0024).
-                    if let Some(release) = self.update_available.as_ref() {
-                        self.context.config.updated_to = Some(release.version.clone());
-                        let _ = self.context.config.save(&self.context.paths.settings_file);
-                    }
-                    let exe = match update::current_exe_path() {
-                        Ok(exe) => exe,
-                        Err(error) => {
-                            self.set_settings_status(&format!("更新失败：{error}。"));
-                            return;
-                        }
-                    };
-                    if let Err(error) = update::spawn_updater(std::process::id(), &zip, &sha, &exe)
-                    {
-                        log::warn!("update install failed: {error}");
-                        self.set_settings_status(&format!("更新失败：{error}。"));
+                    let Some(release) = self.update_available.as_ref() else {
+                        log::warn!("update download completed without release metadata");
                         return;
+                    };
+                    let prepared = PreparedUpdate {
+                        version: release.version.clone(),
+                        zip,
+                        sha256_file: sha,
+                    };
+                    if self.phase == Phase::Idle {
+                        self.install_prepared_update(prepared);
+                    } else {
+                        let version = prepared.version.clone();
+                        self.prepared_update = Some(prepared);
+                        if self.settings.is_some() {
+                            self.set_settings_status(&format!(
+                                "新版本 v{version} 已下载；结束当前截图后点击“重启并安装”完成更新。"
+                            ));
+                        }
                     }
-                    if self.settings.is_some() {
-                        self.set_settings_status("更新已就绪，正在重启…");
-                    }
-                    self.invalidate_main();
-                    self.request_exit();
                 }
                 Err(error) => {
                     log::warn!("update download failed: {error}");
@@ -4964,6 +5346,56 @@ impl App {
             settings.update_label = label;
         }
         self.invalidate_main();
+    }
+
+    /// Hands a downloaded release to the detached updater. The pending tag is
+    /// persisted instead of `updated_to`; only the restarted binary confirms it
+    /// at startup, so any failure keeps the release offerable.
+    fn install_prepared_update(&mut self, prepared: PreparedUpdate) {
+        if self.phase != Phase::Idle {
+            self.prepared_update = Some(prepared);
+            self.set_settings_status("请先结束当前截图，再安装已下载的更新。");
+            return;
+        }
+        let exe = match update::current_exe_path() {
+            Ok(exe) => exe,
+            Err(error) => {
+                self.prepared_update = Some(prepared);
+                self.set_settings_status(&format!("更新失败：{error}。"));
+                return;
+            }
+        };
+        let previous_pending = self.context.config.pending_update.clone();
+        let mut with_pending = self.context.config.clone();
+        with_pending.pending_update = Some(prepared.version.clone());
+        if let Err(error) = with_pending.save(&self.context.paths.settings_file) {
+            self.prepared_update = Some(prepared);
+            self.set_settings_status(&format!("更新失败：无法保存更新状态：{error}。"));
+            return;
+        }
+        self.context.config = with_pending;
+        if let Err(error) = update::spawn_updater(
+            std::process::id(),
+            &prepared.zip,
+            &prepared.sha256_file,
+            &exe,
+        ) {
+            log::warn!("update install failed: {error}");
+            let mut rollback = self.context.config.clone();
+            rollback.pending_update = previous_pending;
+            if let Err(save_error) = rollback.save(&self.context.paths.settings_file) {
+                log::warn!("failed to roll back pending update state: {save_error}");
+            }
+            self.context.config = rollback;
+            self.prepared_update = Some(prepared);
+            self.set_settings_status(&format!("更新失败：{error}。"));
+            return;
+        }
+        if self.settings.is_some() {
+            self.set_settings_status("更新已就绪，正在重启…");
+        }
+        self.invalidate_main();
+        self.request_exit();
     }
 
     fn invoke_hotkey_control(&mut self, control: HotkeyControl) {
@@ -5453,70 +5885,109 @@ impl App {
         if let Some(copy) = self.pending_pin_copy.as_mut() {
             if clipboard::sequence_number() == copy.sequence {
                 copy.pending_clipboard_pin = true;
-                self.set_status("正在准备剪贴板图片。");
+                self.set_status("正在准备剪贴板内容。");
                 return;
             }
         }
-        let image = match clipboard::read_image(main_handle) {
-            Ok(Some(image)) => image,
+        let content = match clipboard::read_content(main_handle) {
+            Ok(Some(content)) => content,
             Ok(None) => {
-                log::info!("pin clipboard requested but clipboard has no image");
-                self.notify_tray("Dimple 贴图", "剪贴板中没有图片。");
-                self.set_status("剪贴板中没有图片。");
+                log::info!("pin clipboard requested but clipboard has no image or text");
+                self.notify_tray("Dimple 贴图", "剪贴板中没有可贴图的图片或文字。");
+                self.set_status("剪贴板中没有可贴图的图片或文字。");
                 return;
             }
             Err(error) => {
-                self.pin_operation_failed(&format!("读取剪贴板图片失败：{error}"));
+                self.pin_operation_failed(&format!("读取剪贴板内容失败：{error}"));
                 return;
             }
         };
+        let text_dpi = cursor_position()
+            .ok()
+            .and_then(|point| {
+                let monitors = enumerate_monitors().ok()?;
+                pin_monitor_at(point, &monitors).map(|monitor| monitor.dpi.max(96))
+            })
+            .unwrap_or(96);
         let (sender, receiver) = mpsc::channel();
         self.pending_pin_clipboard = Some(receiver);
-        thread::spawn(move || {
-            let result = (|| -> Result<Bitmap, String> {
-                let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
-                match image {
-                    ClipboardImageData::Png(bytes) => {
-                        decode_png_scaled(&bytes, 0).map_err(|error| error.to_string())
+        let message_token = self.message_token;
+        let job = jobs::spawn_cpu(move |cancel| {
+            let result = (|| -> Result<PreparedClipboardPin, String> {
+                if cancel.is_cancelled() {
+                    return Err("读取已取消".to_owned());
+                }
+                match content {
+                    ClipboardContent::Image(image) => {
+                        let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+                        let image = match image {
+                            ClipboardImageData::Png(bytes) => {
+                                decode_png_scaled(&bytes, 0).map_err(|error| error.to_string())?
+                            }
+                            ClipboardImageData::Dib(bytes) => {
+                                decode_dib(&bytes).map_err(|error| error.to_string())?
+                            }
+                        };
+                        Ok(PreparedClipboardPin::Image(image))
                     }
-                    ClipboardImageData::Dib(bytes) => {
-                        decode_dib(&bytes).map_err(|error| error.to_string())
+                    ClipboardContent::Text(text) => {
+                        if let Some(message) = text_pin_limit_error(&text) {
+                            return Err(message);
+                        }
+                        let image =
+                            render_text_pin(&text, text_dpi).map_err(|error| error.to_string())?;
+                        Ok(PreparedClipboardPin::Text { text, image })
                     }
                 }
             })();
             if sender.send(result).is_ok() {
-                if let Err(error) = main_handle.post_app_message(MSG_PIN_CLIPBOARD_READY, 0, 0) {
+                if let Err(error) =
+                    main_handle.post_app_message(MSG_PIN_CLIPBOARD_READY, message_token, 0)
+                {
                     log::warn!("failed to wake UI after clipboard image decode: {error}");
                 }
             }
         });
+        self.pending_pin_clipboard_job = Some(job);
     }
 
     fn on_pin_clipboard_ready(&mut self) {
         let Some(receiver) = self.pending_pin_clipboard.take() else {
             return;
         };
-        let image = match receiver.try_recv() {
-            Ok(Ok(bitmap)) => bitmap,
+        let prepared = match receiver.try_recv() {
+            Ok(Ok(prepared)) => prepared,
             Ok(Err(error)) => {
-                self.pin_operation_failed(&format!("无法读取剪贴板图片：{error}"));
+                self.pin_operation_failed(&format!("无法读取剪贴板内容：{error}"));
                 return;
             }
             Err(TryRecvError::Empty) => {
-                self.pin_operation_failed("无法读取剪贴板图片：结果尚未返回，请重试。");
+                self.pending_pin_clipboard = Some(receiver);
                 return;
             }
             Err(TryRecvError::Disconnected) => {
-                self.pin_operation_failed("无法读取剪贴板图片：工作线程提前结束，请重试。");
+                self.pin_operation_failed("无法读取剪贴板内容：工作线程提前结束，请重试。");
                 return;
             }
         };
-        if let Err(error) = self.create_pin_from_clipboard(image) {
+        self.pending_pin_clipboard_job = None;
+        let created = match prepared {
+            PreparedClipboardPin::Image(image) => self.create_pin_from_clipboard(image, None),
+            PreparedClipboardPin::Text { text, image } => {
+                self.create_pin_from_clipboard(image, Some(Arc::new(text)))
+            }
+        };
+        if let Err(error) = created {
             self.pin_operation_failed(&format!("无法创建贴图：{error}"));
         }
     }
 
-    fn create_pin_from_clipboard(&mut self, source: Bitmap) -> Result<(), String> {
+    fn create_pin_from_clipboard(
+        &mut self,
+        source: Bitmap,
+        text: Option<Arc<String>>,
+    ) -> Result<(), String> {
+        let is_text = text.is_some();
         let source = Arc::new(source);
         let monitors = enumerate_monitors().unwrap_or_default();
         let cursor = cursor_position().ok();
@@ -5536,14 +6007,18 @@ impl App {
         let raw_position =
             PointI::new(base.x.saturating_add(offset), base.y.saturating_add(offset));
         let position = clamp_pin_position(raw_position, display_size, work_area);
-        let outcome = self.create_pin(source, zoom, position)?;
+        let outcome = self.create_pin(source, zoom, position, text)?;
         match outcome {
             PinCreateOutcome::Created(id) => {
-                log::info!("pin created from clipboard (id {id}, zoom {zoom}%)");
+                log::info!("pin created from clipboard (id {id}, zoom {zoom}%, text={is_text})");
             }
             PinCreateOutcome::AlreadyExists(id) => {
-                log::info!("clipboard image already pinned (id {id})");
-                let message = "该图片已在贴图中。";
+                log::info!("clipboard content already pinned (id {id}, text={is_text})");
+                let message = if is_text {
+                    "该文字已在贴图中。"
+                } else {
+                    "该图片已在贴图中。"
+                };
                 self.notify_tray("Dimple 贴图", message);
                 self.set_status(message);
             }
@@ -5556,14 +6031,40 @@ impl App {
         source: Arc<Bitmap>,
         zoom_percent: i32,
         position: PointI,
+        text: Option<Arc<String>>,
     ) -> Result<PinCreateOutcome, String> {
         if self.exiting {
             return Err("程序正在退出".to_owned());
         }
-        if let Some(id) =
-            find_pin_with_source(self.pins.iter().map(|pin| (pin.id, &pin.source)), &source)
-        {
+        let duplicate = if let Some(text) = text.as_deref() {
+            self.pins
+                .iter()
+                .find(|pin| pin.text.as_deref() == Some(text))
+                .map(|pin| pin.id)
+        } else {
+            find_pin_with_source(
+                self.pins
+                    .iter()
+                    .filter(|pin| pin.text.is_none())
+                    .map(|pin| (pin.id, &pin.source)),
+                &source,
+            )
+        };
+        if let Some(id) = duplicate {
             return Ok(PinCreateOutcome::AlreadyExists(id));
+        }
+        if self.pins.len() >= PIN_MAX_COUNT {
+            return Err(format!(
+                "贴图数量已达上限（{PIN_MAX_COUNT} 张），请关闭部分贴图后重试"
+            ));
+        }
+        let used_source_bytes: usize = self
+            .pins
+            .iter()
+            .map(|pin| pin.source.data().len())
+            .fold(0usize, usize::saturating_add);
+        if used_source_bytes.saturating_add(source.data().len()) > PIN_MAX_TOTAL_SOURCE_BYTES {
+            return Err("贴图源图内存已达上限，请关闭部分贴图后重试".to_owned());
         }
         let zoom = zoom_percent.clamp(PIN_ZOOM_MIN, PIN_ZOOM_MAX);
         let (width, height) = pin_display_dimensions(&source, zoom)?;
@@ -5624,6 +6125,8 @@ impl App {
             _window: window,
             handle,
             source,
+            text,
+            frame,
             zoom_percent: zoom,
             opacity_percent: PIN_OPACITY_DEFAULT,
             display_size,
@@ -5822,6 +6325,7 @@ impl App {
         pin.display_size = display_size;
         pin.shadow_padding = padding;
         pin.position = new_position;
+        pin.frame = frame;
         Ok(())
     }
 
@@ -5835,34 +6339,24 @@ impl App {
         if opacity == self.pins[index].opacity_percent {
             return Ok(());
         }
-        let (source, zoom, position, padding) = {
+        let (position, padding) = {
             let pin = &self.pins[index];
-            (
-                Arc::clone(&pin.source),
-                pin.zoom_percent,
-                pin.position,
-                pin.shadow_padding,
-            )
+            (pin.position, pin.shadow_padding)
         };
-        let (width, height) = pin_display_dimensions(&source, zoom)?;
-        let scaled = if width == source.width() && height == source.height() {
-            source.as_ref().clone()
-        } else {
-            scale_bitmap(source.as_ref(), width, height)
-                .map_err(|error| format!("无法调整贴图透明度：{error}"))?
-        };
-        let (frame, padding) =
-            pin::render_pin_frame(&scaled, padding).map_err(|error| error.to_string())?;
         let frame_pos = PointI::new(
             position.x.saturating_sub(padding),
             position.y.saturating_sub(padding),
         );
         let handle = self.pins[index].handle;
-        update_layered_window(handle, &frame, frame_pos, pin_constant_alpha(opacity))
-            .map_err(|error| error.to_string())?;
+        update_layered_window(
+            handle,
+            &self.pins[index].frame,
+            frame_pos,
+            pin_constant_alpha(opacity),
+        )
+        .map_err(|error| error.to_string())?;
         let pin = &mut self.pins[index];
         pin.opacity_percent = opacity;
-        pin.shadow_padding = padding;
         Ok(())
     }
 
@@ -5952,6 +6446,7 @@ impl App {
         pin.display_size = SizeU::new(width, height);
         pin.shadow_padding = padding;
         pin.drag = None;
+        pin.frame = frame;
     }
 
     fn pin_capture(&mut self, copy_to_clipboard: bool) {
@@ -5984,7 +6479,7 @@ impl App {
                 return;
             }
         };
-        match self.create_pin(Arc::new(image), PIN_DEFAULT_ZOOM, position) {
+        match self.create_pin(Arc::new(image), PIN_DEFAULT_ZOOM, position, None) {
             Ok(outcome) => {
                 let hotkey = self.capture_hotkey.to_string();
                 let message = match outcome {
@@ -6012,11 +6507,11 @@ impl App {
         if self.exiting || self.pending_pin_copy.is_some() {
             return;
         }
-        let Some(source) = self
+        let Some((source, text)) = self
             .pins
             .iter()
             .find(|pin| pin.id == pin_id)
-            .map(|pin| Arc::clone(&pin.source))
+            .map(|pin| (Arc::clone(&pin.source), pin.text.clone()))
         else {
             return;
         };
@@ -6025,26 +6520,48 @@ impl App {
             return;
         };
         let sequence = clipboard::sequence_number();
+        if let Some(text) = text {
+            match clipboard::publish_text(main_handle, sequence, &text) {
+                Ok(()) => {
+                    self.set_status("已复制文字到剪贴板。");
+                    log::info!("pin text copied to clipboard");
+                }
+                Err(PublishError::Changed) => {
+                    self.pin_operation_failed("剪贴板已变化，未覆盖；请重试复制文字。");
+                }
+                Err(PublishError::Platform(error)) => {
+                    self.pin_operation_failed(&format!("写入剪贴板失败：{error}"));
+                }
+            }
+            return;
+        }
         let (sender, receiver) = mpsc::channel();
         self.pending_pin_copy = Some(PinCopyState {
             receiver,
             sequence,
             pending_clipboard_pin: false,
         });
-        thread::spawn(move || {
+        let message_token = self.message_token;
+        let job = jobs::spawn_cpu(move |cancel| {
             let result = (|| -> Result<CopyPayload, String> {
                 let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
                 let dib =
                     clipboard::dibv5_bytes(source.as_ref()).map_err(|error| error.to_string())?;
+                if cancel.is_cancelled() {
+                    return Err("复制已取消".to_owned());
+                }
                 let png = encode_png(source.as_ref()).map_err(|error| error.to_string())?;
                 Ok(CopyPayload { dib, png })
             })();
             if sender.send(result).is_ok() {
-                if let Err(error) = main_handle.post_app_message(MSG_PIN_COPY_READY, 0, 0) {
+                if let Err(error) =
+                    main_handle.post_app_message(MSG_PIN_COPY_READY, message_token, 0)
+                {
                     log::warn!("failed to wake UI after pin copy encoding: {error}");
                 }
             }
         });
+        self.pending_pin_copy_job = Some(job);
     }
 
     fn on_pin_copy_ready(&mut self) {
@@ -6059,7 +6576,7 @@ impl App {
                 return;
             }
             Err(TryRecvError::Empty) => {
-                self.pin_operation_failed("复制贴图失败：结果尚未返回，请重试。");
+                self.pending_pin_copy = Some(state);
                 return;
             }
             Err(TryRecvError::Disconnected) => {
@@ -6067,17 +6584,21 @@ impl App {
                 return;
             }
         };
-        if clipboard::sequence_number() != state.sequence {
-            self.pin_operation_failed("剪贴板已变化，未覆盖；请重试复制贴图。");
-            return;
-        }
+        self.pending_pin_copy_job = None;
         let Some(main_handle) = self.main_handle else {
             self.pin_operation_failed("主窗口不可用，无法复制贴图。");
             return;
         };
-        if let Err(error) = clipboard::publish_image(main_handle, &payload.dib, &payload.png) {
-            self.pin_operation_failed(&format!("写入剪贴板失败：{error}"));
-            return;
+        match clipboard::publish_image(main_handle, state.sequence, &payload.dib, &payload.png) {
+            Ok(()) => {}
+            Err(PublishError::Changed) => {
+                self.pin_operation_failed("剪贴板已变化，未覆盖；请重试复制贴图。");
+                return;
+            }
+            Err(PublishError::Platform(error)) => {
+                self.pin_operation_failed(&format!("写入剪贴板失败：{error}"));
+                return;
+            }
         }
         self.set_status("已复制贴图到剪贴板。");
         log::info!("pin image copied to clipboard");
@@ -6118,20 +6639,25 @@ impl App {
         };
         let worker_destination = destination.clone();
         let (sender, receiver) = mpsc::channel();
-        self.pending_pin_save = Some(PendingPinSave {
-            receiver,
-            destination,
-        });
-        thread::spawn(move || {
-            let result = save_image_to_temp(source.as_ref(), &worker_destination);
+        let message_token = self.message_token;
+        let job = jobs::spawn_cpu(move |cancel| {
+            let result =
+                save_image_to_temp_with_cancel(source.as_ref(), &worker_destination, Some(&cancel));
             let temporary = result.as_ref().ok().cloned();
             if sender.send(result).is_ok() {
-                if let Err(error) = main_handle.post_app_message(MSG_PIN_SAVE_READY, 0, 0) {
+                if let Err(error) =
+                    main_handle.post_app_message(MSG_PIN_SAVE_READY, message_token, 0)
+                {
                     log::warn!("failed to wake UI after saving pin image: {error}");
                 }
             } else if let Some(temporary) = temporary {
                 let _ = fs::remove_file(temporary);
             }
+        });
+        self.pending_pin_save = Some(PendingPinSave {
+            receiver,
+            job,
+            destination,
         });
     }
 
@@ -6139,21 +6665,23 @@ impl App {
         let Some(saving) = self.pending_pin_save.take() else {
             return;
         };
-        let PendingPinSave {
-            receiver,
-            destination,
-        } = saving;
-        let result = match receiver.try_recv() {
+        let result = match saving.receiver.try_recv() {
             Ok(result) => result,
-            Err(TryRecvError::Empty) => Err(SaveFailure::new(
-                "保存结果尚未返回",
-                "pin save worker posted a completion message before its channel send",
-            )),
+            Err(TryRecvError::Empty) => {
+                self.pending_pin_save = Some(saving);
+                return;
+            }
             Err(TryRecvError::Disconnected) => Err(SaveFailure::new(
                 "保存任务提前终止",
                 "pin save worker disconnected before sending a result",
             )),
         };
+        self.pending_pin_save = None;
+        let PendingPinSave {
+            receiver: _,
+            job: _,
+            destination,
+        } = saving;
         match result {
             Ok(temporary) => {
                 if let Err(error) = fs::rename(&temporary, &destination) {
@@ -6247,7 +6775,11 @@ fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
             let Some((owner, hotkey, pin_hotkey)) = prepared else {
                 return;
             };
-            match tray::show_menu(owner, anchor, &hotkey, pin_hotkey.as_deref()) {
+            let menu_result = {
+                let _modal = ModalScope::enter();
+                tray::show_menu(owner, anchor, &hotkey, pin_hotkey.as_deref())
+            };
+            match menu_result {
                 Ok(Some(choice)) => {
                     let effects = {
                         let mut state = app.borrow_mut();
@@ -6278,12 +6810,10 @@ fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 let _ = owner.activate();
                 let _ = owner.focus();
             }
-            let result = filedialog::save_png_dialog(
-                owner,
-                initial_directory.as_deref(),
-                &initial_file_name,
-            );
-            discard_pending_events();
+            let result = {
+                let _modal = ModalScope::enter();
+                filedialog::save_png_dialog(owner, initial_directory.as_deref(), &initial_file_name)
+            };
             if owner.is_valid() {
                 let _ = owner.focus();
             }
@@ -6314,7 +6844,11 @@ fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
             if !exists {
                 return;
             }
-            match pin::show_pin_menu(owner, allow_reset) {
+            let menu_result = {
+                let _modal = ModalScope::enter();
+                pin::show_pin_menu(owner, allow_reset)
+            };
+            match menu_result {
                 Ok(Some(choice)) => {
                     let effects = {
                         let mut state = app.borrow_mut();
@@ -6378,12 +6912,10 @@ fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 let _ = owner.activate();
                 let _ = owner.focus();
             }
-            let result = filedialog::save_png_dialog(
-                owner,
-                initial_directory.as_deref(),
-                &initial_file_name,
-            );
-            discard_pending_events();
+            let result = {
+                let _modal = ModalScope::enter();
+                filedialog::save_png_dialog(owner, initial_directory.as_deref(), &initial_file_name)
+            };
             if owner.is_valid() {
                 let _ = owner.focus();
             }
@@ -6400,7 +6932,22 @@ fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
     }
 }
 
+#[cfg(test)]
 fn save_image_to_temp(image: &Bitmap, destination: &Path) -> SaveResult {
+    save_image_to_temp_with_cancel(image, destination, None)
+}
+
+fn save_image_to_temp_with_cancel(
+    image: &Bitmap,
+    destination: &Path,
+    cancel: Option<&JobToken>,
+) -> SaveResult {
+    if cancel.is_some_and(JobToken::is_cancelled) {
+        return Err(SaveFailure::new(
+            "保存已取消",
+            "save canceled before PNG encoding",
+        ));
+    }
     let _com = ComApartment::initialize().map_err(|error| {
         SaveFailure::new(
             "PNG 编码不可用",
@@ -6409,12 +6956,18 @@ fn save_image_to_temp(image: &Bitmap, destination: &Path) -> SaveResult {
     })?;
     let png = encode_png(image)
         .map_err(|error| SaveFailure::new("PNG 编码失败", format!("PNG encode failed: {error}")))?;
+    if cancel.is_some_and(JobToken::is_cancelled) {
+        return Err(SaveFailure::new(
+            "保存已取消",
+            "save canceled before file write",
+        ));
+    }
     let temporary = temp_save_path(destination);
     if let Err(error) = fs::write(&temporary, &png) {
         let _ = fs::remove_file(&temporary);
         return Err(SaveFailure::new(
             io_error_summary(&error),
-            format!("failed to write {}: {error}", temporary.display()),
+            format!("failed to write {}: {error}", path_label(&temporary)),
         ));
     }
     Ok(temporary)
@@ -6434,6 +6987,15 @@ fn io_error_summary(error: &std::io::Error) -> &'static str {
         std::io::ErrorKind::InvalidInput => "保存路径无效",
         _ => "无法写入文件",
     }
+}
+
+/// User paths may contain the account name or private folder names. Diagnostic
+/// logs keep only the final component; the UI's operation-specific error stays
+/// in the dialog/status without writing the full path to disk.
+fn path_label(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<file>".to_owned())
 }
 
 fn normalize_png_destination(path: PathBuf) -> Result<PathBuf, &'static str> {
@@ -7693,12 +8255,15 @@ pub(crate) fn run() -> Result<(), StartupError> {
     if !instance.is_primary() {
         if let Some(forwarded) = command.forwarded_command() {
             let message = single_instance::command_message()?;
-            single_instance::broadcast_command(message, forwarded)?;
+            single_instance::deliver_command(message, forwarded)?;
         }
         return Ok(());
     }
 
     let context = initialize()?;
+    if let Err(error) = single_instance::create_command_token() {
+        log::warn!("single-instance command token unavailable: {error}");
+    }
     let command_message = match single_instance::command_message() {
         Ok(message) => message,
         Err(error) => {
@@ -7774,6 +8339,27 @@ fn find_pin_with_source<'a>(
     pins.into_iter()
         .find(|(_, existing)| Arc::ptr_eq(existing, source) || existing.as_ref() == source.as_ref())
         .map(|(id, _)| id)
+}
+
+fn text_pin_limit_error(text: &str) -> Option<String> {
+    let normalized = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ");
+    let chars = normalized.chars().count();
+    let display = normalized.trim_end_matches('\n');
+    let lines = if display.is_empty() {
+        1
+    } else {
+        display.split('\n').count()
+    };
+    if chars > MAX_TEXT_PIN_CHARS || lines > MAX_TEXT_PIN_LINES {
+        Some(format!(
+            "文字过长（{chars} 字符、{lines} 行），文字贴图最多支持 {MAX_TEXT_PIN_CHARS} 个字符或 {MAX_TEXT_PIN_LINES} 行"
+        ))
+    } else {
+        None
+    }
 }
 
 fn pin_shadow_padding(dpi: u32) -> i32 {
@@ -9731,6 +10317,18 @@ mod tests {
             pin_monitor_at(PointI::new(2000, 100), &monitors).map(|monitor| monitor.dpi),
             Some(144)
         );
+    }
+
+    #[test]
+    fn text_pin_limits_reject_only_overlong_content() {
+        assert!(text_pin_limit_error(&"x".repeat(MAX_TEXT_PIN_CHARS)).is_none());
+        assert!(text_pin_limit_error(&"x".repeat(MAX_TEXT_PIN_CHARS + 1)).is_some());
+        assert!(text_pin_limit_error(&"x\n".repeat(MAX_TEXT_PIN_LINES)).is_none());
+        assert!(text_pin_limit_error(&"x\n".repeat(MAX_TEXT_PIN_LINES + 1)).is_some());
+        // A tab expands to four display characters, so limits use the same
+        // normalized text that the renderer sees.
+        assert!(text_pin_limit_error(&"\t".repeat(MAX_TEXT_PIN_CHARS / 4)).is_none());
+        assert!(text_pin_limit_error(&"\t".repeat(MAX_TEXT_PIN_CHARS / 4 + 1)).is_some());
     }
 
     #[test]

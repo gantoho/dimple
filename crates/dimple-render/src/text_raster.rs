@@ -74,6 +74,24 @@ pub(crate) fn rasterize_text(
     Ok(raster)
 }
 
+/// Drops all rasterized text and font metrics caches. Called when a capture
+/// session ends so image-independent pixel buffers and user text do not remain
+/// resident in the idle tray process.
+pub fn clear_text_raster_cache() {
+    if let Some(cache) = RASTER_CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+    if let Some(cache) = LINE_HEIGHT_CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+}
+
 pub(crate) fn text_line_height(font_px: i32) -> Result<i32, RenderError> {
     let font_px = font_px.max(1);
     let cache = LINE_HEIGHT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));

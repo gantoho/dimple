@@ -133,8 +133,8 @@ pub fn show_menu(
         .chain(std::iter::once(0))
         .collect();
     let pin_label: Vec<u16> = match pin_hotkey.filter(|text| !text.is_empty()) {
-        Some(hotkey) => format!("将剪贴板图片贴图	{hotkey}"),
-        None => "将剪贴板图片贴图".to_owned(),
+        Some(hotkey) => format!("将剪贴板内容贴图	{hotkey}"),
+        None => "将剪贴板内容贴图".to_owned(),
     }
     .encode_utf16()
     .chain(std::iter::once(0))

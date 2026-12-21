@@ -1,103 +1,49 @@
-# Dimple v0.1.0 发布说明
+# Dimple v0.1.3 发布说明
 
-Dimple 是轻量级 Windows 截图工具：热键截图、框选标注、复制/保存/贴图、托盘常驻。
-技术基线与边界见[架构设计](ARCHITECTURE.md)；交互细节见[交互规范](INTERACTION_SPEC.md)。
+Dimple 是轻量级 Windows 截图与贴图工具：全局热键截图、框选标注、复制/保存/贴图、托盘常驻。
+
+技术基线见 [架构设计](ARCHITECTURE.md)，交互细节见 [交互规范](INTERACTION_SPEC.md)，Windows 支持边界见 [Windows 兼容性规范](WINDOWS_COMPATIBILITY.md)。
 
 ## 交付物
 
 | 文件 | 说明 |
 | --- | --- |
-| `dimple-<版本>-windows-x64.zip` | 单文件 exe + README，附 SHA256（命令见下方“打包”） |
-| 可选安装 | per-user 安装/卸载命令见下方“安装与卸载”（无需管理员） |
+| `dimple-0.1.3-windows-x64.zip` | 单文件 `dimple.exe` + README，附带 SHA256 校验文件 |
+| 校验文件 | `dimple-0.1.3-windows-x64.zip.sha256` |
 
-运行要求：Windows 10 1809 x64 及以上、无需管理员权限、无运行时依赖。
-项目内不存放脚本文件；发布/安装/基准均以本文与[性能基准](BENCHMARKS.md)中的命令执行。
-
-## GitHub 发布（CI）
-
-仓库自带两个 GitHub Actions 工作流（`.github/workflows/`）：
-
-- **CI**（`ci.yml`）：`main` 推送与 PR 自动执行 fmt/clippy/测试/release 构建，并上传 exe 构件；
-- **Release**（`release.yml`）：在 GitHub 仓库的 **Actions → Release → Run workflow** 手动执行 —— **tag 输入框留空即自动取 `Cargo.toml` 的版本**（GitHub 表单不支持动态默认值）；手填 tag 时强制与代码版本一致，否则直接失败，避免发布物与内嵌版本错配。可勾选预发布。自动构建打包并创建 GitHub Release —— 附 `dimple-<版本>-windows-x64.zip` 与 `.sha256`，Release 正文即本文；推 `v*` 标签同样触发（同样校验版本一致）。
+运行要求：Windows 10 1809 x64 及以上、无需管理员权限、无需安装额外运行时。发布工作流从 `Cargo.toml` 读取版本，手工输入 tag 时必须与代码版本一致；也可直接推送 `v*` 标签触发。
 
 ## 功能概览
 
-- **截图**：热键（默认 `Alt+Q`）/ 托盘 / 命令行 `--capture`；单显示器冻结帧、顶层窗口悬停识别与点击选中、`WASD`/方向键像素级移鼠标、放大镜与十字线（框选与缩放时）；
-- **标注**：矩形、椭圆、直线、箭头、画笔、荧光笔、马赛克、文本（原生输入法输入，中文候选面板、原位编辑），颜色/线宽面板、图元选中/移动/缩放/改样式/删除、撤销/重做；
-- **输出**：`Enter`/`Ctrl+C` 复制（DIBV5+PNG、不覆盖已变化的剪贴板）、`Ctrl+S` 保存 PNG、`Ctrl+T`/热键/托盘/`--pin-clipboard` 贴图（缩放、右键菜单、多贴图并存）；
-- **会话语义**：右键取消手势、焦点转移/显示器拓扑变化自动取消、截图中字母键不当输入（IME 策略见 ADR-0021）；
-- **外壳**：单实例转发、托盘菜单、开机自启、双热键录制、系统浅/深色主题、错误托盘通知。
+- **启动与设置**：无边框主窗口，全局“首页 / 快捷键 / 设置”Tab；默认截图 `Alt+D`、剪贴板贴图 `Alt+P`，支持双热键录制、开机自启、截图前自动隐藏、禁止通知。
+- **截图与选区**：单显示器冻结画面遮罩、顶层窗口悬停识别与点击选中、框选手柄、像素微移、放大镜与十字线。
+- **标注编辑器**：矩形、椭圆、直线、箭头、画笔、荧光笔、马赛克、透明原生 EDIT 文本（中文输入法、原位重新编辑）、颜色/线宽面板、图元选择/移动/缩放/改样式/删除、撤销/重做。马赛克按 Z 序只采样下方层，在下层内容改变或撤销重做后重算块颜色。
+- **输出**：`Enter`/`Ctrl+C` 一次发布 DIBV5 + PNG；`Ctrl+S` 另存 PNG；`Ctrl+T`/贴图热键/工具栏创建贴图。复制到剪贴板前在持有剪贴板锁时复核序号，不覆盖期间被其他程序改写的内容。
+- **贴图**：拖动、左键双击关闭、右键菜单、滚轮缩放 25%–800%（锚定光标）、`Ctrl`+滚轮透明度 20%–100%、多贴图并存；复制/另存使用原始分辨率且不含阴影；透明度调整复用缓存的显示帧。
+- **文字/代码贴图**：剪贴板没有图片时读取 `CF_UNICODETEXT`，把普通文字或代码渲染成等宽深色卡片贴到桌面；最多 20,000 字符或 400 行；右键复制得到原文，另存为 PNG 得到卡片，重复文字按原文去重。
+- **会话可靠性**：保存对话框、托盘菜单、贴图菜单使用统一系统模态输入闸门；后台任务完成通知不会随对话框事件一起丢弃。GPU 设备丢失时重建设备与渲染器并从 CPU 冻结帧、Document 重绘。
+- **客户端更新（ADR-0024）**：设置页“更新”卡片支持手动检查、下载并重启安装及默认关闭的启动时检查。下载后先记录待确认版本，只有新版本重启成功才确认安装；更新失败不会永久屏蔽同一版本。截图进行中下载完成不会强制退出当前会话。
+- **工程**：固定大小的后台执行器（1 抓屏线程、2 CPU worker、1 更新网络线程）；后台取消任务会跳过排队工作。
 
-## 性能（参考机实测，详见[性能基准](BENCHMARKS.md)）
+## 验证
 
-- 二进制 0.67 MiB；空闲私有内存 6.8 MiB（预算 ≤ 25 MiB）；
-- 热键到遮罩可交互 P50 139 ms / P95 151 ms（预算 ≤ 150 / 250 ms）；
-- 1080p 选区复制到剪贴板 P50 52 ms。
+- `cargo test --workspace`：146 通过、7 个需要交互式 Windows 桌面的测试标记为 ignored；
+- `cargo clippy --workspace --all-targets -- -D warnings`：通过；
+- `cargo build --release -p dimple-app`：通过，当前产物约 0.75 MiB（预算 ≤ 5 MiB）。
 
-## 打包
-
-在仓库根目录的 PowerShell 中执行（先 `cargo build --release -p dimple-app`）：
-
-```powershell
-$dist = 'target\dist'; New-Item -ItemType Directory -Force -Path $dist | Out-Null
-$stage = Join-Path $dist 'stage'; Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path $stage | Out-Null
-Copy-Item 'target\release\dimple.exe' (Join-Path $stage 'dimple.exe') -Force
-Copy-Item 'README.md' (Join-Path $stage 'README.md') -Force
-$zip = Join-Path $dist 'dimple-0.1.0-windows-x64.zip'; Remove-Item $zip -Force -ErrorAction SilentlyContinue
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
-Remove-Item $stage -Recurse -Force
-(Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-```
-
-输出即 zip 路径与 SHA256；解压后应包含 `dimple.exe` 与 `README.md`。
-
-## 安装与卸载
-
-安装（per-user，复制到 `%LOCALAPPDATA%\Programs\Dimple`、开始菜单快捷方式、控制面板卸载项）：
-
-```powershell
-$dir = Join-Path $env:LOCALAPPDATA 'Programs\Dimple'
-Get-Process dimple -ErrorAction SilentlyContinue | Stop-Process -Force
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-Copy-Item 'target\release\dimple.exe' (Join-Path $dir 'dimple.exe') -Force
-$wsh = New-Object -ComObject WScript.Shell
-$lnk = $wsh.CreateShortcut((Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Dimple.lnk'))
-$lnk.TargetPath = (Join-Path $dir 'dimple.exe'); $lnk.WorkingDirectory = $dir; $lnk.Description = 'Dimple screenshot tool'; $lnk.Save()
-$k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Dimple'
-New-Item -Path $k -Force | Out-Null
-Set-ItemProperty -Path $k -Name 'DisplayName' -Value 'Dimple'
-Set-ItemProperty -Path $k -Name 'DisplayVersion' -Value '0.1.0'
-Set-ItemProperty -Path $k -Name 'Publisher' -Value 'Dimple'
-Set-ItemProperty -Path $k -Name 'InstallLocation' -Value $dir
-Set-ItemProperty -Path $k -Name 'DisplayIcon' -Value (Join-Path $dir 'dimple.exe')
-Set-ItemProperty -Path $k -Name 'UninstallString' -Value 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-Process dimple -ErrorAction SilentlyContinue | Stop-Process -Force; Remove-Item \"$env:LOCALAPPDATA\Programs\Dimple\" -Recurse -Force; Remove-Item \"$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Dimple.lnk\" -Force -ErrorAction SilentlyContinue; Remove-Item ''HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Dimple'' -Recurse -Force"'
-Set-ItemProperty -Path $k -Name 'NoModify' -Value 1 -Type DWord
-Set-ItemProperty -Path $k -Name 'NoRepair' -Value 1 -Type DWord
-```
-
-需要桌面图标时，额外创建快捷方式到 `[Environment]::GetFolderPath('Desktop')`。
-
-卸载（保留用户数据；settings/日志在 `%LOCALAPPDATA%\Dimple`，确认不需要后手动删除）：
-
-```powershell
-Get-Process dimple -ErrorAction SilentlyContinue | Stop-Process -Force
-Remove-Item (Join-Path $env:LOCALAPPDATA 'Programs\Dimple') -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Dimple.lnk') -Force -ErrorAction SilentlyContinue
-Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Dimple' -Recurse -Force -ErrorAction SilentlyContinue
-# 彻底清除（含设置与日志）：
-# Remove-Item (Join-Path $env:LOCALAPPDATA 'Dimple') -Recurse -Force
-```
+真实 Windows 10 1809/22H2、多屏混合 DPI、真实 GPU 设备丢失/TDR、并发剪贴板竞争、更新失败替换与中文输入法仍按 [手动测试矩阵](MANUAL_TESTING.md) 在对应环境复测；默认测试通过不等同于这些矩阵已全部验收。
 
 ## 已知限制（v1）
 
 - 框选只在一台显示器内生效，不支持跨屏选择；
-- 自动识别只覆盖顶层窗口，不识别窗口内控件；
-- 文本编辑为原生 EDIT 颜色键透明（Windows 原生 EDIT 不支持逐像素 alpha），抗锯齿边缘可能带极轻微色晕；
-- 贴图不支持透明度、旋转、边缘拖拽缩放、鼠标穿透、二次标注与跨重启持久化；
-- 远程桌面 / HDR / 缩放模式切换下的抓屏色彩未逐项验证（见兼容性规范）。
+- 自动识别只覆盖顶层窗口，不识别窗口内控件或 UI Automation 元素；
+- 文本编辑使用原生 EDIT 颜色键透明，字形抗锯齿边缘可能存在极轻微色晕；
+- 贴图不支持旋转、边缘拖拽缩放、鼠标穿透或跨重启持久化；
+- 不支持 UAC 安全桌面、受保护内容或 HDR 色彩保真截取；
+- 远程桌面、HDR、混合 DPI 等环境差异仍需按兼容性规范逐项记录。
 
-## 验证
+## 自更新说明
 
-`cargo fmt`、`cargo clippy -D warnings`、114 项测试、release 构建全绿；交互路径经桌面实测（截图/标注/文本/贴图/取消语义）。
-手动测试矩阵与故障注入记录待补（见[实施计划](IMPLEMENTATION_PLAN.md) M5）。
+- SHA256 校验用于确认下载包完整一致；当前并未做代码签名，正式分发前应补充 Authenticode 或独立签名校验。
+- 更新只替换当前运行的 exe，不修改用户设置；设置与日志位于 `%LOCALAPPDATA%\Dimple`，卸载时保留。
+- 发现更新后需用户点击“下载并更新”；下载完成时若正在截图，会在会话结束后提供“重启并安装”，不会静默退出并丢弃未保存标注。

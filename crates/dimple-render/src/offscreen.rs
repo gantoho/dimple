@@ -15,7 +15,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{Error, Interface};
 
 use crate::annotations::{
-    AnnotationTarget, create_annotation_brush, create_annotation_stroke, draw_annotations,
+    AnnotationTarget, DrawScope, create_annotation_brush, create_annotation_stroke,
+    draw_annotations,
 };
 use crate::error::{RenderError, RenderResultExt};
 use crate::gpu::GpuContext;
@@ -79,10 +80,10 @@ pub fn rasterize_annotations(
         right: base.width() as f32,
         bottom: base.height() as f32,
     };
+    let draw_scope = DrawScope::begin(&context);
     let draw_result = (|| -> Result<(), RenderError> {
-        // SAFETY: BeginDraw/EndDraw bracket all drawing on this fresh context.
+        // SAFETY: DrawScope balances BeginDraw/EndDraw even on an early error.
         unsafe {
-            context.BeginDraw();
             context.Clear(None);
             context.DrawBitmap(
                 &base_bitmap,
@@ -105,16 +106,16 @@ pub fn rasterize_annotations(
             &brush,
             &stroke,
         )?;
-        // SAFETY: This closes the BeginDraw above.
-        unsafe { context.EndDraw(None, None) }.context("ID2D1RenderTarget::EndDraw(final)")?;
         Ok(())
     })();
+    let end_result = draw_scope.finish();
 
     // SAFETY: The target is owned by this context and must be detached before
     // the context is dropped; this is safe even if drawing failed.
     unsafe { context.SetTarget(None) };
 
     draw_result?;
+    end_result?;
 
     let cpu = create_gpu_bitmap(
         &context,

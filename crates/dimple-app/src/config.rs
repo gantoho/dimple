@@ -30,9 +30,6 @@ pub enum ConfigError {
 
     #[error("failed to encode configuration: {0}")]
     Encode(#[from] serde_json::Error),
-
-    #[error("configuration schema {found} is newer than this build supports ({supported})")]
-    UnsupportedSchema { found: u32, supported: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +49,10 @@ pub struct AppConfig {
     /// again even when the binary's embedded version lags behind (guards
     /// against update loops across mismatched version metadata).
     pub updated_to: Option<String>,
+    /// Release downloaded by the updater but not yet confirmed by a restarted
+    /// process. Kept separate from `updated_to` so a failed replacement never
+    /// suppresses the same release forever.
+    pub pending_update: Option<String>,
     /// Suppress every tray notification (interaction spec 6). Failures are
     /// still logged and shown in the status line where one exists. Off by
     /// default.
@@ -67,6 +68,7 @@ impl Default for AppConfig {
             hide_ui_on_capture: true,
             check_updates_on_start: false,
             updated_to: None,
+            pending_update: None,
             disable_notifications: false,
         }
     }
@@ -97,6 +99,12 @@ pub enum ConfigSource {
     Defaults,
     /// Existing JSON was invalid and moved to `backup` when possible.
     Recovered { backup: Option<PathBuf> },
+    /// The file belongs to a newer build. Defaults are used in memory without
+    /// modifying or moving the file, so downgrading remains reversible.
+    Unsupported { found: u32 },
+    /// The file could not be read. The app still starts with defaults in memory
+    /// and never overwrites the original before the user explicitly saves.
+    Unavailable { kind: io::ErrorKind },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +114,21 @@ pub struct LoadedConfig {
 }
 
 impl AppConfig {
+    /// Confirms a self-update only when the running binary reports the pending
+    /// version. A failed replacement leaves the old binary running, so its
+    /// pending tag is discarded and the release remains available on the next
+    /// check.
+    pub fn reconcile_pending_update(&mut self, running_version: &str) -> bool {
+        let Some(pending) = self.pending_update.take() else {
+            return false;
+        };
+        let pending = pending.trim_start_matches('v');
+        if pending == running_version.trim_start_matches('v') {
+            self.updated_to = Some(pending.to_owned());
+        }
+        true
+    }
+
     pub fn load(path: &Path) -> Result<LoadedConfig, ConfigError> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -116,10 +139,11 @@ impl AppConfig {
                 });
             }
             Err(source) => {
-                return Err(ConfigError::Io {
-                    action: "read",
-                    path: path.to_owned(),
-                    source,
+                return Ok(LoadedConfig {
+                    config: Self::default(),
+                    source: ConfigSource::Unavailable {
+                        kind: source.kind(),
+                    },
                 });
             }
         };
@@ -127,9 +151,11 @@ impl AppConfig {
         match serde_json::from_slice::<Self>(&bytes) {
             Ok(config) => {
                 if config.schema_version > CONFIG_SCHEMA_VERSION {
-                    return Err(ConfigError::UnsupportedSchema {
-                        found: config.schema_version,
-                        supported: CONFIG_SCHEMA_VERSION,
+                    return Ok(LoadedConfig {
+                        config: Self::default(),
+                        source: ConfigSource::Unsupported {
+                            found: config.schema_version,
+                        },
                     });
                 }
                 Ok(LoadedConfig {
@@ -300,6 +326,62 @@ mod tests {
         ));
         assert_eq!(loaded.config, AppConfig::default());
         assert!(!path.exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pending_update_is_confirmed_only_by_a_new_binary() {
+        let mut config = AppConfig {
+            updated_to: Some("0.1.2".to_owned()),
+            pending_update: Some("v0.1.3".to_owned()),
+            ..AppConfig::default()
+        };
+
+        // The old process restarted after a failed replacement: the pending
+        // marker must be cleared and the previous installed tag preserved.
+        assert!(config.reconcile_pending_update("0.1.2"));
+        assert_eq!(config.pending_update, None);
+        assert_eq!(config.updated_to.as_deref(), Some("0.1.2"));
+
+        // The replacement succeeded: the new process confirms the pending tag.
+        config.updated_to = Some("0.1.2".to_owned());
+        config.pending_update = Some("v0.1.3".to_owned());
+        assert!(config.reconcile_pending_update("0.1.3"));
+        assert_eq!(config.pending_update, None);
+        assert_eq!(config.updated_to.as_deref(), Some("0.1.3"));
+        assert!(!config.reconcile_pending_update("0.1.3"));
+    }
+
+    #[test]
+    fn newer_schema_falls_back_without_touching_the_file() {
+        let dir = test_dir("newer-schema");
+        let path = dir.join("settings.json");
+        let original = br#"{
+            "schema_version": 99,
+            "hotkeys": { "capture": "Ctrl+Alt+S", "pin_clipboard": null }
+        }"#;
+        fs::write(&path, original).expect("write newer config");
+
+        let loaded = AppConfig::load(&path).expect("newer config degrades");
+        assert_eq!(loaded.config, AppConfig::default());
+        assert_eq!(loaded.source, ConfigSource::Unsupported { found: 99 });
+        assert_eq!(fs::read(&path).expect("original still exists"), original);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_config_falls_back_in_memory() {
+        let dir = test_dir("unreadable");
+        let path = dir.join("settings.json");
+        // A directory at the file path reliably makes fs::read fail on Windows
+        // without depending on ACL changes.
+        fs::create_dir(&path).expect("create directory at config path");
+
+        let loaded = AppConfig::load(&path).expect("read failure degrades");
+        assert_eq!(loaded.config, AppConfig::default());
+        assert!(matches!(loaded.source, ConfigSource::Unavailable { .. }));
 
         let _ = fs::remove_dir_all(dir);
     }

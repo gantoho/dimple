@@ -548,6 +548,7 @@ struct Runtime {
     handlers: HashMap<isize, WindowHandler>,
     events: VecDeque<WindowEvent>,
     wake_pending: bool,
+    modal_depth: u32,
 }
 
 thread_local! {
@@ -714,18 +715,54 @@ pub fn run_message_loop() -> Result<(), WinError> {
     }
 }
 
-/// Discards all queued window events.
-///
-/// A modal Win32 dialog runs a nested message loop on the UI thread. Messages
-/// delivered to our windows during that loop are translated into queued events,
-/// but the outer message loop cannot dispatch them until the dialog returns.
-/// This function lets the dialog's caller drop those events before resuming,
-/// so a global hotkey pressed while the dialog was open cannot start work after
-/// the dialog closes. Callers should request repaints explicitly if needed.
-pub fn discard_pending_events() {
-    RUNTIME.with(|runtime| {
-        runtime.borrow_mut().events.clear();
-    });
+/// A modal Win32 loop (menu, file dialog) temporarily suspends input delivery
+/// to Dimple's own windows while leaving background-task completion messages
+/// queued. This is deliberately narrower than clearing the whole event queue:
+/// dropping a task completion would strand its pending receiver forever.
+pub struct ModalScope;
+
+impl ModalScope {
+    pub fn enter() -> Self {
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            // Events queued just before the modal opened are already stale
+            // user input; keep task completions and repaints.
+            runtime
+                .events
+                .retain(|event| !is_modal_blocked_event(&event.kind));
+            runtime.modal_depth = runtime.modal_depth.saturating_add(1);
+        });
+        Self
+    }
+}
+
+impl Drop for ModalScope {
+    fn drop(&mut self) {
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.modal_depth = runtime.modal_depth.saturating_sub(1);
+        });
+    }
+}
+
+fn is_modal_blocked_event(kind: &WindowEventKind) -> bool {
+    matches!(
+        kind,
+        WindowEventKind::KeyDown { .. }
+            | WindowEventKind::KeyUp { .. }
+            | WindowEventKind::MouseDown { .. }
+            | WindowEventKind::MouseUp { .. }
+            | WindowEventKind::MouseDoubleClick { .. }
+            | WindowEventKind::MouseMove { .. }
+            | WindowEventKind::MouseLeave
+            | WindowEventKind::MouseRightUp { .. }
+            | WindowEventKind::MouseWheel { .. }
+            | WindowEventKind::HotKey { .. }
+            | WindowEventKind::Close
+            | WindowEventKind::Minimize
+            | WindowEventKind::Command { .. }
+            | WindowEventKind::Activated { .. }
+    )
 }
 
 /// Requests that the current message loop return after draining the current
@@ -789,9 +826,14 @@ fn unregister_handler(handle: WindowHandle) {
 fn queue_event(event: WindowEvent) {
     let queued = RUNTIME
         .try_with(|runtime| {
-            runtime.borrow_mut().events.push_back(event);
+            let mut runtime = runtime.borrow_mut();
+            if runtime.modal_depth > 0 && is_modal_blocked_event(&event.kind) {
+                return false;
+            }
+            runtime.events.push_back(event);
+            true
         })
-        .is_ok();
+        .unwrap_or(false);
     if queued {
         wake_message_loop();
     }
@@ -1184,7 +1226,17 @@ unsafe extern "system" fn window_proc(
             queue_event(event(WindowEventKind::DisplayChanged));
             default_proc(hwnd, message, wparam, lparam)
         }
-        WM_DPICHANGED if stored_window_kind(hwnd) == Some(StoredWindowKind::Pin) => {
+        WM_DPICHANGED
+            if matches!(
+                stored_window_kind(hwnd),
+                Some(
+                    StoredWindowKind::Pin
+                        | StoredWindowKind::Overlay
+                        | StoredWindowKind::Toolbar
+                        | StoredWindowKind::Canvas
+                )
+            ) =>
+        {
             let dpi = (wparam.0 & 0xFFFF) as u32;
             queue_event(event(WindowEventKind::DpiChanged { dpi }));
             LRESULT(0)
@@ -1208,12 +1260,20 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         _ if message >= WM_APP => {
+            let is_instance_command = crate::single_instance::is_command_message(message);
+            if is_instance_command && !crate::single_instance::is_valid_command_token(lparam.0) {
+                return LRESULT(0);
+            }
             queue_event(event(WindowEventKind::AppMessage {
                 message,
                 wparam: wparam.0,
                 lparam: lparam.0,
             }));
-            LRESULT(0)
+            if is_instance_command {
+                LRESULT(crate::single_instance::INSTANCE_COMMAND_ACK)
+            } else {
+                LRESULT(0)
+            }
         }
         _ => default_proc(hwnd, message, wparam, lparam),
     }
@@ -1227,6 +1287,54 @@ mod tests {
     fn mouse_coordinates_are_signed_16_bit_values() {
         let packed = LPARAM(((50u16 as usize) << 16 | 0xFFF6u16 as usize) as isize);
         assert_eq!(lparam_xy(packed), (-10, 50));
+    }
+
+    #[test]
+    fn modal_scope_blocks_input_but_keeps_task_completions() {
+        let before = RUNTIME.with(|runtime| runtime.borrow().modal_depth);
+        let handle = WindowHandle { raw: 0x1234 };
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.events.clear();
+            runtime.events.push_back(WindowEvent {
+                handle,
+                kind: WindowEventKind::HotKey { id: 1 },
+            });
+            runtime.events.push_back(WindowEvent {
+                handle,
+                kind: WindowEventKind::AppMessage {
+                    message: 0x800A,
+                    wparam: 0,
+                    lparam: 0,
+                },
+            });
+        });
+        {
+            let _scope = ModalScope::enter();
+            let after = RUNTIME.with(|runtime| runtime.borrow().modal_depth);
+            assert_eq!(after, before + 1);
+            RUNTIME.with(|runtime| {
+                let runtime = runtime.borrow();
+                assert_eq!(runtime.events.len(), 1);
+                assert!(matches!(
+                    runtime.events.front().map(|event| &event.kind),
+                    Some(WindowEventKind::AppMessage { .. })
+                ));
+            });
+        }
+        assert_eq!(RUNTIME.with(|runtime| runtime.borrow().modal_depth), before);
+        assert!(is_modal_blocked_event(&WindowEventKind::HotKey { id: 1 }));
+        assert!(is_modal_blocked_event(&WindowEventKind::KeyDown {
+            virtual_key: 0x41,
+            modifiers: KeyModifiers::default(),
+        }));
+        assert!(!is_modal_blocked_event(&WindowEventKind::AppMessage {
+            message: 0x800A,
+            wparam: 0,
+            lparam: 0,
+        }));
+        assert!(!is_modal_blocked_event(&WindowEventKind::Paint));
+        RUNTIME.with(|runtime| runtime.borrow_mut().events.clear());
     }
 
     #[test]

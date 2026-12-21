@@ -29,6 +29,12 @@ pub enum RenderError {
         target_width: u32,
         target_height: u32,
     },
+
+    #[error("text pin is empty or contains only whitespace")]
+    EmptyTextPin,
+
+    #[error("text pin is too long ({chars} characters, {lines} lines)")]
+    TextTooLong { chars: usize, lines: usize },
 }
 
 impl RenderError {

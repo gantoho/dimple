@@ -28,7 +28,8 @@ use windows::core::Interface;
 use windows::core::PCWSTR;
 
 use crate::annotations::{
-    AnnotationTarget, create_annotation_brush, create_annotation_stroke, draw_annotations,
+    AnnotationTarget, DrawScope, create_annotation_brush, create_annotation_stroke,
+    draw_annotations,
 };
 use crate::error::{RenderError, RenderResultExt};
 use crate::gpu::{GpuContext, hwnd_value};
@@ -281,6 +282,17 @@ impl OverlayRenderer {
         Ok(())
     }
 
+    /// Uploads the frozen frame only when this renderer does not have one yet.
+    /// Repaints from selection/draft/cursor changes reuse the GPU bitmap instead
+    /// of copying the whole monitor again. A device rebuild creates a fresh
+    /// renderer, so that path naturally uploads from the retained CPU frame.
+    pub fn ensure_frame(&mut self, frame: &Bitmap) -> Result<(), RenderError> {
+        if self.frame.is_some() {
+            return Ok(());
+        }
+        self.set_frame(frame)
+    }
+
     /// Draws the frame, optional committed selection, optional automatic
     /// window preview, and presents it. A committed selection takes precedence
     /// over the preview.
@@ -334,10 +346,10 @@ impl OverlayRenderer {
                 .and_then(|outline| outline.intersect(&selection))
         });
 
-        // SAFETY: BeginDraw matches EndDraw below. The target was set in
-        // new(), and every bitmap/brush is owned by this renderer.
+        let draw_scope = DrawScope::begin(&self.context);
+        // SAFETY: The target was set in new(), and every bitmap/brush is owned
+        // by this renderer. DrawScope balances BeginDraw/EndDraw on all exits.
         unsafe {
-            self.context.BeginDraw();
             self.context.Clear(Some(&CLEAR_COLOR));
 
             if let Some(frame) = frame {
@@ -477,11 +489,8 @@ impl OverlayRenderer {
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
-
-            self.context
-                .EndDraw(None, None)
-                .context("ID2D1RenderTarget::EndDraw")?;
         }
+        draw_scope.finish()?;
 
         // SAFETY: Present is called on the UI thread with a valid swap chain.
         let present = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };

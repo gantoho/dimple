@@ -57,6 +57,48 @@ pub(crate) struct AnnotationTarget<'a> {
     pub(crate) clip: RectI,
 }
 
+/// Balances Direct2D's BeginDraw/EndDraw pair even when a drawing helper or a
+/// future `?` returns early. Leaving a device context inside an open draw
+/// segment can wedge all subsequent drawing for the session.
+pub(crate) struct DrawScope<'a> {
+    context: &'a ID2D1DeviceContext,
+    finished: bool,
+}
+
+impl<'a> DrawScope<'a> {
+    pub(crate) fn begin(context: &'a ID2D1DeviceContext) -> Self {
+        // SAFETY: The context is owned by the calling renderer, which keeps it
+        // alive for this scope and does not start a second draw segment.
+        unsafe {
+            context.BeginDraw();
+        }
+        Self {
+            context,
+            finished: false,
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Result<(), RenderError> {
+        self.finished = true;
+        // SAFETY: `begin` was called on this same context and this is its one
+        // balancing EndDraw call.
+        unsafe { self.context.EndDraw(None, None) }.context("ID2D1RenderTarget::EndDraw")
+    }
+}
+
+impl Drop for DrawScope<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            // SAFETY: The scope owns the open BeginDraw segment. Ignore the
+            // secondary error here because the original early-return error is
+            // the one the caller needs to report.
+            unsafe {
+                let _ = self.context.EndDraw(None, None);
+            }
+        }
+    }
+}
+
 /// Draws committed annotations and one possible in-progress draft.
 ///
 /// The target origin maps selection-local annotation coordinates into the

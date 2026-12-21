@@ -74,8 +74,8 @@ API 最低版本以 Microsoft 官方文档和实机验证为准。若本文与�
 | 开机自启 | 当前用户 `Run` 注册表项 | 早于基线 | 只写 HKCU；失败可回滚；不需要管理员 |
 | 单实例/IPC | 命名互斥量、命名管道或受控窗口消息 | 早于基线 | 命令集合固定且校验；不传递任意路径/脚本 |
 | Unicode 路径与文本 | 以 `W` 结尾的 Win32 API；Rust `String`/`OsString` | 早于基线 | 进程不依赖系统 ANSI 代码页；`activeCodePage` 的 UTF-8 清单设置是 Windows 10 1903+，**低于 1809，不能依赖** |
-| 普通窗口圆角/标题栏 | DWM 系统行为；`DWMWA_WINDOW_CORNER_PREFERENCE` | 圆角是 Windows 11 行为；该 DWM 属性在 Windows 10 上不保证生效 | 截图遮罩和贴图自己绘制/管理外观；主窗口保留系统标题栏、仅自绘客户区（ADR-0008、ADR-0009）；Windows 11 装饰可失败回退，不能影响功能 |
-| 深色标题栏/主题 | 注册表 `AppsUseLightTheme`、`WM_SETTINGCHANGE`、`DwmSetWindowAttribute` | 属性 `20` 在 Windows 10 2004+/11 支持，早期 Windows 10 使用属性 `19`；最低启动/截图/贴图/热键功能不依赖该属性 | 主窗口跟随系统应用模式切换浅/深色客户区；标题栏依次尝试属性 20、19，全部失败或返回错误时保留系统标题栏外观，不视为致命错误；不提供应用内强制主题开关；工具栏固定深色，原生对话框使用系统默认外观（ADR-0018） |
+| 普通窗口圆角/标题栏 | DWM 系统行为；`DWMWA_WINDOW_CORNER_PREFERENCE` | 圆角是 Windows 11 行为；该 DWM 属性在 Windows 10 上不保证生效 | 截图遮罩和贴图自己绘制/管理外观；主窗口使用无边框自绘客户区并停靠右下角（ADR-0026），Windows 11 圆角装饰可失败回退，不能影响功能 |
+| 系统浅/深色主题 | 注册表 `AppsUseLightTheme`、`WM_SETTINGCHANGE` | 主题读取和切换在基线内；应用内不提供强制主题开关 | 主窗口跟随系统应用模式切换浅/深色自绘配色，系统主题变化时重绘；不依赖标题栏深色属性；工具栏固定深色，原生对话框使用系统默认外观（ADR-0018） |
 | 窗口系统事件 | `WM_SETTINGCHANGE`、`WM_DISPLAYCHANGE`、`WM_DPICHANGED` | 早于基线 | 主窗口收到 `WM_SETTINGCHANGE` 时刷新系统主题；贴图收到 `WM_DISPLAYCHANGE` 时重算所有贴图位置，收到 `WM_DPICHANGED` 时仅更新该贴图 padding/位置；截图会话遇拓扑/DPI 变化直接取消 |
 | 窗口截屏排除 | `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` | `WDA_EXCLUDEFROMCAPTURE` 为 Windows 10 2004+ | v1 不使用；贴图默认会被截入。若未来排除贴图，必须先探测并设计回退，不能破坏 1809 |
 | 高级抓屏 | DXGI Desktop Duplication、Windows.Graphics.Capture | 前者 Windows 8+；后者 Windows 10 1803+（并受系统/策略影响） | 不在 v1；作为未来 `CaptureBackend` 方案单独 ADR，需要验证权限、隐私和失败路径 |

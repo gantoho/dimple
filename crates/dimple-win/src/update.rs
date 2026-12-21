@@ -181,6 +181,7 @@ pub fn spawn_updater(
     // One inline command; no script files are written to disk.
     let command = format!(
         "-NoProfile -ExecutionPolicy Bypass -Command \"\
+$ErrorActionPreference = 'Stop'; try {{ \
 while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}; \
 $zip = '{zip}'; $sha = (Get-Content '{sha}').Split(' ')[0].Trim(); \
 if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) {{ exit 2 }}; \
@@ -188,7 +189,7 @@ $tmp = Join-Path $env:TEMP ('dimple-update-' + [guid]::NewGuid().ToString('N'));
 Expand-Archive -Path $zip -DestinationPath $tmp -Force; \
 Move-Item (Join-Path $tmp 'dimple.exe') '{exe}' -Force; \
 Remove-Item $tmp -Recurse -Force; \
-Start-Process '{exe}'\"",
+Start-Process '{exe}' }} catch {{ exit 3 }}\"",
         pid = pid,
         zip = native_path(zip_path),
         sha = native_path(sha256_file),
@@ -434,4 +435,35 @@ fn split_url(url: &str) -> Result<(Vec<u16>, Vec<u16>), WinError> {
     let host: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
     let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     Ok((host, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_numeric_versions_segment_by_segment() {
+        assert!(is_newer("0.1.4", "0.1.3"));
+        assert!(is_newer("v1.0.0", "0.9.9"));
+        assert!(is_newer("0.2", "0.1.9"));
+        assert!(!is_newer("0.1.3", "0.1.3"));
+        assert!(!is_newer("0.1.2", "0.1.3"));
+    }
+
+    #[test]
+    fn resolves_absolute_and_relative_redirects() {
+        let base = "https://github.com/gantoho/dimple/releases/download/v0.1.3/a.zip";
+        assert_eq!(
+            resolve_location(base, "https://objects.githubusercontent.com/x"),
+            "https://objects.githubusercontent.com/x"
+        );
+        assert_eq!(
+            resolve_location(base, "/asset.zip"),
+            "https://github.com/asset.zip"
+        );
+        assert_eq!(
+            resolve_location(base, "sibling.zip"),
+            "https://github.com/gantoho/dimple/releases/download/v0.1.3/sibling.zip"
+        );
+    }
 }

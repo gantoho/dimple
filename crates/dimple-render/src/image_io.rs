@@ -18,6 +18,10 @@ use windows::core::Error;
 
 use crate::error::{RenderError, RenderResultExt};
 
+/// WIC must materialize the decoded source before scaling it down. Reject
+/// decompression bombs before creating the scaler or allocating target pixels.
+const MAX_DECODED_SOURCE_PIXELS: u64 = 64_000_000;
+
 /// Encodes an image to PNG using WIC and an in-memory stream.
 ///
 /// The calling thread must have COM initialized. PNG stores straight alpha,
@@ -173,6 +177,13 @@ pub fn decode_png_scaled(bytes: &[u8], max_dimension: u32) -> Result<Bitmap, Ren
     // SAFETY: Both pointers are valid out-parameters for GetSize.
     unsafe { frame.GetSize(&mut source_width, &mut source_height) }
         .context("IWICBitmapFrameDecode::GetSize")?;
+    if u64::from(source_width).saturating_mul(u64::from(source_height)) > MAX_DECODED_SOURCE_PIXELS
+    {
+        return Err(RenderError::InvalidDimensions {
+            width: source_width,
+            height: source_height,
+        });
+    }
     let (target_width, target_height) = fit_dimensions(source_width, source_height, max_dimension);
     if target_width == 0 || target_height == 0 {
         return Err(RenderError::InvalidDimensions {

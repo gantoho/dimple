@@ -19,6 +19,9 @@ pub enum WinError {
 
     #[error("更新失败：{0}")]
     Update(String),
+
+    #[error("{0}")]
+    Limit(&'static str),
 }
 
 impl WinError {
@@ -36,6 +39,10 @@ impl WinError {
 
     pub fn update(message: impl Into<String>) -> Self {
         Self::Update(message.into())
+    }
+
+    pub(crate) fn limit(message: &'static str) -> Self {
+        Self::Limit(message)
     }
 }
 

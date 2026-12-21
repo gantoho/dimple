@@ -60,8 +60,8 @@ pub const MSG_TEXT_COMMIT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
 /// Posted to the owner window when the user abandons the text (Esc or a
 /// right-click without dragging).
 pub const MSG_TEXT_CANCEL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 21;
-/// Posted after a right-drag move; `wparam`/`lparam` carry the new screen
-/// origin of the input.
+/// Posted after a right-drag move. Low 32 bits of `wparam` carry the new x
+/// origin, high 32 bits carry the session message token; `lparam` carries y.
 pub const MSG_TEXT_MOVED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 22;
 
 thread_local! {
@@ -324,6 +324,7 @@ fn update_layout(hwnd: HWND, font: HFONT, font_px: i32, composing: bool) {
 struct SubclassState {
     original: WNDPROC,
     notify: HWND,
+    message_token: usize,
     composing: bool,
     key_brush: HBRUSH,
     font: HFONT,
@@ -349,6 +350,7 @@ impl TextInput {
         font_px: i32,
         text_color_argb: u32,
         notify: WindowHandle,
+        message_token: usize,
     ) -> Result<Self, WinError> {
         // SAFETY: A null module name asks for this executable's module handle,
         // which is process-lifetime and only converted to HINSTANCE.
@@ -451,6 +453,7 @@ impl TextInput {
         let state = Box::into_raw(Box::new(SubclassState {
             original: None,
             notify: notify.hwnd(),
+            message_token,
             composing: false,
             key_brush,
             font,
@@ -564,32 +567,44 @@ impl TextInput {
     }
 
     /// Destroys the control and restores the previous window procedure.
-    pub fn destroy(self) -> Result<(), WinError> {
+    pub fn destroy(mut self) -> Result<(), WinError> {
+        self.cleanup()
+    }
+
+    fn cleanup(&mut self) -> Result<(), WinError> {
+        if self.state.is_null() {
+            return Ok(());
+        }
         ACTIVE_COLORS.with(|colors| colors.set(None));
         // SAFETY: Both handles are owned by this struct; the subclass state is
         // freed only after the window no longer references it. The original
         // procedure is restored before destruction so no message reaches the
         // subclass after its state is released.
         unsafe {
-            if !self.state.is_null() {
-                let original = (*self.state).original;
-                let _ = SetWindowLongPtrW(
-                    self.hwnd,
-                    GWLP_WNDPROC,
-                    original
-                        .map(|procedure| procedure as usize as isize)
-                        .unwrap_or(0),
-                );
-            }
+            let original = (*self.state).original;
+            let _ = SetWindowLongPtrW(
+                self.hwnd,
+                GWLP_WNDPROC,
+                original
+                    .map(|procedure| procedure as usize as isize)
+                    .unwrap_or(0),
+            );
             let result = DestroyWindow(self.hwnd).context("DestroyWindow(text input)");
-            if !self.state.is_null() {
-                let key_brush = (*self.state).key_brush;
-                let font = (*self.state).font;
-                drop(Box::from_raw(self.state));
-                let _ = DeleteObject(HGDIOBJ(key_brush.0));
-                let _ = DeleteObject(HGDIOBJ(font.0));
-            }
+            let key_brush = (*self.state).key_brush;
+            let font = (*self.state).font;
+            drop(Box::from_raw(self.state));
+            self.state = std::ptr::null_mut();
+            let _ = DeleteObject(HGDIOBJ(key_brush.0));
+            let _ = DeleteObject(HGDIOBJ(font.0));
             result
+        }
+    }
+}
+
+impl Drop for TextInput {
+    fn drop(&mut self) {
+        if let Err(error) = self.cleanup() {
+            eprintln!("Dimple failed to release text input: {error}");
         }
     }
 }
@@ -680,7 +695,10 @@ unsafe extern "system" fn subclass_proc(
                     let _ = PostMessageW(
                         Some((*state_ptr).notify),
                         MSG_TEXT_MOVED,
-                        WPARAM(rect.left as usize),
+                        WPARAM(
+                            ((*state_ptr).message_token as u32 as usize) << 32
+                                | rect.left as u32 as usize,
+                        ),
                         LPARAM(rect.top as isize),
                     );
                 } else {
@@ -688,7 +706,7 @@ unsafe extern "system" fn subclass_proc(
                         Some((*state_ptr).notify),
                         MSG_TEXT_CANCEL,
                         WPARAM(0),
-                        LPARAM(0),
+                        LPARAM((*state_ptr).message_token as isize),
                     );
                 }
                 return LRESULT(0);
@@ -701,7 +719,7 @@ unsafe extern "system" fn subclass_proc(
                             Some((*state_ptr).notify),
                             MSG_TEXT_CANCEL,
                             WPARAM(0),
-                            LPARAM(0),
+                            LPARAM((*state_ptr).message_token as isize),
                         );
                         return LRESULT(0);
                     }
@@ -717,7 +735,7 @@ unsafe extern "system" fn subclass_proc(
                             Some((*state_ptr).notify),
                             MSG_TEXT_COMMIT,
                             WPARAM(0),
-                            LPARAM(0),
+                            LPARAM((*state_ptr).message_token as isize),
                         );
                         return LRESULT(0);
                     }
@@ -782,6 +800,7 @@ mod tests {
             24,
             0xFFFF3B30,
             owner.handle(),
+            0,
         )
         .expect("create text input");
         let initial = input.bounds().expect("initial bounds");
