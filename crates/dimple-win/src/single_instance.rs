@@ -66,6 +66,9 @@ pub const COMMAND_SHOW: u32 = 1;
 pub const COMMAND_CAPTURE: u32 = 2;
 pub const COMMAND_SETTINGS: u32 = 3;
 pub const COMMAND_PIN_CLIPBOARD: u32 = 4;
+/// Graceful exit requested by the installer or uninstaller. It is deliberately
+/// separate from closing the main window, which only hides Dimple to the tray.
+pub const COMMAND_SHUTDOWN: u32 = 5;
 
 /// A live per-session single-instance mutex.
 pub struct SingleInstance {

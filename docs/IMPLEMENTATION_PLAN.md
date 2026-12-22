@@ -185,7 +185,7 @@
 
 目标：将功能完整体变成可发布、可复现、符合预算的 v1。
 
-> 当前进度：单文件 exe 打包与可选安装/卸载流程已接入并实测（命令随 [RELEASE_NOTES](RELEASE_NOTES.md) 维护：zip 产物 + SHA256 + 含 exe 自检；per-user 安装、开始菜单/桌面快捷方式、Add/Remove Programs 卸载项，卸载保留用户数据）。项目内不存放脚本文件，发布与安装均以文档内命令执行。GitHub Actions 已接入：CI（push/PR 的 fmt/clippy/测试/release 构建）与 Release（Actions 页手动执行，tag 留空自动取 Cargo.toml 版本并强校验一致，附 zip+SHA256，正文为发布说明；`v*` 标签同样触发）。性能预算已按架构 §1 在参考机实测并记录于 [性能基准](BENCHMARKS.md)。故障注入与手测矩阵见 [MANUAL_TESTING](MANUAL_TESTING.md)：配置损坏、剪贴板占用、热键冲突、焦点/拓扑取消、更新通道各失败路径共 9 项已实测符合规范；环境矩阵（Win10 系列、混合 DPI、负坐标多屏、RDP/HDR、UAC）与设备丢失/WARP/剪贴板序号竞争注入待补。代码签名流程待证书后补。
+> 当前进度：单文件 exe 打包与可选安装/卸载流程已接入。仓库内新增 Inno Setup 6 安装器脚本（见 [安装程序约定](installer.md)）：版本在 ISCC 预处理阶段直接从 `Cargo.toml` 读取并校验 exe 的 `ProductVersion`，不新增独立 `.ps1` 构建脚本；当前用户级安装到 `%LOCALAPPDATA%\Programs\Dimple`、无需提权、开始菜单/可选桌面快捷方式与 Add/Remove Programs 卸载项；安装/卸载前通过内部 `--shutdown` 命令有序退出托盘实例，不按进程名强杀；卸载默认保留用户数据，显式 `/DELETEUSERDATA` 才进行静默清理。zip 产物 + SHA256 + 含 exe 自检继续由 GitHub Actions Release 生成（Actions 页手动执行，tag 留空自动取 Cargo.toml 版本并强校验一致，附 zip 与安装包及其 SHA256，`v*` 标签同样触发）；每个版本的 Release 正文来自独立的 `docs/releases/v<version>.md`（见 [发布说明维护规范](releases/README.md)）；CI 通过工作流内联命令构建并冒烟测试安装器。性能预算已按架构 §1 在参考机实测并记录于 [性能基准](BENCHMARKS.md)。故障注入与手测矩阵见 [MANUAL_TESTING](MANUAL_TESTING.md)：配置损坏、剪贴板占用、热键冲突、焦点/拓扑取消、更新通道各失败路径共 9 项已实测符合规范；环境矩阵（Win10 系列、混合 DPI、负坐标多屏、RDP/HDR、UAC）、安装器 Windows 10 1809 实机验证与设备丢失/WARP/剪贴板序号竞争注入待补。代码签名流程待证书后补。
 
 工作项：
 

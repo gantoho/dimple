@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 use dimple_win::single_instance::{
-    COMMAND_CAPTURE, COMMAND_PIN_CLIPBOARD, COMMAND_SETTINGS, COMMAND_SHOW,
+    COMMAND_CAPTURE, COMMAND_PIN_CLIPBOARD, COMMAND_SETTINGS, COMMAND_SHOW, COMMAND_SHUTDOWN,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +15,9 @@ pub enum StartupCommand {
     /// Internal flag used by the current-user Run entry; starts without showing
     /// the control window unless the tray cannot be installed.
     Background,
+    /// Internal installer/uninstaller command: ask a running instance to exit
+    /// cleanly, or exit immediately when no instance is running.
+    Shutdown,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -34,6 +37,7 @@ impl StartupCommand {
                 "--settings" => Self::Settings,
                 "--pin-clipboard" => Self::PinClipboard,
                 "--autostart" => Self::Background,
+                "--shutdown" => Self::Shutdown,
                 _ => return Err(CliError::Unknown(argument)),
             };
             if command.is_some() {
@@ -53,6 +57,7 @@ impl StartupCommand {
             Self::Settings => Some(COMMAND_SETTINGS),
             Self::PinClipboard => Some(COMMAND_PIN_CLIPBOARD),
             Self::Background => None,
+            Self::Shutdown => Some(COMMAND_SHUTDOWN),
         }
     }
 
@@ -79,6 +84,7 @@ mod tests {
             Ok(StartupCommand::PinClipboard)
         );
         assert_eq!(parse(&["--autostart"]), Ok(StartupCommand::Background));
+        assert_eq!(parse(&["--shutdown"]), Ok(StartupCommand::Shutdown));
     }
 
     #[test]
@@ -94,6 +100,11 @@ mod tests {
     fn background_flag_is_not_forwarded() {
         assert_eq!(StartupCommand::Background.forwarded_command(), None);
         assert!(StartupCommand::Background.starts_hidden());
+        assert_eq!(
+            StartupCommand::Shutdown.forwarded_command(),
+            Some(dimple_win::single_instance::COMMAND_SHUTDOWN)
+        );
+        assert!(!StartupCommand::Shutdown.starts_hidden());
         assert_eq!(
             StartupCommand::Show.forwarded_command(),
             Some(dimple_win::single_instance::COMMAND_SHOW)

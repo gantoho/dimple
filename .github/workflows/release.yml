@@ -5,7 +5,8 @@ name: Release
 # leave the tag input empty and the workflow uses v<version> automatically;
 # if a tag is entered it must match Cargo.toml so releases never ship a
 # binary with mismatched version metadata. The release ships the single-file
-# exe zip plus its SHA256, with docs/RELEASE_NOTES.md as the release body.
+# exe zip plus its SHA256 and the installer, with the version-specific
+# docs/releases/v<version>.md as the release body.
 on:
   workflow_dispatch:
     inputs:
@@ -73,14 +74,71 @@ jobs:
           Write-Output ("dimple.exe: {0:N0} bytes" -f $size)
           if ($size -gt 5MB) { throw "release executable exceeds the 5 MiB budget" }
 
-      - name: Verify release notes version
+      - name: Verify versioned release notes
+        shell: pwsh
+        run: |
+          $tag = '${{ steps.version.outputs.tag }}'
+          $notesPath = "docs/releases/$tag.md"
+          if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf)) {
+            throw "missing release notes for $tag at $notesPath"
+          }
+          $notes = Get-Content -LiteralPath $notesPath -Raw -Encoding UTF8
+          $expectedTitle = "# Dimple $tag 发布说明"
+          if (-not $notes.StartsWith($expectedTitle)) {
+            throw "$notesPath must start with '$expectedTitle'"
+          }
+          $changes = [regex]::Match($notes, '(?ms)^## 本次更新\s*\r?\n(.*?)(?=^## |\z)')
+          if (-not $changes.Success -or $changes.Groups[1].Value -notmatch '(?m)^\s*-\s+\S') {
+            throw "$notesPath must contain at least one bullet under '## 本次更新'"
+          }
+          Write-Output "versioned release notes OK: $notesPath"
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $candidates = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+          $iscc = $candidates | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'failed to install Inno Setup 6' }
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw 'ISCC.exe was not found after installing Inno Setup 6' }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build installer
         shell: pwsh
         run: |
           $version = '${{ steps.version.outputs.version }}'
-          $notes = Get-Content 'docs/RELEASE_NOTES.md' -Raw
-          if (-not $notes.StartsWith("# Dimple v$version")) {
-            throw "docs/RELEASE_NOTES.md must start with '# Dimple v$version'"
-          }
+          & $env:ISCC 'installer\dimple.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
+          $setup = "target/installer/Dimple-Setup-$version-x64.exe"
+          if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "installer not found: $setup" }
+          $size = (Get-Item -LiteralPath $setup).Length
+          Write-Output ("{0}: {1:N0} bytes" -f $setup, $size)
+          if ($size -gt 8MB) { throw 'installer exceeds the 8 MiB budget' }
+          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$setup.sha256" -Value "$hash  $(Split-Path -Leaf $setup)" -Encoding ascii
+
+      - name: Build isolated installer smoke variant
+        shell: pwsh
+        run: |
+          & $env:ISCC '/DMyTestVariant=1' 'installer\dimple.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'ISCC failed for the smoke-test variant' }
+
+      - name: Smoke test installer
+        uses: ./.github/actions/smoke-test-installer
+        with:
+          setup-path: target/installer-smoke/Dimple-Setup-Smoke-${{ steps.version.outputs.version }}-x64.exe
 
       - name: Package
         shell: pwsh
@@ -112,8 +170,10 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: Dimple ${{ steps.version.outputs.tag }}
-          body_path: docs/RELEASE_NOTES.md
+          body_path: docs/releases/${{ steps.version.outputs.tag }}.md
           prerelease: ${{ github.event.inputs.prerelease == 'true' }}
           files: |
             target/dist/dimple-*-windows-x64.zip
             target/dist/dimple-*-windows-x64.zip.sha256
+            target/installer/Dimple-Setup-*-x64.exe
+            target/installer/Dimple-Setup-*-x64.exe.sha256

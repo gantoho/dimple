@@ -1,0 +1,152 @@
+name: Smoke test Dimple installer
+description: Install, upgrade over a running background instance, and uninstall an isolated Dimple installer variant.
+
+inputs:
+  setup-path:
+    description: Path to the isolated Dimple-Setup-Smoke-*-x64.exe variant.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Run silent install, live upgrade, and live uninstall checks
+      shell: pwsh
+      env:
+        SETUP_PATH: ${{ inputs.setup-path }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+
+        $setupPath = (Resolve-Path -LiteralPath $env:SETUP_PATH).Path
+        if ((Split-Path -Leaf $setupPath) -notlike 'Dimple-Setup-Smoke-*-x64.exe') {
+            throw 'Smoke tests require the isolated variant built with "iscc /DMyTestVariant=1 installer\dimple.iss".'
+        }
+        if (Get-Process -Name 'dimple' -ErrorAction SilentlyContinue) {
+            throw 'The installer smoke test requires that no other Dimple process is running'
+        }
+
+        $smokeUninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{5A8E4C2D-7B61-4F93-A0E5-2C9D6F1B8A47}_is1'
+        if (Test-Path -LiteralPath $smokeUninstallKey) {
+            throw 'A previous Dimple setup smoke-test installation was found. Uninstall it before running this test again.'
+        }
+
+        $runId = [guid]::NewGuid().ToString('N')
+        $installDir = Join-Path $env:LOCALAPPDATA ('Programs\DimpleSetupSmoke-' + $runId.Substring(0, 8))
+        $tempDir = Join-Path $env:TEMP "dimple-setup-smoke-$runId"
+        New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+        $installLog = Join-Path $tempDir 'install.log'
+        $upgradeLog = Join-Path $tempDir 'upgrade.log'
+        $uninstallLog = Join-Path $tempDir 'uninstall.log'
+        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+        $originalRun = Get-ItemProperty -LiteralPath $runKey -Name 'Dimple' -ErrorAction SilentlyContinue
+        $hadOriginalRun = $null -ne $originalRun
+        $originalRunValue = if ($hadOriginalRun) { $originalRun.Dimple } else { $null }
+        $startedProcess = $null
+        $uninstalled = $false
+
+        function Invoke-SilentInstaller {
+            param(
+                [Parameter(Mandatory = $true)][string]$Path,
+                [Parameter(Mandatory = $true)][string]$Arguments,
+                [Parameter(Mandatory = $true)][string]$Label
+            )
+            $process = Start-Process -FilePath $Path -ArgumentList $Arguments -Wait -PassThru
+            if ($process.ExitCode -ne 0) {
+                throw "$Label failed with exit code $($process.ExitCode). See the logs in $tempDir"
+            }
+        }
+
+        try {
+            $installArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`" /LOG=`"$installLog`""
+            Invoke-SilentInstaller -Path $setupPath -Arguments $installArgs -Label 'Fresh silent install'
+
+            $installedExe = Join-Path $installDir 'dimple.exe'
+            $uninstaller = Join-Path $installDir 'unins000.exe'
+            if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) {
+                throw "Installed executable not found: $installedExe"
+            }
+            if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
+                throw "Uninstaller not found: $uninstaller"
+            }
+
+            $setupVersion = (Get-Item -LiteralPath $setupPath).VersionInfo.ProductVersion.Trim()
+            $exeVersion = (Get-Item -LiteralPath $installedExe).VersionInfo.ProductVersion.Trim()
+            if ($setupVersion -and $exeVersion -and $setupVersion -ne $exeVersion) {
+                throw "Installer version '$setupVersion' does not match installed exe version '$exeVersion'"
+            }
+
+            $uninstallEntry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
+                ForEach-Object { Get-ItemProperty -LiteralPath $_.PSPath } |
+                Where-Object { $_.PSObject.Properties.Name -contains 'UninstallString' -and $_.UninstallString -like "*$installDir*" }
+            if (-not $uninstallEntry) {
+                throw 'No current-user uninstall entry points at the smoke-test installation'
+            }
+
+            $startedProcess = Start-Process -FilePath $installedExe -ArgumentList '--autostart' -PassThru
+            Start-Sleep -Milliseconds 1200
+            $startedProcess.Refresh()
+            if ($startedProcess.HasExited) {
+                throw "Background Dimple exited during startup with code $($startedProcess.ExitCode)"
+            }
+
+            $upgradeArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`" /LOG=`"$upgradeLog`""
+            Invoke-SilentInstaller -Path $setupPath -Arguments $upgradeArgs -Label 'Silent upgrade over running instance'
+            if (-not $startedProcess.WaitForExit(5000)) {
+                throw 'The running Dimple instance did not exit during the overlay install'
+            }
+            if ($startedProcess.ExitCode -ne 0) {
+                throw "The running Dimple exited with code $($startedProcess.ExitCode) during --shutdown"
+            }
+            $startedProcess = $null
+
+            $startedProcess = Start-Process -FilePath $installedExe -ArgumentList '--autostart' -PassThru
+            Start-Sleep -Milliseconds 1200
+            $startedProcess.Refresh()
+            if ($startedProcess.HasExited) {
+                throw "Background Dimple exited during post-upgrade startup with code $($startedProcess.ExitCode)"
+            }
+
+            $uninstallArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$uninstallLog`""
+            Invoke-SilentInstaller -Path $uninstaller -Arguments $uninstallArgs -Label 'Silent uninstall over running instance'
+            if (-not $startedProcess.WaitForExit(5000)) {
+                throw 'The running Dimple instance did not exit during uninstall'
+            }
+            if ($startedProcess.ExitCode -ne 0) {
+                throw "The running Dimple exited with code $($startedProcess.ExitCode) during uninstall shutdown"
+            }
+            $startedProcess = $null
+            $uninstalled = $true
+
+            if (Test-Path -LiteralPath $installedExe) {
+                throw "Installed executable still exists after uninstall: $installedExe"
+            }
+            $remainingEntry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
+                ForEach-Object { Get-ItemProperty -LiteralPath $_.PSPath } |
+                Where-Object { $_.PSObject.Properties.Name -contains 'UninstallString' -and $_.UninstallString -like "*$installDir*" }
+            if ($remainingEntry) {
+                throw 'The current-user uninstall entry remained after uninstall'
+            }
+
+            Write-Output "Installer smoke test passed (version $setupVersion, install dir $installDir)"
+        }
+        finally {
+            if ($startedProcess) {
+                $startedProcess.Refresh()
+                if (-not $startedProcess.HasExited) {
+                    Stop-Process -Id $startedProcess.Id -Force -ErrorAction SilentlyContinue
+                }
+            }
+            if (-not $uninstalled -and (Test-Path -LiteralPath (Join-Path $installDir 'unins000.exe') -PathType Leaf)) {
+                try {
+                    Start-Process -FilePath (Join-Path $installDir 'unins000.exe') -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait | Out-Null
+                }
+                catch {
+                    Write-Warning "Cleanup uninstall failed: $_"
+                }
+            }
+            if ($hadOriginalRun) {
+                Set-ItemProperty -LiteralPath $runKey -Name 'Dimple' -Value $originalRunValue
+            }
+            else {
+                Remove-ItemProperty -LiteralPath $runKey -Name 'Dimple' -ErrorAction SilentlyContinue
+            }
+        }

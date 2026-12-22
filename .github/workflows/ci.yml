@@ -36,6 +36,27 @@ jobs:
           }
           Write-Output 'documentation scope markers are current'
 
+      - name: Verify versioned release notes
+        shell: pwsh
+        run: |
+          $manifest = Get-Content 'Cargo.toml' -Raw
+          if ($manifest -notmatch '(?m)^version = "([^"]+)"') { throw 'version not found in Cargo.toml' }
+          $tag = "v$($Matches[1])"
+          $notesPath = "docs/releases/$tag.md"
+          if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf)) {
+            throw "missing release notes for $tag at $notesPath"
+          }
+          $notes = Get-Content -LiteralPath $notesPath -Raw -Encoding UTF8
+          $expectedTitle = "# Dimple $tag 发布说明"
+          if (-not $notes.StartsWith($expectedTitle)) {
+            throw "$notesPath must start with '$expectedTitle'"
+          }
+          $changes = [regex]::Match($notes, '(?ms)^## 本次更新\s*\r?\n(.*?)(?=^## |\z)')
+          if (-not $changes.Success -or $changes.Groups[1].Value -notmatch '(?m)^\s*-\s+\S') {
+            throw "$notesPath must contain at least one bullet under '## 本次更新'"
+          }
+          Write-Output "versioned release notes OK: $notesPath"
+
       - name: Format
         run: cargo fmt --all -- --check
 
@@ -55,9 +76,68 @@ jobs:
           Write-Output ("dimple.exe: {0:N0} bytes" -f $size)
           if ($size -gt 5MB) { throw "release executable exceeds the 5 MiB budget" }
 
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $candidates = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+          $iscc = $candidates | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'failed to install Inno Setup 6' }
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw 'ISCC.exe was not found after installing Inno Setup 6' }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $manifest = Get-Content 'Cargo.toml' -Raw
+          if ($manifest -notmatch '(?m)^version = "([^"]+)"') { throw 'version not found in Cargo.toml' }
+          $version = $Matches[1]
+          & $env:ISCC 'installer\dimple.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
+          $setup = "target/installer/Dimple-Setup-$version-x64.exe"
+          if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "installer not found: $setup" }
+          $size = (Get-Item -LiteralPath $setup).Length
+          Write-Output ("{0}: {1:N0} bytes" -f $setup, $size)
+          if ($size -gt 8MB) { throw 'installer exceeds the 8 MiB budget' }
+          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$setup.sha256" -Value "$hash  $(Split-Path -Leaf $setup)" -Encoding ascii
+          "INSTALLER_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Build isolated installer smoke variant
+        shell: pwsh
+        run: |
+          & $env:ISCC '/DMyTestVariant=1' 'installer\dimple.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'ISCC failed for the smoke-test variant' }
+
+      - name: Smoke test installer
+        uses: ./.github/actions/smoke-test-installer
+        with:
+          setup-path: target/installer-smoke/Dimple-Setup-Smoke-${{ env.INSTALLER_VERSION }}-x64.exe
+
       - name: Upload exe
         uses: actions/upload-artifact@v4
         with:
           name: dimple-windows-x64
           path: target/release/dimple.exe
+          if-no-files-found: error
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: dimple-setup-windows-x64
+          path: |
+            target/installer/Dimple-Setup-*.exe
+            target/installer/Dimple-Setup-*.exe.sha256
           if-no-files-found: error

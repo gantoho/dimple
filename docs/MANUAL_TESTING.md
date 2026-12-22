@@ -49,3 +49,18 @@
 - 已注入的 9 项错误路径行为均符合交互规范，未发现数据丢失；
 - 配置损坏恢复在一次真实事故（测试脚本写入 BOM）中被自然触发并按设计工作；
 - 待测项集中在环境矩阵与硬件相关故障注入，建议在发 1.0 前按第 1 节逐行补齐。
+
+## 5. 安装器集成验证（2026-12-22）
+
+环境：Windows 10 专业版 build 19045（22H2）x64，标准用户（未提权），Inno Setup 6.7.3，Windows PowerShell 5.1。测试使用 ISCC `/DMyTestVariant=1` 生成的隔离 AppId/显示名/Run 值变体，避免改动已有正式安装；测试前后备份并恢复了本机 `%LOCALAPPDATA%\Dimple`、`Run\Dimple` 与原有安装进程。相同流程现由 `.github/actions/smoke-test-installer/action.yml` 在 CI 中内联执行。
+
+| 场景 | 结果 |
+| --- | --- |
+| 正式安装包构建 | ✅ `Dimple-Setup-0.1.4-x64.exe` 2,354,200 字节（约 2.25 MiB，≤ 8 MiB）；版本资源 `0.1.4`；SHA256 文件与重新计算值一致 |
+| 标准用户静默全新安装 | ✅ 安装至临时 `%LOCALAPPDATA%\Programs\DimpleSetupSmoke-*`；exe 与卸载项存在，无 UAC 提权；安装日志显示成功 |
+| 运行中实例覆盖安装 | ✅ 后台实例被 `--shutdown` 请求有序退出（退出码 0），安装器日志记录 `Dimple stopped cleanly`，随后覆盖安装成功 |
+| 运行中实例卸载 | ✅ 重新启动升级后的实例后静默卸载，实例退出码 0，卸载日志记录 `Dimple stopped cleanly`，程序文件、开始菜单快捷方式和卸载注册表项均清理 |
+| 静默卸载保留用户数据 | ✅ 未传 `/DELETEUSERDATA` 时日志记录 `Keeping Dimple user data`，用户目录仍在 |
+| 静默卸载删除用户数据 | ✅ 清理测试变体后，用 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DELETEUSERDATA` 卸载，`%LOCALAPPDATA%\Dimple` 与安装目录均被删除；随后从备份恢复本机原数据 |
+
+未覆盖项：交互式向导的视觉/键盘逐页检查、Windows 10 1809 实机安装、安装后从应用内触发自更新再卸载、代码签名与 SmartScreen 行为。

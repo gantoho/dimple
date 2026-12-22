@@ -1636,6 +1636,13 @@ impl App {
         if self.exiting {
             return;
         }
+        // The installer and uninstaller must be able to stop a background
+        // instance even while the settings page is recording a hotkey. Unlike
+        // closing the main window, this ends the whole process cleanly.
+        if command == single_instance::COMMAND_SHUTDOWN {
+            self.request_exit();
+            return;
+        }
         let recording = self
             .settings
             .as_ref()
@@ -8654,6 +8661,13 @@ pub(crate) fn run() -> Result<(), StartupError> {
     let command = StartupCommand::parse(std::env::args().skip(1))
         .map_err(|error| StartupError::Arguments(error.to_string()))?;
     let instance = SingleInstance::acquire()?;
+    if command == StartupCommand::Shutdown {
+        if !instance.is_primary() {
+            let message = single_instance::command_message()?;
+            single_instance::deliver_command(message, single_instance::COMMAND_SHUTDOWN)?;
+        }
+        return Ok(());
+    }
     if !instance.is_primary() {
         if let Some(forwarded) = command.forwarded_command() {
             let message = single_instance::command_message()?;
@@ -8690,7 +8704,7 @@ pub(crate) fn run() -> Result<(), StartupError> {
 impl App {
     fn apply_startup_command(&mut self, command: StartupCommand) {
         match command {
-            StartupCommand::Show | StartupCommand::Background => {}
+            StartupCommand::Show | StartupCommand::Background | StartupCommand::Shutdown => {}
             StartupCommand::Capture => self.start_capture(),
             StartupCommand::Settings => self.open_settings(),
             StartupCommand::PinClipboard => self.try_pin_from_clipboard(),
