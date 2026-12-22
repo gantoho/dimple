@@ -65,6 +65,7 @@ API 最低版本以 Microsoft 官方文档和实机验证为准。若本文与�
 | 抓屏 | GDI `BitBlt`/DIB 相关路径 | 早于基线 | 静态使用于抓屏线程；已知 UAC/DRM/部分 HDR 限制 |
 | GPU 与 2D 绘制 | D3D11、DXGI 1.2、Direct2D 1.1、DirectWrite | D3D11 为 Windows 7+；DXGI 1.2 和 Direct2D 1.1 为 Windows 8+；基线内 | 使用 DXGI flip-model 交换链和 D2D 1.1 设备上下文；失败时重试、回退 WARP 或结束当前会话 |
 | 图像编解码 | WIC PNG 编码/解码 | Windows Vista+；基线内 | 静态使用；工作线程使用独立 COM 实例 |
+| 板块自动识别 | UI Automation Core（`CUIAutomation`、`IUIAutomation` 控件视图） | UI Automation Core 自 Windows 7+；基线内 | 只在固定单线程后台工作池以 MTA COM 调用；`IUIAutomation2` 连接/事务超时设置作为能力探测，失败时依赖模块自身的元素/时间预算与回退；任何失败或超时只降级为顶层窗口识别（ADR-0030） |
 | 剪贴板图片格式 | `CF_DIBV5`、`CF_DIB`、`RegisterClipboardFormatW("PNG")` | DIBV5 和注册格式机制早于基线 | 发布时同时提供 DIBV5 与 PNG、一次性写入且不覆盖已变化内容；贴图读取按注册 PNG、CF_DIBV5、CF_DIB 顺序，DIB 解码支持 24/32 位 BI_RGB、BI_BITFIELDS、V4/V5 alpha |
 | 托盘图标 | `Shell_NotifyIconW`、`NOTIFYICON_VERSION_4`、`TaskbarCreated` | 通知区域版本 4 自 Windows Vista；基线内 | 使用版本 4；处理 Explorer 重启；v1 使用托盘通知而非 WinRT Toast |
 | 全局热键 | `RegisterHotKey`、`MOD_NOREPEAT` | `MOD_NOREPEAT` 为 Windows 7+；基线内 | 不用低级键盘钩子；冲突时保留旧值并提示 |

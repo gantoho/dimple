@@ -16,8 +16,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextFormat,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM};
 use windows::Win32::Graphics::Dxgi::{
@@ -69,7 +70,7 @@ const HINT_BACKGROUND_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
     a: 0.72,
 };
 
-const HINT_TEXT: &str = "拖动框选 · 移动鼠标识别顶层窗口，点击选中 · Esc 取消";
+const HINT_TEXT: &str = "拖动框选 · 移动鼠标识别窗口与面板，点击选中 · Esc 取消";
 const HINT_WIDTH: f32 = 640.0;
 const HINT_HEIGHT: f32 = 40.0;
 const HINT_TOP: f32 = 24.0;
@@ -82,12 +83,74 @@ const LOUPE_ZOOM: i32 = 8;
 const LOUPE_SPAN: i32 = 25;
 const LOUPE_SIZE: i32 = LOUPE_ZOOM * LOUPE_SPAN;
 const LOUPE_OFFSET: i32 = 20;
+const LOUPE_OUTLINE_WIDTH: i32 = 1;
+const LOUPE_BORDER_WIDTH: i32 = 2;
+const LOUPE_FRAME_WIDTH: i32 = LOUPE_OUTLINE_WIDTH + LOUPE_BORDER_WIDTH;
+const LOUPE_INFO_HEIGHT: i32 = 44;
+const LOUPE_BOX_WIDTH: i32 = LOUPE_SIZE + 2 * LOUPE_FRAME_WIDTH;
+const LOUPE_BOX_HEIGHT: i32 = LOUPE_SIZE + 2 * LOUPE_FRAME_WIDTH + LOUPE_INFO_HEIGHT;
+const LOUPE_PANEL_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.118,
+    g: 0.118,
+    b: 0.118,
+    a: 1.0,
+};
+const LOUPE_CROSSHAIR_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.184,
+    g: 0.486,
+    b: 0.965,
+    a: 0.5,
+};
+const LOUPE_BORDER_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.184,
+    g: 0.486,
+    b: 0.965,
+    a: 1.0,
+};
 const ASSIST_OUTLINE_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.0,
     g: 0.0,
     b: 0.0,
     a: 1.0,
 };
+
+/// Color text format shown in the magnifier readout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoupeColorFormat {
+    #[default]
+    Rgb,
+    Hex,
+}
+
+impl LoupeColorFormat {
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Rgb => Self::Hex,
+            Self::Hex => Self::Rgb,
+        }
+    }
+
+    pub fn format(self, rgb: [u8; 3]) -> String {
+        match self {
+            Self::Rgb => format!("{}, {}, {}", rgb[0], rgb[1], rgb[2]),
+            Self::Hex => format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+        }
+    }
+}
+
+/// The pixel the pointer assist is locked onto. It is the selection endpoint
+/// being framed or resized rather than the raw pointer (which can sit inside a
+/// grabbed handle), so the magnifier center always equals the crop endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerAssist {
+    /// Overlay-local physical pixel at the center of the loupe.
+    pub position: PointI,
+    /// Physical desktop coordinates shown in the loupe readout.
+    pub screen_position: PointI,
+    /// Frozen-frame color at `position`.
+    pub color: [u8; 3],
+    pub color_format: LoupeColorFormat,
+}
 
 /// A per-window swap chain and Direct2D context for a frozen screenshot.
 ///
@@ -104,7 +167,7 @@ pub struct OverlayScene<'a> {
     pub draft: Option<&'a Annotation>,
     pub handles: &'a [RectI],
     pub selected_outline: Option<RectI>,
-    pub cursor: Option<PointI>,
+    pub pointer: Option<PointerAssist>,
     /// Toolbar rectangle in overlay coordinates; the magnifier never covers
     /// it (it would hide the loupe behind the toolbar window).
     pub toolbar: Option<RectI>,
@@ -122,10 +185,16 @@ pub struct OverlayRenderer {
     preview_border_brush: ID2D1SolidColorBrush,
     hint_background_brush: ID2D1SolidColorBrush,
     assist_outline_brush: ID2D1SolidColorBrush,
+    loupe_panel_brush: ID2D1SolidColorBrush,
+    loupe_crosshair_brush: ID2D1SolidColorBrush,
+    loupe_border_brush: ID2D1SolidColorBrush,
+    loupe_swatch_brush: ID2D1SolidColorBrush,
     annotation_brush: ID2D1SolidColorBrush,
     annotation_stroke: ID2D1StrokeStyle,
     d2d_factory: ID2D1Factory1,
     hint_format: IDWriteTextFormat,
+    loupe_center_format: IDWriteTextFormat,
+    loupe_left_format: IDWriteTextFormat,
     hint: String,
     hint_text: Vec<u16>,
     _thread_affine: PhantomData<Rc<()>>,
@@ -184,7 +253,23 @@ impl OverlayRenderer {
         let assist_outline_brush =
             unsafe { context.CreateSolidColorBrush(&ASSIST_OUTLINE_COLOR, None) }
                 .context("CreateSolidColorBrush(assist outline)")?;
-        let hint_format = create_hint_format(gpu)?;
+        // SAFETY: Same lifetime argument as the dim brush above.
+        let loupe_crosshair_brush =
+            unsafe { context.CreateSolidColorBrush(&LOUPE_CROSSHAIR_COLOR, None) }
+                .context("CreateSolidColorBrush(loupe crosshair)")?;
+        // SAFETY: Same lifetime argument as the dim brush above.
+        let loupe_panel_brush = unsafe { context.CreateSolidColorBrush(&LOUPE_PANEL_COLOR, None) }
+            .context("CreateSolidColorBrush(loupe panel)")?;
+        // SAFETY: Same lifetime argument as the dim brush above.
+        let loupe_border_brush =
+            unsafe { context.CreateSolidColorBrush(&LOUPE_BORDER_COLOR, None) }
+                .context("CreateSolidColorBrush(loupe border)")?;
+        // SAFETY: Same lifetime argument as the dim brush above.
+        let loupe_swatch_brush = unsafe { context.CreateSolidColorBrush(&BORDER_COLOR, None) }
+            .context("CreateSolidColorBrush(loupe swatch)")?;
+        let hint_format = create_text_format(gpu, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        let loupe_center_format = create_text_format(gpu, 14.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        let loupe_left_format = create_text_format(gpu, 14.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let annotation_brush = create_annotation_brush(&context)?;
         let annotation_stroke = create_annotation_stroke(gpu.d2d_factory())?;
 
@@ -200,10 +285,16 @@ impl OverlayRenderer {
             preview_border_brush,
             hint_background_brush,
             assist_outline_brush,
+            loupe_panel_brush,
+            loupe_crosshair_brush,
+            loupe_border_brush,
+            loupe_swatch_brush,
             annotation_brush,
             annotation_stroke,
             d2d_factory: gpu.d2d_factory().clone(),
             hint_format,
+            loupe_center_format,
+            loupe_left_format,
             hint: HINT_TEXT.to_owned(),
             hint_text: HINT_TEXT.encode_utf16().collect(),
             _thread_affine: PhantomData,
@@ -308,7 +399,7 @@ impl OverlayRenderer {
             draft: None,
             handles: &[],
             selected_outline: None,
-            cursor: None,
+            pointer: None,
             toolbar: None,
         })
     }
@@ -328,7 +419,7 @@ impl OverlayRenderer {
             draft,
             handles,
             selected_outline,
-            cursor,
+            pointer,
             toolbar,
         } = scene;
         let frame = self.frame.as_ref();
@@ -421,12 +512,12 @@ impl OverlayRenderer {
 
             // The crosshair sits under the selection outline and handles so
             // it can never hide the right/bottom border lines it aligns to.
-            if let Some(cursor) = cursor {
+            if let Some(assist) = pointer {
                 draw_crosshair(
                     &self.context,
-                    cursor,
+                    assist.position,
                     canvas,
-                    &self.hint_background_brush,
+                    &self.border_brush,
                     &self.assist_outline_brush,
                 );
             }
@@ -449,18 +540,8 @@ impl OverlayRenderer {
 
             // The magnifier is the topmost overlay element so its magnified
             // content is never covered by the outline, handles or crosshair.
-            if let (Some(frame), Some(cursor)) = (frame, cursor) {
-                draw_loupe(
-                    &self.context,
-                    frame,
-                    cursor,
-                    canvas,
-                    selection,
-                    toolbar,
-                    &self.hint_background_brush,
-                    &self.assist_outline_brush,
-                    &self.border_brush,
-                );
+            if let (Some(frame), Some(assist)) = (frame, pointer) {
+                self.draw_loupe(frame, assist, canvas, selection, toolbar);
             }
 
             let bar_width = HINT_WIDTH.min((self.width as f32 - 16.0).max(0.0));
@@ -539,7 +620,11 @@ impl OverlayRenderer {
     }
 }
 
-fn create_hint_format(gpu: &GpuContext) -> Result<IDWriteTextFormat, RenderError> {
+fn create_text_format(
+    gpu: &GpuContext,
+    size: f32,
+    alignment: DWRITE_TEXT_ALIGNMENT,
+) -> Result<IDWriteTextFormat, RenderError> {
     let family: Vec<u16> = "Microsoft YaHei UI"
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -555,15 +640,14 @@ fn create_hint_format(gpu: &GpuContext) -> Result<IDWriteTextFormat, RenderError
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            16.0,
+            size,
             PCWSTR(locale.as_ptr()),
         )
     }
     .context("IDWriteFactory::CreateTextFormat")?;
 
     // SAFETY: The format is a fresh object owned by this renderer.
-    unsafe { format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) }
-        .context("IDWriteTextFormat::SetTextAlignment")?;
+    unsafe { format.SetTextAlignment(alignment) }.context("IDWriteTextFormat::SetTextAlignment")?;
     // SAFETY: Same fresh object.
     unsafe { format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER) }
         .context("IDWriteTextFormat::SetParagraphAlignment")?;
@@ -697,18 +781,45 @@ fn draw_border(context: &ID2D1DeviceContext, selection: RectI, brush: &ID2D1Soli
     }
 }
 
-/// Draws selection resize handles as small filled squares with an outline.
-/// Each handle is drawn as an outline-colored rectangle with a fill-colored
-/// inset, avoiding per-shape stroke styles.
-/// Computes the magnifier source, destination and outer box rectangles.
+/// The rectangles making up the magnifier box: the framed 200×200 viewport,
+/// the readout bar below it and the full outer box used for placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoupeRects {
+    box_rect: RectI,
+    content: RectI,
+    info: RectI,
+}
+
+fn loupe_rects(box_rect: RectI) -> LoupeRects {
+    let content = RectI::new(
+        box_rect.left + LOUPE_FRAME_WIDTH,
+        box_rect.top + LOUPE_FRAME_WIDTH,
+        box_rect.left + LOUPE_FRAME_WIDTH + LOUPE_SIZE,
+        box_rect.top + LOUPE_FRAME_WIDTH + LOUPE_SIZE,
+    );
+    let info = RectI::new(
+        box_rect.left + LOUPE_OUTLINE_WIDTH,
+        content.bottom + LOUPE_BORDER_WIDTH,
+        box_rect.right - LOUPE_OUTLINE_WIDTH,
+        box_rect.bottom - LOUPE_OUTLINE_WIDTH,
+    );
+    LoupeRects {
+        box_rect,
+        content,
+        info,
+    }
+}
+
+/// Computes the magnifier source, destination and box rectangles.
 ///
-/// The `LOUPE_SPAN × LOUPE_SPAN` source window is centered on the cursor
-/// pixel, so that pixel sits in the exact center cell of the loupe. Near
-/// screen edges the source is clipped to `canvas` and the destination shifts
-/// by the same amount, keeping the cursor pixel's true position visible.
+/// The `LOUPE_SPAN × LOUPE_SPAN` source window is centered on the targeted
+/// endpoint pixel, so that pixel sits in the exact center cell of the
+/// viewport. Near screen edges the source is clipped to `canvas` and the
+/// destination shifts by the same amount, keeping the endpoint pixel's true
+/// position visible.
 ///
-/// The box is placed on the side of the cursor with the least overlap with
-/// the selection interior and the toolbar, so the magnifier never covers the
+/// The box is placed on the side of the pixel with the least overlap with the
+/// selection interior and the toolbar, so the magnifier never covers the
 /// preview it exists to serve (e.g. anchors on the top/left edges put the
 /// loupe outside the selection).
 fn loupe_layout(
@@ -716,7 +827,7 @@ fn loupe_layout(
     canvas: RectI,
     selection: Option<RectI>,
     toolbar: Option<RectI>,
-) -> (RectI, RectI, RectI) {
+) -> (RectI, RectI, LoupeRects) {
     let half = LOUPE_SPAN / 2;
     let raw = RectI::new(
         cursor.x - half,
@@ -727,9 +838,15 @@ fn loupe_layout(
     let src = raw.intersect(&canvas).unwrap_or(raw);
 
     let clamp = |mut left: i32, mut top: i32| {
-        left = left.clamp(canvas.left, (canvas.right - LOUPE_SIZE).max(canvas.left));
-        top = top.clamp(canvas.top, (canvas.bottom - LOUPE_SIZE).max(canvas.top));
-        RectI::new(left, top, left + LOUPE_SIZE, top + LOUPE_SIZE)
+        left = left.clamp(
+            canvas.left,
+            (canvas.right - LOUPE_BOX_WIDTH).max(canvas.left),
+        );
+        top = top.clamp(
+            canvas.top,
+            (canvas.bottom - LOUPE_BOX_HEIGHT).max(canvas.top),
+        );
+        RectI::new(left, top, left + LOUPE_BOX_WIDTH, top + LOUPE_BOX_HEIGHT)
     };
     let overlap = |rect: &RectI| {
         let mut area = 0i64;
@@ -743,16 +860,16 @@ fn loupe_layout(
     let ideals = [
         (cursor.x + LOUPE_OFFSET, cursor.y + LOUPE_OFFSET),
         (
-            cursor.x - LOUPE_OFFSET - LOUPE_SIZE,
+            cursor.x - LOUPE_OFFSET - LOUPE_BOX_WIDTH,
             cursor.y + LOUPE_OFFSET,
         ),
         (
             cursor.x + LOUPE_OFFSET,
-            cursor.y - LOUPE_OFFSET - LOUPE_SIZE,
+            cursor.y - LOUPE_OFFSET - LOUPE_BOX_HEIGHT,
         ),
         (
-            cursor.x - LOUPE_OFFSET - LOUPE_SIZE,
-            cursor.y - LOUPE_OFFSET - LOUPE_SIZE,
+            cursor.x - LOUPE_OFFSET - LOUPE_BOX_WIDTH,
+            cursor.y - LOUPE_OFFSET - LOUPE_BOX_HEIGHT,
         ),
     ];
     let placed: Vec<(RectI, i64)> = ideals
@@ -770,39 +887,67 @@ fn loupe_layout(
         .map(|(rect, _)| *rect)
         .unwrap_or_else(|| clamp(cursor.x + LOUPE_OFFSET, cursor.y + LOUPE_OFFSET));
 
+    let rects = loupe_rects(box_rect);
     let destination = RectI::new(
-        box_rect.left + (src.left - raw.left) * LOUPE_ZOOM,
-        box_rect.top + (src.top - raw.top) * LOUPE_ZOOM,
-        box_rect.left + (src.right - raw.left) * LOUPE_ZOOM,
-        box_rect.top + (src.bottom - raw.top) * LOUPE_ZOOM,
+        rects.content.left + (src.left - raw.left) * LOUPE_ZOOM,
+        rects.content.top + (src.top - raw.top) * LOUPE_ZOOM,
+        rects.content.left + (src.right - raw.left) * LOUPE_ZOOM,
+        rects.content.top + (src.bottom - raw.top) * LOUPE_ZOOM,
     );
-    (src, destination, box_rect)
+    (src, destination, rects)
 }
 
-/// Marker strips showing where the selection border passes through the
-/// magnifier, mapped from overlay pixels to magnified cells.
-fn selection_marks_in_loupe(
+/// Magnified strips of the selection outline that fall inside the sample
+/// window. The strips sit just outside the selected pixels, so the crop
+/// boundary is visible at its exact magnified position without hiding any
+/// pixel that belongs to the screenshot.
+fn loupe_selection_border_rects(
+    src: RectI,
     destination: RectI,
     selection: Option<RectI>,
-    src: RectI,
 ) -> Vec<RectI> {
     let Some(selection) = selection else {
         return Vec::new();
     };
-    let mut marks = Vec::new();
-    for x in [selection.left, selection.right] {
-        if x >= src.left && x < src.right {
-            let lx = destination.left + (x - src.left) * LOUPE_ZOOM;
-            marks.push(RectI::new(lx, destination.top, lx + 2, destination.bottom));
-        }
-    }
-    for y in [selection.top, selection.bottom] {
-        if y >= src.top && y < src.bottom {
-            let ly = destination.top + (y - src.top) * LOUPE_ZOOM;
-            marks.push(RectI::new(destination.left, ly, destination.right, ly + 2));
-        }
-    }
-    marks
+    let width = BORDER_WIDTH;
+    let strips = [
+        RectI::new(
+            selection.left - width,
+            selection.top - width,
+            selection.right + width,
+            selection.top,
+        ),
+        RectI::new(
+            selection.left - width,
+            selection.bottom,
+            selection.right + width,
+            selection.bottom + width,
+        ),
+        RectI::new(
+            selection.left - width,
+            selection.top,
+            selection.left,
+            selection.bottom,
+        ),
+        RectI::new(
+            selection.right,
+            selection.top,
+            selection.right + width,
+            selection.bottom,
+        ),
+    ];
+    strips
+        .into_iter()
+        .filter_map(|strip| {
+            let clipped = strip.intersect(&src)?;
+            Some(RectI::new(
+                destination.left + (clipped.left - src.left) * LOUPE_ZOOM,
+                destination.top + (clipped.top - src.top) * LOUPE_ZOOM,
+                destination.left + (clipped.right - src.left) * LOUPE_ZOOM,
+                destination.top + (clipped.bottom - src.top) * LOUPE_ZOOM,
+            ))
+        })
+        .collect()
 }
 
 /// Draws the crosshair at the cursor (dark backing, light core). It is drawn
@@ -811,8 +956,8 @@ fn draw_crosshair(
     context: &ID2D1DeviceContext,
     cursor: PointI,
     canvas: RectI,
-    fill: &ID2D1SolidColorBrush,
-    outline: &ID2D1SolidColorBrush,
+    core: &ID2D1SolidColorBrush,
+    backing: &ID2D1SolidColorBrush,
 ) {
     let strips = [
         RectI::new(cursor.x - 1, canvas.top, cursor.x + 1, canvas.bottom),
@@ -822,87 +967,175 @@ fn draw_crosshair(
         let rect = selection_to_d2d(strip);
         // SAFETY: Inside BeginDraw/EndDraw; brushes are owned by the renderer.
         unsafe {
-            context.FillRectangle(&rect, outline);
+            context.FillRectangle(&rect, backing);
         }
     }
     let cores = [
         RectI::new(cursor.x, canvas.top, cursor.x + 1, canvas.bottom),
         RectI::new(canvas.left, cursor.y, canvas.right, cursor.y + 1),
     ];
-    for core in cores {
-        let rect = selection_to_d2d(core);
+    for core_strip in cores {
+        let rect = selection_to_d2d(core_strip);
         // SAFETY: Same as above.
         unsafe {
-            context.FillRectangle(&rect, fill);
+            context.FillRectangle(&rect, core);
         }
     }
 }
 
-/// Draws the magnifier loupe sampling the frozen frame (never the live
-/// screen), with the selection border position marked inside.
-#[allow(clippy::too_many_arguments)]
-fn draw_loupe(
-    context: &ID2D1DeviceContext,
-    frame: &ID2D1Bitmap,
-    cursor: PointI,
-    canvas: RectI,
-    selection: Option<RectI>,
-    toolbar: Option<RectI>,
-    fill: &ID2D1SolidColorBrush,
-    outline: &ID2D1SolidColorBrush,
-    accent: &ID2D1SolidColorBrush,
-) {
-    let (src, destination, box_rect) = loupe_layout(cursor, canvas, selection, toolbar);
-    // Box: light backing, dark border, magnified frozen frame, accent marks.
-    let outer = selection_to_d2d(box_rect);
-    let inner = selection_to_d2d(RectI::new(
-        box_rect.left + 2,
-        box_rect.top + 2,
-        box_rect.right - 2,
-        box_rect.bottom - 2,
-    ));
-    // SAFETY: Same as above; `frame` is the renderer's frozen frame bitmap.
-    unsafe {
-        context.FillRectangle(&outer, outline);
-        context.FillRectangle(&inner, fill);
-        context.DrawBitmap(
-            frame,
-            Some(&selection_to_d2d(destination)),
-            1.0,
-            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            Some(&selection_to_d2d(src)),
-            None,
-        );
-    }
+/// The magnified cell of the targeted endpoint pixel at the viewport center.
+fn loupe_center_cell(content: RectI) -> RectI {
+    let center_x = content.left + LOUPE_SIZE / 2;
+    let center_y = content.top + LOUPE_SIZE / 2;
+    let half = LOUPE_ZOOM / 2;
+    RectI::new(
+        center_x - half,
+        center_y - half,
+        center_x + half,
+        center_y + half,
+    )
+}
 
-    // Show where the selection border passes through the magnified view so
-    // the user can preview the selection position while nudging handles.
-    for mark in selection_marks_in_loupe(destination, selection, src) {
-        let rect = selection_to_d2d(mark);
-        // SAFETY: Same as above.
+/// Four crosshair arms, each one magnified cell wide and hugging the outside
+/// of the center pixel cell (Snipaste-style), extending to the viewport edges.
+fn loupe_crosshair_rects(content: RectI) -> [RectI; 4] {
+    let cell = loupe_center_cell(content);
+    [
+        RectI::new(cell.left, content.top, cell.right, cell.top),
+        RectI::new(cell.left, cell.bottom, cell.right, content.bottom),
+        RectI::new(content.left, cell.top, cell.left, cell.bottom),
+        RectI::new(cell.right, cell.top, content.right, cell.bottom),
+    ]
+}
+
+impl OverlayRenderer {
+    /// Draws the magnifier loupe sampling the frozen frame (never the live
+    /// screen) at the targeted endpoint pixel: raw magnified pixels, the
+    /// selection boundary magnified in place, the center-cell crosshair arms
+    /// and the coordinate/color readout bar.
+    fn draw_loupe(
+        &self,
+        frame: &ID2D1Bitmap,
+        assist: PointerAssist,
+        canvas: RectI,
+        selection: Option<RectI>,
+        toolbar: Option<RectI>,
+    ) {
+        let (src, destination, rects) = loupe_layout(assist.position, canvas, selection, toolbar);
+        let box_rect = rects.box_rect;
+        let content = rects.content;
+        let info = rects.info;
+        let outer = selection_to_d2d(box_rect);
+        let frame_area = selection_to_d2d(RectI::new(
+            box_rect.left + LOUPE_OUTLINE_WIDTH,
+            box_rect.top + LOUPE_OUTLINE_WIDTH,
+            box_rect.right - LOUPE_OUTLINE_WIDTH,
+            content.bottom + LOUPE_BORDER_WIDTH,
+        ));
+        let content_rect = selection_to_d2d(content);
+        let destination_rect = selection_to_d2d(destination);
+        let source_rect = selection_to_d2d(src);
+        // SAFETY: Inside the outer BeginDraw/EndDraw block; the frame and
+        // brushes belong to this renderer and the context.
         unsafe {
-            context.FillRectangle(&rect, accent);
+            self.context.FillRectangle(&outer, &self.loupe_panel_brush);
+            self.context.FillRectangle(&frame_area, &self.border_brush);
+            self.context
+                .FillRectangle(&content_rect, &self.loupe_panel_brush);
+            self.context.DrawBitmap(
+                frame,
+                Some(&destination_rect),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                Some(&source_rect),
+                None,
+            );
         }
-    }
 
-    // The cursor pixel cell sits at the box center by construction.
-    let cell = RectI::new(
-        box_rect.left + (LOUPE_SPAN / 2) * LOUPE_ZOOM,
-        box_rect.top + (LOUPE_SPAN / 2) * LOUPE_ZOOM,
-        box_rect.left + (LOUPE_SPAN / 2 + 1) * LOUPE_ZOOM,
-        box_rect.top + (LOUPE_SPAN / 2 + 1) * LOUPE_ZOOM,
-    );
-    let cell_strips = [
-        RectI::new(cell.left, cell.top, cell.right, cell.top + 2),
-        RectI::new(cell.left, cell.bottom - 2, cell.right, cell.bottom),
-        RectI::new(cell.left, cell.top, cell.left + 2, cell.bottom),
-        RectI::new(cell.right - 2, cell.top, cell.right, cell.bottom),
-    ];
-    for strip in cell_strips {
-        let rect = selection_to_d2d(strip);
-        // SAFETY: Same as above.
+        // The endpoint pixel cell stays fully visible: the translucent
+        // crosshair arms are as wide as that cell and start just outside it,
+        // while the opaque selection outline sits outside the selected pixels.
+        for strip in loupe_crosshair_rects(content) {
+            let rect = selection_to_d2d(strip);
+            // SAFETY: Same as above.
+            unsafe {
+                self.context
+                    .FillRectangle(&rect, &self.loupe_crosshair_brush);
+            }
+        }
+        for strip in loupe_selection_border_rects(src, destination, selection) {
+            let rect = selection_to_d2d(strip);
+            // SAFETY: Same as above.
+            unsafe {
+                self.context.FillRectangle(&rect, &self.loupe_border_brush);
+            }
+        }
+
+        // Readout bar: desktop pixel coordinates on the first line, color
+        // swatch and value on the second.
+        let coord_text = format!(
+            "({}, {})",
+            assist.screen_position.x, assist.screen_position.y
+        );
+        let coord_units: Vec<u16> = coord_text.encode_utf16().collect();
+        let color = assist.color;
+        let color_value = assist.color_format.format(color);
+        let color_units: Vec<u16> = color_value.encode_utf16().collect();
+        let swatch_rect = RectI::new(info.left + 26, info.top + 25, info.left + 42, info.top + 41);
+        let swatch = selection_to_d2d(swatch_rect);
+        let swatch_inner_rect = RectI::new(
+            swatch_rect.left + 1,
+            swatch_rect.top + 1,
+            swatch_rect.right - 1,
+            swatch_rect.bottom - 1,
+        );
+        let swatch_inner = selection_to_d2d(swatch_inner_rect);
+        let swatch_color = D2D1_COLOR_F {
+            r: f32::from(color[0]) / 255.0,
+            g: f32::from(color[1]) / 255.0,
+            b: f32::from(color[2]) / 255.0,
+            a: 1.0,
+        };
+        // SAFETY: The swatch brush belongs to this context.
         unsafe {
-            context.FillRectangle(&rect, accent);
+            self.loupe_swatch_brush.SetColor(&swatch_color);
+            self.context.FillRectangle(&swatch, &self.border_brush);
+            self.context
+                .FillRectangle(&swatch_inner, &self.loupe_swatch_brush);
+        }
+        let half_height = LOUPE_INFO_HEIGHT as f32 / 2.0;
+        let info_top = info.top as f32;
+        let coord_rect = D2D_RECT_F {
+            left: info.left as f32 + 4.0,
+            top: info_top,
+            right: info.right as f32 - 4.0,
+            bottom: info_top + half_height,
+        };
+        let color_rect = D2D_RECT_F {
+            left: swatch_inner_rect.right as f32 + 8.0,
+            top: info_top + half_height,
+            right: info.right as f32 - 4.0,
+            bottom: info.bottom as f32,
+        };
+        // SAFETY: The text buffers are alive for the call; formats and brushes
+        // belong to this renderer.
+        unsafe {
+            self.context.DrawText(
+                &coord_units,
+                &self.loupe_center_format,
+                &coord_rect,
+                &self.border_brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.context.DrawText(
+                &color_units,
+                &self.loupe_left_format,
+                &color_rect,
+                &self.border_brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
         }
     }
 }
@@ -969,19 +1202,42 @@ mod tests {
         let canvas = RectI::new(0, 0, 1920, 1080);
 
         // Middle of the screen: full LOUPE_SPAN source, box at cursor +
-        // offset, destination exactly fills the box (cursor cell centered).
-        let (src, dest, box_rect) = loupe_layout(PointI::new(500, 500), canvas, None, None);
+        // offset, destination exactly fills the viewport (cursor cell centered).
+        let (src, dest, rects) = loupe_layout(PointI::new(500, 500), canvas, None, None);
         assert_eq!(src, RectI::new(488, 488, 513, 513));
-        assert_eq!(box_rect, RectI::new(520, 520, 720, 720));
-        assert_eq!(dest, box_rect);
+        assert_eq!(
+            rects.box_rect,
+            RectI::new(520, 520, 520 + LOUPE_BOX_WIDTH, 520 + LOUPE_BOX_HEIGHT)
+        );
+        assert_eq!(
+            rects.content,
+            RectI::new(
+                520 + LOUPE_FRAME_WIDTH,
+                520 + LOUPE_FRAME_WIDTH,
+                520 + LOUPE_FRAME_WIDTH + LOUPE_SIZE,
+                520 + LOUPE_FRAME_WIDTH + LOUPE_SIZE
+            )
+        );
+        assert_eq!(dest, rects.content);
+        assert_eq!(rects.info.left, rects.box_rect.left + LOUPE_OUTLINE_WIDTH);
+        assert_eq!(rects.info.right, rects.box_rect.right - LOUPE_OUTLINE_WIDTH);
+        assert_eq!(rects.info.top, rects.content.bottom + LOUPE_BORDER_WIDTH);
+        assert_eq!(
+            rects.info.height(),
+            LOUPE_BOX_HEIGHT
+                - LOUPE_FRAME_WIDTH
+                - LOUPE_SIZE
+                - LOUPE_BORDER_WIDTH
+                - LOUPE_OUTLINE_WIDTH
+        );
 
         // Bottom-right corner: the box flips to the top-left of the cursor.
-        let (_, _, box_rect) = loupe_layout(PointI::new(1910, 1070), canvas, None, None);
+        let (_, _, rects) = loupe_layout(PointI::new(1910, 1070), canvas, None, None);
         assert_eq!(
-            box_rect,
+            rects.box_rect,
             RectI::new(
-                1910 - 20 - LOUPE_SIZE,
-                1070 - 20 - LOUPE_SIZE,
+                1910 - 20 - LOUPE_BOX_WIDTH,
+                1070 - 20 - LOUPE_BOX_HEIGHT,
                 1910 - 20,
                 1070 - 20
             )
@@ -989,10 +1245,10 @@ mod tests {
 
         // Left edge: the source clips at the canvas and the destination
         // shifts by the clipped amount, keeping the cursor pixel's position.
-        let (src, dest, box_rect) = loupe_layout(PointI::new(3, 500), canvas, None, None);
+        let (src, dest, rects) = loupe_layout(PointI::new(3, 500), canvas, None, None);
         assert_eq!(src, RectI::new(0, 488, 16, 513));
-        assert_eq!(dest.left, box_rect.left + 9 * LOUPE_ZOOM);
-        assert_eq!(dest.top, box_rect.top);
+        assert_eq!(dest.left, rects.content.left + 9 * LOUPE_ZOOM);
+        assert_eq!(dest.top, rects.content.top);
     }
 
     #[test]
@@ -1007,10 +1263,11 @@ mod tests {
             PointI::new(600, 300),
             PointI::new(300, 600),
         ] {
-            let (_, _, box_rect) = loupe_layout(cursor, canvas, Some(selection), None);
+            let (_, _, rects) = loupe_layout(cursor, canvas, Some(selection), None);
             assert!(
-                box_rect.intersect(&selection).is_none(),
-                "loupe at {cursor:?} overlaps the selection: {box_rect:?}"
+                rects.box_rect.intersect(&selection).is_none(),
+                "loupe at {cursor:?} overlaps the selection: {:?}",
+                rects.box_rect
             );
         }
     }
@@ -1020,23 +1277,145 @@ mod tests {
         let canvas = RectI::new(0, 0, 1920, 1080);
         let toolbar = RectI::new(0, 900, 1920, 1080);
         let cursor = PointI::new(500, 880);
-        let (_, _, box_rect) = loupe_layout(cursor, canvas, None, Some(toolbar));
-        assert!(box_rect.intersect(&toolbar).is_none());
+        let (_, _, rects) = loupe_layout(cursor, canvas, None, Some(toolbar));
+        assert!(rects.box_rect.intersect(&toolbar).is_none());
     }
 
     #[test]
-    fn selection_marks_map_border_positions_into_the_loupe() {
+    fn loupe_selection_border_marks_the_exact_crop_boundary() {
         let canvas = RectI::new(0, 0, 1920, 1080);
         let selection = RectI::new(500, 480, 510, 600);
         let (src, dest, _) = loupe_layout(PointI::new(505, 500), canvas, Some(selection), None);
-        let marks = selection_marks_in_loupe(dest, Some(selection), src);
+        let strips = loupe_selection_border_rects(src, dest, Some(selection));
 
-        // Both vertical edges fall inside the 25px source window; the
-        // horizontal edges are outside it and produce no marks.
-        assert_eq!(marks.len(), 2);
-        assert_eq!(marks[0].left, dest.left + (500 - src.left) * LOUPE_ZOOM);
-        assert_eq!(marks[1].left, dest.left + (510 - src.left) * LOUPE_ZOOM);
-        assert_eq!(marks[0].top, dest.top);
-        assert_eq!(marks[0].bottom, dest.bottom);
+        // Both vertical selection edges fall inside the source window, so
+        // the left and right strips are drawn; the horizontal edges are
+        // outside it and contribute no strips.
+        assert_eq!(strips.len(), 2);
+        assert_eq!(
+            strips[0],
+            RectI::new(
+                dest.left + (498 - src.left) * LOUPE_ZOOM,
+                dest.top,
+                dest.left + (500 - src.left) * LOUPE_ZOOM,
+                dest.bottom
+            )
+        );
+        assert_eq!(
+            strips[1],
+            RectI::new(
+                dest.left + (510 - src.left) * LOUPE_ZOOM,
+                dest.top,
+                dest.left + (512 - src.left) * LOUPE_ZOOM,
+                dest.bottom
+            )
+        );
+
+        assert!(loupe_selection_border_rects(src, dest, None).is_empty());
+        let covering = RectI::new(0, 0, 1920, 1080);
+        assert!(loupe_selection_border_rects(src, dest, Some(covering)).is_empty());
+
+        // A small selection inside the sample window shows all four edges,
+        // each immediately outside the selected pixel cells.
+        let small = RectI::new(504, 499, 507, 502);
+        let strips = loupe_selection_border_rects(src, dest, Some(small));
+        assert_eq!(strips.len(), 4);
+        let selected_dest = RectI::new(
+            dest.left + (small.left - src.left) * LOUPE_ZOOM,
+            dest.top + (small.top - src.top) * LOUPE_ZOOM,
+            dest.left + (small.right - src.left) * LOUPE_ZOOM,
+            dest.top + (small.bottom - src.top) * LOUPE_ZOOM,
+        );
+        for strip in strips {
+            assert!(
+                strip.intersect(&selected_dest).is_none(),
+                "selection border covers selected pixels: {strip:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn loupe_crosshair_arms_hug_the_outside_of_the_center_cell() {
+        let content = RectI::new(523, 523, 723, 723);
+        let cell = loupe_center_cell(content);
+        let arms = loupe_crosshair_rects(content);
+
+        assert_eq!(cell, RectI::new(619, 619, 627, 627));
+
+        // Each arm is one magnified cell wide and flush with the cell edges.
+        assert_eq!(arms[0], RectI::new(619, 523, 627, 619));
+        assert_eq!(arms[1], RectI::new(619, 627, 627, 723));
+        assert_eq!(arms[2], RectI::new(523, 619, 619, 627));
+        assert_eq!(arms[3], RectI::new(627, 619, 723, 627));
+
+        for arm in arms {
+            assert!(
+                arm.intersect(&cell).is_none(),
+                "crosshair overlaps center pixel: {arm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn loupe_center_cell_matches_inclusive_selection_endpoints() {
+        let canvas = RectI::new(0, 0, 1920, 1080);
+        let anchor = PointI::new(600, 400);
+        let current = PointI::new(800, 600);
+        let selection = RectI::from_inclusive_points(anchor, current, canvas).unwrap();
+
+        for endpoint in [anchor, current] {
+            let (src, dest, rects) = loupe_layout(endpoint, canvas, Some(selection), None);
+            let cell = loupe_center_cell(rects.content);
+            let cursor_cell = RectI::new(
+                dest.left + (endpoint.x - src.left) * LOUPE_ZOOM,
+                dest.top + (endpoint.y - src.top) * LOUPE_ZOOM,
+                dest.left + (endpoint.x - src.left + 1) * LOUPE_ZOOM,
+                dest.top + (endpoint.y - src.top + 1) * LOUPE_ZOOM,
+            );
+
+            assert_eq!(cell, cursor_cell, "cell shifted from endpoint {endpoint:?}");
+            assert!(selection.contains_point(endpoint));
+            for strip in loupe_selection_border_rects(src, dest, Some(selection)) {
+                assert!(
+                    strip.intersect(&cell).is_none(),
+                    "selection border covers the endpoint cell: {strip:?}"
+                );
+            }
+            for arm in loupe_crosshair_rects(rects.content) {
+                assert!(arm.intersect(&cell).is_none());
+            }
+        }
+
+        // Clipped sample windows near the canvas borders still center the
+        // cursor pixel cell and map it back to the same screen pixel.
+        for cursor in [
+            PointI::new(0, 0),
+            PointI::new(3, 500),
+            PointI::new(1919, 1079),
+        ] {
+            let (src, dest, rects) = loupe_layout(cursor, canvas, None, None);
+            let cell = loupe_center_cell(rects.content);
+            assert!(cell.left >= dest.left && cell.right <= dest.right);
+            assert!(cell.top >= dest.top && cell.bottom <= dest.bottom);
+            let source_cell = RectI::new(
+                src.left + (cell.left - dest.left) / LOUPE_ZOOM,
+                src.top + (cell.top - dest.top) / LOUPE_ZOOM,
+                src.left + (cell.right - dest.left) / LOUPE_ZOOM,
+                src.top + (cell.bottom - dest.top) / LOUPE_ZOOM,
+            );
+            assert_eq!(
+                source_cell,
+                RectI::new(cursor.x, cursor.y, cursor.x + 1, cursor.y + 1)
+            );
+        }
+    }
+
+    #[test]
+    fn loupe_color_format_toggles_between_rgb_and_hex() {
+        let rgb = [234, 198, 72];
+        assert_eq!(LoupeColorFormat::Rgb.format(rgb), "234, 198, 72");
+        assert_eq!(LoupeColorFormat::Hex.format(rgb), "#EAC648");
+        assert_eq!(LoupeColorFormat::Rgb.toggled(), LoupeColorFormat::Hex);
+        assert_eq!(LoupeColorFormat::Hex.toggled(), LoupeColorFormat::Rgb);
     }
 }

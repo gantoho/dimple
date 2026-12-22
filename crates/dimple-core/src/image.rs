@@ -69,6 +69,18 @@ impl Bitmap {
         self.width == 0 || self.height == 0
     }
 
+    /// Reads one pixel as `[r, g, b]`; out-of-bounds coordinates return `None`.
+    pub fn rgb(&self, x: i32, y: i32) -> Option<[u8; 3]> {
+        let width = i32::try_from(self.width).ok()?;
+        let height = i32::try_from(self.height).ok()?;
+        if x < 0 || y < 0 || x >= width || y >= height {
+            return None;
+        }
+        let offset = y as usize * self.stride() + x as usize * BYTES_PER_PIXEL;
+        let pixel = &self.data[offset..offset + BYTES_PER_PIXEL];
+        Some([pixel[2], pixel[1], pixel[0]])
+    }
+
     /// Copies a half-open pixel rectangle out of the bitmap.
     pub fn crop(&self, rect: RectI) -> Result<Self, ImageError> {
         let in_bounds = rect.left >= 0
@@ -140,6 +152,25 @@ mod tests {
         let image = Bitmap::new(0, 5).expect("zero width is valid");
         assert!(image.is_empty());
         assert_eq!(image.data().len(), 0);
+    }
+
+    #[test]
+    fn rgb_reads_bgra_pixels_and_rejects_out_of_bounds() {
+        let image = Bitmap::from_bgra8(
+            2,
+            2,
+            vec![
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+            ],
+        )
+        .expect("valid size");
+        assert_eq!(image.rgb(0, 0), Some([30, 20, 10]));
+        assert_eq!(image.rgb(1, 0), Some([60, 50, 40]));
+        assert_eq!(image.rgb(0, 1), Some([90, 80, 70]));
+        assert_eq!(image.rgb(1, 1), Some([120, 110, 100]));
+        assert_eq!(image.rgb(-1, 0), None);
+        assert_eq!(image.rgb(2, 1), None);
+        assert_eq!(image.rgb(0, 2), None);
     }
 
     #[test]

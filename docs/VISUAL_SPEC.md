@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 状态 | v1 视觉基线 |
-| 更新日期 | 2026-12-19 |
+| 更新日期 | 2026-12-23 |
 | 上游文档 | [交互规范](INTERACTION_SPEC.md)、[架构设计](ARCHITECTURE.md) |
 | 关联决定 | [ADR-0004](adr/0004-toolbar-visual-interaction-redesign.md)、[ADR-0005](adr/0005-style-panel-slider-and-expanded-palette.md)、[ADR-0006](adr/0006-style-panel-presets-and-color-picker.md)、[ADR-0007](adr/0007-annotation-reediting.md)、[ADR-0008](adr/0008-self-drawn-control-and-settings-windows.md)、[ADR-0009](adr/0009-merged-settings-view-in-main-window.md)、[ADR-0010](adr/0010-global-tabs-home-hotkey-settings.md)、[ADR-0011](adr/0011-window-actions-in-global-header.md)、[ADR-0012](adr/0012-app-logo-resource-and-header-cleanup.md)、[ADR-0013](adr/0013-compact-main-window-layout.md)、[ADR-0014](adr/0014-minimal-main-window-visual.md)、[ADR-0015](adr/0015-strip-main-window-extra-content.md)、[ADR-0016](adr/0016-narrow-main-window-and-center-card-content.md)、[ADR-0017](adr/0017-compact-row-card-layout.md)、[ADR-0018](adr/0018-main-window-dark-theme-and-dual-hotkey-layout.md)、[ADR-0019](adr/0019-pin-desktop-sticker.md) |
 
@@ -123,6 +123,14 @@
 - 主行分组图标工具条、同窗口样式面板、颜色预设与自定义取色组件、线宽档位与连续滑块、选中图元轮廓/手柄与删除按钮按上述 ADR 实现。
 - 文本编辑态只显示原生透明文本控件（无输入框边框、无底色、无自绘文字叠加），编辑期间隐藏选区手柄与图元轮廓/手柄；编辑态原生 EDIT 与提交后的文本使用同一套 GDI 字体、字重与抗锯齿参数（提交后栅格化再经 Direct2D 合成），进入、退出编辑及多行文本不产生垂直位移或字重变化；提交后选中文本图元时，轮廓与手柄贴合实测文本渲染范围（ADR-0023）；文本默认样式见第 5 节。
 - 主行共 17 个按钮，96 DPI 下宽 708 DIP（192 DPI 下 1416 DIP）。在“复制”之后新增“贴图”按钮（`72 × 32` DIP，96 DPI 下 `562–634 × 6–38` DIP）：图标 + 文字“贴图”、primary 样式，与“复制”（`488–560` DIP）、“保存”（`636–668` DIP）、“取消”（`670–702` DIP）依次排列（ADR-0019）。
+
+### 3.1 截图遮罩放大镜与十字线（ADR-0020）
+
+- 放大镜总框为 `206 × 250` 物理像素：上方 `200 × 200` 内容区（25×25 取样、固定 8× 最近邻放大），下方 44 像素信息栏，外围 1 像素深色外轮廓 `#1E1E1E` + 2 像素白色内框，使放大镜与背景高对比区分。
+- 内容区显示冻结帧原始像素（不做选区外暗化，可直接取色）；已存在选区时，选区边界在内容区内按 8× 放大为 2 物理像素源宽度的实心强调蓝 `#2F7CF6` 条带，紧贴选区边界外侧绘制、不遮盖选区像素，并绘制在十字臂之上。
+- 中心端点像素单元格保持完整显示，不叠加描边、着色或线条；十字基准线参照 Snipaste 放大镜：四条臂与中心像素格同宽（各 8 物理像素），以半透明强调蓝（`#2F7CF6`，alpha 0.5）紧贴中心像素格四边向外延伸至内容区边缘，不穿过也不覆盖中心像素。尚未开始框选、拖动框选以及拖动选区缩放手柄时均显示；缩放选区时中心锁定实际选区端点像素。
+- 信息栏底色 `#1E1E1E`（与面板一致），两行 14 像素文本：第一行居中显示 `(x, y)` 桌面物理坐标；第二行左侧 16×16 白色外框色块（内缩 1 像素填充当前像素颜色）+ 左对齐颜色值文本（默认 `r, g, b`，`Shift` 切换为 `#RRGGBB`）。
+- 主视图全屏十字线使用 2 像素黑色衬底 + 1 像素白色芯线，与放大镜中心锁定同一端点像素，并始终绘制在选区边框与手柄之下。
 
 ## 4. 贴图窗口（ADR-0019）
 

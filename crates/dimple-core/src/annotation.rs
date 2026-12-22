@@ -211,6 +211,43 @@ fn stroke_hit_test(points: &[PointI], point: PointI, tolerance: i32) -> bool {
     false
 }
 
+fn rectangle_stroke_hit_test(bounds: RectI, point: PointI, tolerance: i32) -> bool {
+    if bounds.is_empty() {
+        return false;
+    }
+    // Closed path matching the centered D2D stroke at the rectangle edges.
+    let corners = [
+        PointI::new(bounds.left, bounds.top),
+        PointI::new(bounds.right, bounds.top),
+        PointI::new(bounds.right, bounds.bottom),
+        PointI::new(bounds.left, bounds.bottom),
+        PointI::new(bounds.left, bounds.top),
+    ];
+    stroke_hit_test(&corners, point, tolerance)
+}
+
+fn ellipse_stroke_hit_test(bounds: RectI, point: PointI, tolerance: i32) -> bool {
+    if bounds.is_empty() {
+        return false;
+    }
+    let radius_x = f64::from(bounds.width()) / 2.0;
+    let radius_y = f64::from(bounds.height()) / 2.0;
+    let center_x = f64::from(bounds.left) + radius_x;
+    let center_y = f64::from(bounds.top) + radius_y;
+    let dx = f64::from(point.x) - center_x;
+    let dy = f64::from(point.y) - center_y;
+    let implicit = (dx / radius_x).powi(2) + (dy / radius_y).powi(2) - 1.0;
+    // First-order distance estimate |f| / |grad f|. It is exact on the axes
+    // and sufficiently accurate across the multi-pixel hit tolerance.
+    let gradient_x = 2.0 * dx / (radius_x * radius_x);
+    let gradient_y = 2.0 * dy / (radius_y * radius_y);
+    let gradient = (gradient_x * gradient_x + gradient_y * gradient_y).sqrt();
+    if !gradient.is_finite() || gradient <= f64::EPSILON {
+        return false;
+    }
+    implicit.abs() / gradient <= f64::from(tolerance.max(0))
+}
+
 impl AnnotationShape {
     /// Interaction bounds in selection-local physical pixels, or `None` for an
     /// empty shape. Rectangles are half-open; open strokes use an inclusive
@@ -256,13 +293,19 @@ impl AnnotationShape {
     }
 
     /// Returns whether `point` is within `tolerance` physical pixels of the
-    /// shape's interactive body. Rectangular shapes test their filled bounds;
-    /// lines, arrows, and freehand strokes test their geometry.
+    /// shape's interactive body. Hollow rectangles and ellipses only hit along
+    /// their outline so their interior does not block the shapes or background
+    /// behind them; mosaics and text use their filled bounds; lines, arrows,
+    /// and freehand strokes test their geometry.
     pub fn hit_test(&self, point: PointI, tolerance: i32) -> bool {
         match self {
-            AnnotationShape::Rectangle { bounds }
-            | AnnotationShape::Ellipse { bounds }
-            | AnnotationShape::Mosaic { bounds, .. } => bounds.contains_point(point),
+            AnnotationShape::Rectangle { bounds } => {
+                rectangle_stroke_hit_test(*bounds, point, tolerance)
+            }
+            AnnotationShape::Ellipse { bounds } => {
+                ellipse_stroke_hit_test(*bounds, point, tolerance)
+            }
+            AnnotationShape::Mosaic { bounds, .. } => bounds.contains_point(point),
             AnnotationShape::Line { start, end } | AnnotationShape::Arrow { start, end } => {
                 stroke_hit_test(&[*start, *end], point, tolerance)
             }
@@ -548,7 +591,20 @@ mod tests {
         let rect = Annotation::rectangle(RectI::new(2, 3, 12, 9), style);
         assert_eq!(rect.bounds(), Some(RectI::new(2, 3, 12, 9)));
         assert!(rect.hit_test(PointI::new(2, 3), 0));
-        assert!(!rect.hit_test(PointI::new(12, 3), 0));
+        assert!(rect.hit_test(PointI::new(12, 3), 0));
+        assert!(!rect.hit_test(PointI::new(7, 6), 0));
+        assert!(rect.hit_test(PointI::new(7, 7), 2));
+        assert!(!rect.hit_test(PointI::new(7, 6), 1));
+
+        let ellipse = Annotation::ellipse(RectI::new(0, 0, 20, 20), style);
+        assert_eq!(ellipse.bounds(), Some(RectI::new(0, 0, 20, 20)));
+        assert!(ellipse.hit_test(PointI::new(0, 10), 0));
+        assert!(ellipse.hit_test(PointI::new(20, 10), 0));
+        assert!(ellipse.hit_test(PointI::new(10, 0), 0));
+        assert!(!ellipse.hit_test(PointI::new(10, 10), 2));
+        assert!(!ellipse.hit_test(PointI::new(4, 4), 1));
+        assert!(ellipse.hit_test(PointI::new(3, 3), 1));
+        assert!(ellipse.hit_test(PointI::new(17, 3), 1));
 
         let line = Annotation::line(PointI::new(0, 0), PointI::new(10, 10), style);
         assert_eq!(line.bounds(), Some(RectI::new(0, 0, 11, 11)));

@@ -98,6 +98,7 @@ impl WorkerPool {
 static CAPTURE: OnceLock<WorkerPool> = OnceLock::new();
 static CPU: OnceLock<WorkerPool> = OnceLock::new();
 static NETWORK: OnceLock<WorkerPool> = OnceLock::new();
+static UIA: OnceLock<WorkerPool> = OnceLock::new();
 
 pub(crate) fn spawn_capture(task: impl FnOnce() + Send + 'static) -> JobHandle {
     CAPTURE
@@ -113,6 +114,12 @@ pub(crate) fn spawn_network(task: impl FnOnce() + Send + 'static) -> JobHandle {
     NETWORK
         .get_or_init(|| WorkerPool::start("network", 1))
         .spawn(move |_| task())
+}
+
+/// UI Automation queries run on one dedicated thread (ADR-0030) because a
+/// cross-process provider can block; the UI thread and capture pool stay free.
+pub(crate) fn spawn_uia(task: impl FnOnce(JobToken) + Send + 'static) -> JobHandle {
+    UIA.get_or_init(|| WorkerPool::start("uia", 1)).spawn(task)
 }
 
 #[cfg(test)]

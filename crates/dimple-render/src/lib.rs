@@ -15,6 +15,6 @@ pub use error::{RenderError, RenderResultExt};
 pub use gpu::GpuContext;
 pub use image_io::{decode_dib, decode_png_scaled, encode_png, scale_bitmap};
 pub use offscreen::rasterize_annotations;
-pub use overlay::{OverlayRenderer, OverlayScene};
+pub use overlay::{LoupeColorFormat, OverlayRenderer, OverlayScene, PointerAssist};
 pub use text_pin::{MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES, render_text_pin};
 pub use text_raster::{clear_text_raster_cache, measure_text};

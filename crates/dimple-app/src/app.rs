@@ -1,6 +1,7 @@
 //! Interactive M1/M2 shell: media window, tray, hotkey, capture and copy.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -13,9 +14,10 @@ use dimple_core::{
     document::Document, sample_mosaic_blocks,
 };
 use dimple_render::{
-    GpuContext, MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES, OverlayRenderer, OverlayScene, RenderError,
-    clear_text_raster_cache, decode_dib, decode_png_scaled, encode_png, measure_text,
-    rasterize_annotations, render_text_pin, scale_bitmap,
+    GpuContext, LoupeColorFormat, MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES, OverlayRenderer,
+    OverlayScene, PointerAssist, RenderError, clear_text_raster_cache, decode_dib,
+    decode_png_scaled, encode_png, measure_text, rasterize_annotations, render_text_pin,
+    scale_bitmap,
 };
 use dimple_win::app_ui::{
     HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
@@ -53,6 +55,7 @@ use dimple_win::window::{
     WindowHandle, WindowKind, foreground_window_raw, offscreen_helper_bounds,
     outer_size_for_client, request_quit, run_message_loop, set_cursor_shape, window_owner_raw,
 };
+use dimple_win::window_elements::window_subregions;
 use dimple_win::window_regions::{WindowRegion, WindowRegionKind, top_level_window_regions};
 
 use crate::cli::StartupCommand;
@@ -62,9 +65,12 @@ use crate::{AppContext, StartupError, initialize};
 const WINDOW_TITLE: &str = "Dimple";
 
 const HOTKEY_CAPTURE: i32 = 1;
+const HOTKEY_CAPTURE_ALT: i32 = 3;
 const HOTKEY_PIN: i32 = 2;
+const HOTKEY_PIN_ALT: i32 = 4;
 const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
+const VK_SHIFT: u32 = 0x10;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_RETURN: u32 = 0x0D;
 const VK_SPACE: u32 = 0x20;
@@ -92,8 +98,9 @@ const MSG_SAVE_READY: u32 = APP_MESSAGE_BASE + 12;
 const MSG_PIN_CLIPBOARD_READY: u32 = APP_MESSAGE_BASE + 13;
 const MSG_PIN_COPY_READY: u32 = APP_MESSAGE_BASE + 14;
 const MSG_PIN_SAVE_READY: u32 = APP_MESSAGE_BASE + 15;
+const MSG_WINDOW_REFINED: u32 = APP_MESSAGE_BASE + 17;
 
-const DEFAULT_OVERLAY_HINT: &str = "拖动框选 · 移动鼠标识别顶层窗口，点击选中 · Esc 取消";
+const DEFAULT_OVERLAY_HINT: &str = "拖动框选 · 移动鼠标识别窗口与面板，点击选中 · Esc 取消";
 const TOOLBAR_TITLE: &str = "Dimple 工具栏";
 const TOOLBAR_HEIGHT_DIP: i32 = 44;
 const TEXT_FONT_SIZE_DIP: i32 = 18;
@@ -529,6 +536,7 @@ struct PinState {
 }
 
 struct PinCopyState {
+    pin_id: u64,
     receiver: Receiver<CopyResult>,
     sequence: u32,
     pending_clipboard_pin: bool,
@@ -577,15 +585,31 @@ struct OverlaySlot {
     renderer: Option<OverlayRenderer>,
 }
 
+/// Cached UI Automation subregions for one top-level window (ADR-0030).
+enum WindowRefinement {
+    Pending,
+    Ready(Vec<RectI>),
+    Unavailable,
+}
+
+struct PendingRefinement {
+    capture_id: u64,
+    window: isize,
+    receiver: Receiver<Result<Vec<RectI>, String>>,
+    job: JobHandle,
+}
+
 struct CaptureState {
     // Drop the toolbar before its owner overlay so its handler is unregistered
     // and the window is destroyed explicitly rather than by the owner.
     toolbar: Option<ToolbarUi>,
+    capture_id: u64,
     slots: Vec<OverlaySlot>,
     selection: Option<RectI>,
     anchor: Option<PointI>,
     active_monitor: Option<usize>,
     windows: Vec<WindowRegion>,
+    refinements: HashMap<isize, WindowRefinement>,
     preview: Option<RectI>,
     preview_monitor: Option<usize>,
     press_region: Option<RectI>,
@@ -596,6 +620,10 @@ struct CaptureState {
     /// assist (crosshair + magnifier, ADR-0020).
     cursor: Option<PointI>,
     cursor_monitor: Option<usize>,
+    /// Color value format and Shift debounce for the magnifier info bar.
+    loupe_color_format: LoupeColorFormat,
+    loupe_shift_down: bool,
+    loupe_shift_used: bool,
     hint: String,
     document: Document,
     mosaics_revision: u64,
@@ -647,9 +675,12 @@ struct App {
     tray: Option<TrayIcon>,
     taskbar_created_message: u32,
     capture_hotkey: HotkeyBinding,
-    hotkey_registered: bool,
+    /// Registration id currently bound to `capture_hotkey`, or `None` while
+    /// unregistered (recording or startup failure). Two ids per action allow
+    /// a candidate to be registered before the old binding is released.
+    capture_hotkey_id: Option<i32>,
     pin_hotkey: Option<HotkeyBinding>,
-    pin_hotkey_registered: bool,
+    pin_hotkey_id: Option<i32>,
     phase: Phase,
     /// Pin being edited by the current capture-style editor session. The pin
     /// window stays hidden until this session commits or is cancelled.
@@ -657,6 +688,8 @@ struct App {
     restore_main: bool,
     pending_capture: Option<Receiver<CaptureResult>>,
     pending_capture_job: Option<JobHandle>,
+    pending_refinement: Option<PendingRefinement>,
+    next_capture_id: u64,
     pending_copy: Option<Receiver<CopyResult>>,
     pending_copy_job: Option<JobHandle>,
     pending_update: Option<Receiver<UpdateOutcome>>,
@@ -733,14 +766,16 @@ impl App {
             tray: None,
             taskbar_created_message: 0,
             capture_hotkey: HotkeyBinding::default(),
-            hotkey_registered: false,
+            capture_hotkey_id: None,
             pin_hotkey: None,
-            pin_hotkey_registered: false,
+            pin_hotkey_id: None,
             phase: Phase::Idle,
             editing_pin_id: None,
             restore_main: false,
             pending_capture: None,
             pending_capture_job: None,
+            pending_refinement: None,
+            next_capture_id: 1,
             pending_copy: None,
             pending_copy_job: None,
             pending_update: None,
@@ -862,7 +897,7 @@ impl App {
         }
         match capture_hotkey.register(handle, HOTKEY_CAPTURE) {
             Ok(()) => {
-                self.hotkey_registered = true;
+                self.capture_hotkey_id = Some(HOTKEY_CAPTURE);
                 log::info!("registered capture hotkey {hotkey_text}");
             }
             Err(error) => {
@@ -873,7 +908,7 @@ impl App {
         if let Some(binding) = pin_hotkey {
             match binding.register(handle, HOTKEY_PIN) {
                 Ok(()) => {
-                    self.pin_hotkey_registered = true;
+                    self.pin_hotkey_id = Some(HOTKEY_PIN);
                     log::info!("registered pin hotkey {binding}");
                 }
                 Err(error) => {
@@ -968,12 +1003,12 @@ impl App {
             return;
         }
         match event.kind {
-            WindowEventKind::HotKey { id } if id == HOTKEY_CAPTURE => {
-                self.start_capture();
-                return;
-            }
-            WindowEventKind::HotKey { id } if id == HOTKEY_PIN => {
-                self.on_pin_hotkey();
+            WindowEventKind::HotKey { id } => {
+                if Some(id) == self.capture_hotkey_id {
+                    self.start_capture();
+                } else if Some(id) == self.pin_hotkey_id {
+                    self.on_pin_hotkey();
+                }
                 return;
             }
             WindowEventKind::SettingChanged => {
@@ -1191,17 +1226,14 @@ impl App {
                 return;
             }
         };
-        let duplicate = self.settings.as_ref().is_some_and(|settings| match target {
-            HotkeyField::Capture => settings.pending_pin == Some(candidate),
-            HotkeyField::Pin => settings.pending_capture == candidate,
+        let duplicate = self.settings.as_ref().is_some_and(|settings| {
+            pending_hotkey_conflict(
+                target,
+                candidate,
+                settings.pending_capture,
+                settings.pending_pin,
+            )
         });
-        if duplicate {
-            self.set_settings_status("该组合已被另一个动作使用，请重新输入，或按 Esc 取消。");
-            if let Some(handle) = self.main_handle {
-                let _ = handle.focus();
-            }
-            return;
-        }
         let (restore_capture, restore_pin) = {
             let Some(settings) = self.settings.as_mut() else {
                 return;
@@ -1211,14 +1243,23 @@ impl App {
             match target {
                 HotkeyField::Capture => {
                     settings.pending_capture = candidate;
-                    settings.status = "新组合已记录；点击“保存”后生效。".to_owned();
                 }
                 HotkeyField::Pin => {
                     settings.pending_pin = Some(candidate);
-                    settings.status = "新贴图热键已记录；点击“保存”后生效。".to_owned();
                 }
             }
-            settings.status_tone = SettingsStatusTone::Info;
+            let recorded = match target {
+                HotkeyField::Capture => "新组合已记录",
+                HotkeyField::Pin => "新贴图热键已记录",
+            };
+            if duplicate {
+                settings.status =
+                    format!("{recorded}；与另一项待保存热键相同，请修改另一项后再保存。");
+                settings.status_tone = SettingsStatusTone::Warning;
+            } else {
+                settings.status = format!("{recorded}；点击“保存”后生效。");
+                settings.status_tone = SettingsStatusTone::Info;
+            }
             (
                 settings.recording_restore_capture,
                 settings.recording_restore_pin,
@@ -1537,6 +1578,14 @@ impl App {
             self.on_save_ready();
             return;
         }
+        if message == MSG_WINDOW_REFINED {
+            if wparam != self.message_token {
+                log::warn!("ignored window refinement wake with an invalid token");
+                return;
+            }
+            self.on_window_refined();
+            return;
+        }
         if message == text_input::MSG_TEXT_COMMIT {
             if lparam as usize != self.message_token {
                 log::warn!("ignored text commit with an invalid token");
@@ -1784,9 +1833,16 @@ impl App {
             .or_else(|| captured.iter().position(|monitor| monitor.info.is_primary))
             .unwrap_or(0);
         let focus_bounds = captured.get(focus_index).map(|monitor| monitor.info.bounds);
-        let preview = cursor
-            .zip(focus_bounds)
-            .and_then(|(point, bounds)| window_region_at(&windows, bounds, point));
+        let initial_hit = cursor.zip(focus_bounds).and_then(|(point, bounds)| {
+            let window = window_region_at(&windows, bounds, point)?;
+            let region = window
+                .bounds
+                .intersect(&bounds)?
+                .offset(-bounds.left, -bounds.top);
+            Some((region, window))
+        });
+        let preview = initial_hit.map(|(region, _)| region);
+        let initial_window = initial_hit.map(|(_, window)| window);
         let preview_monitor = preview.map(|_| focus_index);
 
         let gpu = GpuContext::new().map_err(|error| format!("GPU 初始化失败：{error}"))?;
@@ -1831,12 +1887,16 @@ impl App {
         }
 
         self.gpu = Some(gpu);
+        let capture_id = self.next_capture_id;
+        self.next_capture_id = self.next_capture_id.wrapping_add(1);
         self.capture = Some(CaptureState {
+            capture_id,
             slots,
             selection: None,
             anchor: None,
             active_monitor: None,
             windows,
+            refinements: HashMap::new(),
             preview,
             preview_monitor,
             press_region: None,
@@ -1844,6 +1904,9 @@ impl App {
             selection_gesture_cancelled: false,
             cursor: None,
             cursor_monitor: None,
+            loupe_color_format: LoupeColorFormat::Rgb,
+            loupe_shift_down: false,
+            loupe_shift_used: false,
             drag_threshold: mouse_drag_threshold(),
             hint: DEFAULT_OVERLAY_HINT.to_owned(),
             document: Document::default(),
@@ -1860,6 +1923,11 @@ impl App {
             toolbar: None,
         });
         self.phase = Phase::Selecting;
+        if preview.is_some()
+            && let Some(window) = initial_window
+        {
+            self.maybe_request_refinement(&window);
+        }
         // A TSF IME would consume letter keys before any window sees them, so
         // the session closes the IME keyboard (ADR-0021).
         self.force_session_ime();
@@ -1894,7 +1962,7 @@ impl App {
         self.sync_mosaics()?;
         let toolbar_screen = self.toolbar_layout().map(|layout| layout.bounds);
         let editing = self.phase == Phase::Editing;
-        let selecting = self.phase == Phase::Selecting;
+        let phase = self.phase;
         let text_editing = self.text_edit.is_some();
         let App { gpu, capture, .. } = self;
         let gpu = gpu
@@ -1980,18 +2048,26 @@ impl App {
         // while resizing the selection from its handles — its job is
         // pixel-precise selection geometry (ADR-0020). Hidden while moving
         // the selection as a whole, and during drawing, annotation edits and
-        // text editing.
-        let resizing_selection = editing
-            && capture
-                .adjust
-                .as_ref()
-                .is_some_and(|adjust| matches!(adjust.kind, AdjustKind::Resize(_)));
-        let pointer_assist =
-            if (selecting || resizing_selection) && capture.cursor_monitor == Some(index) {
-                capture.cursor
-            } else {
-                None
+        // text editing. It locks onto the effective selection endpoint pixel
+        // rather than the raw cursor, which can sit inside a grabbed handle.
+        let pointer = pointer_assist_target(phase, capture, index).map(|position| {
+            let (origin, color) = match capture.slots.get(index) {
+                Some(slot) => (
+                    PointI::new(slot.bounds.left, slot.bounds.top),
+                    slot.frame.rgb(position.x, position.y).unwrap_or([0, 0, 0]),
+                ),
+                None => (PointI::new(0, 0), [0, 0, 0]),
             };
+            PointerAssist {
+                position,
+                screen_position: PointI::new(
+                    origin.x.saturating_add(position.x),
+                    origin.y.saturating_add(position.y),
+                ),
+                color,
+                color_format: capture.loupe_color_format,
+            }
+        });
         let slot = capture
             .slots
             .get_mut(index)
@@ -2027,7 +2103,7 @@ impl App {
                 draft,
                 handles: &handles,
                 selected_outline,
-                cursor: pointer_assist,
+                pointer,
                 toolbar: toolbar_local,
             })
             .map_err(GraphicsFailure::Render)
@@ -2136,7 +2212,12 @@ impl App {
                 virtual_key,
                 modifiers,
             } => self.handle_session_key(virtual_key, modifiers),
-            WindowEventKind::KeyUp { .. } => self.reassert_session_ime(),
+            WindowEventKind::KeyUp { virtual_key, .. } => {
+                if virtual_key == VK_SHIFT {
+                    self.on_shift_key_up();
+                }
+                self.reassert_session_ime();
+            }
             WindowEventKind::Close if self.phase == Phase::Saving => {
                 if let Some(saving) = self.pending_save.as_mut() {
                     saving.close_after_save = true;
@@ -2151,6 +2232,7 @@ impl App {
     fn on_pointer_down(&mut self, index: usize, point: PointI) {
         let mut repaint = false;
         let mut old_preview_monitor = None;
+        let hovered_window;
         {
             let Some(capture) = self.capture.as_mut() else {
                 return;
@@ -2158,15 +2240,12 @@ impl App {
             if capture.selection.is_some() || capture.anchor.is_some() {
                 return;
             }
-            let Some(slot) = capture.slots.get(index) else {
+            if capture.slots.get(index).is_none() {
                 return;
-            };
-            let bounds = slot.bounds;
-            let screen = PointI::new(
-                bounds.left.saturating_add(point.x),
-                bounds.top.saturating_add(point.y),
-            );
-            let candidate = window_region_at(&capture.windows, bounds, screen);
+            }
+            let hit = preview_for_pointer(capture, index, point);
+            let candidate = hit.as_ref().map(|(region, _)| *region);
+            hovered_window = hit.map(|(_, window)| window);
             if capture.preview != candidate || capture.preview_monitor != candidate.map(|_| index) {
                 old_preview_monitor = capture.preview_monitor;
                 capture.preview = candidate;
@@ -2184,6 +2263,9 @@ impl App {
         if repaint {
             self.invalidate_preview_change(old_preview_monitor, index);
         }
+        if let Some(window) = hovered_window {
+            self.maybe_request_refinement(&window);
+        }
     }
 
     fn on_pointer_move(&mut self, index: usize, current: PointI) {
@@ -2191,6 +2273,7 @@ impl App {
         let mut repaint = false;
         let cursor_moved;
         let mut old_preview_monitor = None;
+        let mut hovered_window = None;
         {
             let Some(capture) = self.capture.as_mut() else {
                 return;
@@ -2222,16 +2305,10 @@ impl App {
                     capture.selection = RectI::from_inclusive_points(anchor, current, canvas);
                     repaint = true;
                 }
-            } else if capture.selection.is_none() {
-                let Some(slot) = capture.slots.get(index) else {
-                    return;
-                };
-                let bounds = slot.bounds;
-                let screen = PointI::new(
-                    bounds.left.saturating_add(current.x),
-                    bounds.top.saturating_add(current.y),
-                );
-                let candidate = window_region_at(&capture.windows, bounds, screen);
+            } else if capture.selection.is_none() && capture.slots.get(index).is_some() {
+                let hit = preview_for_pointer(capture, index, current);
+                let candidate = hit.as_ref().map(|(region, _)| *region);
+                hovered_window = hit.map(|(_, window)| window);
                 if capture.preview != candidate
                     || capture.preview_monitor != candidate.map(|_| index)
                 {
@@ -2246,6 +2323,125 @@ impl App {
         // cursor movement repaints even when the preview region is unchanged.
         if repaint || cursor_moved {
             self.invalidate_preview_change(old_preview_monitor, index);
+        }
+        if let Some(window) = hovered_window {
+            self.maybe_request_refinement(&window);
+        }
+    }
+
+    /// Starts one bounded UIA subregion query for a hovered top-level window
+    /// (ADR-0030). At most one query is in flight; results are cached per
+    /// capture session and stale wakes are ignored by capture id.
+    fn maybe_request_refinement(&mut self, window: &WindowRegion) {
+        if self.phase != Phase::Selecting || self.pending_refinement.is_some() {
+            return;
+        }
+        let Some(main_handle) = self.main_handle else {
+            return;
+        };
+        let Some(capture) = self.capture.as_ref() else {
+            return;
+        };
+        if capture.selection.is_some() || capture.refinements.contains_key(&window.window) {
+            return;
+        }
+        let capture_id = capture.capture_id;
+        let hwnd = window.window;
+        let bounds = window.bounds;
+        if let Some(capture) = self.capture.as_mut() {
+            capture.refinements.insert(hwnd, WindowRefinement::Pending);
+        }
+        let (sender, receiver) = mpsc::channel();
+        let message_token = self.message_token;
+        let job = jobs::spawn_uia(move |token| {
+            let result = window_subregions(hwnd, bounds, || token.is_cancelled())
+                .map_err(|error| error.to_string());
+            if sender.send(result).is_ok()
+                && let Err(error) =
+                    main_handle.post_app_message(MSG_WINDOW_REFINED, message_token, 0)
+            {
+                log::warn!("failed to wake UI after window refinement: {error}");
+            }
+        });
+        self.pending_refinement = Some(PendingRefinement {
+            capture_id,
+            window: hwnd,
+            receiver,
+            job,
+        });
+    }
+
+    fn on_window_refined(&mut self) {
+        let Some(pending) = self.pending_refinement.take() else {
+            return;
+        };
+        let current_id = self.capture.as_ref().map(|capture| capture.capture_id);
+        if current_id != Some(pending.capture_id) {
+            return;
+        }
+        let result = match pending.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                self.pending_refinement = Some(pending);
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                Err("window refinement worker disconnected".to_owned())
+            }
+        };
+        let refinement = match result {
+            Ok(regions) => WindowRefinement::Ready(regions),
+            Err(error) => {
+                log::warn!("window subregion detection unavailable: {error}");
+                WindowRefinement::Unavailable
+            }
+        };
+        let window = pending.window;
+        if let Some(capture) = self.capture.as_mut() {
+            capture.refinements.insert(window, refinement);
+        }
+        self.refresh_preview_after_refinement();
+    }
+
+    fn refresh_preview_after_refinement(&mut self) {
+        if self.phase != Phase::Selecting {
+            return;
+        }
+        let Some((cursor, index)) = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.cursor.zip(capture.cursor_monitor))
+        else {
+            return;
+        };
+        let mut repaint = false;
+        let mut old_preview_monitor = None;
+        let hovered_window;
+        {
+            let Some(capture) = self.capture.as_mut() else {
+                return;
+            };
+            if capture.selection.is_some()
+                || capture.anchor.is_some()
+                || capture.slots.get(index).is_none()
+            {
+                return;
+            }
+            let hit = preview_for_pointer(capture, index, cursor);
+            let candidate = hit.as_ref().map(|(region, _)| *region);
+            hovered_window = hit.map(|(_, window)| window);
+            if capture.preview != candidate || capture.preview_monitor != candidate.map(|_| index) {
+                old_preview_monitor = capture.preview_monitor;
+                capture.preview = candidate;
+                capture.preview_monitor = candidate.map(|_| index);
+                repaint = true;
+            }
+        }
+        if repaint {
+            self.invalidate_preview_change(old_preview_monitor, index);
+        }
+        if let Some(window) = hovered_window {
+            self.maybe_request_refinement(&window);
         }
     }
 
@@ -2316,6 +2512,13 @@ impl App {
             }
             return;
         }
+        if virtual_key != VK_SHIFT {
+            if let Some(capture) = self.capture.as_mut() {
+                if capture.loupe_shift_down {
+                    capture.loupe_shift_used = true;
+                }
+            }
+        }
         match virtual_key {
             VK_ESCAPE => self.on_escape(),
             VK_RETURN if self.phase == Phase::Editing && !self.editing_gesture_in_progress() => {
@@ -2327,6 +2530,10 @@ impl App {
             {
                 self.begin_copy();
             }
+            VK_C if !modifiers.control && !modifiers.alt && self.loupe_visible() => {
+                self.copy_loupe_color();
+            }
+            VK_SHIFT => self.on_shift_key_down(),
             VK_S if modifiers.control
                 && self.phase == Phase::Editing
                 && !self.editing_gesture_in_progress() =>
@@ -2367,6 +2574,88 @@ impl App {
                 self.nudge_cursor(key, modifiers.shift);
             }
             _ => {}
+        }
+    }
+
+    fn loupe_visible(&self) -> bool {
+        let Some(capture) = self.capture.as_ref() else {
+            return false;
+        };
+        let Some(index) = capture.cursor_monitor else {
+            return false;
+        };
+        pointer_assist_target(self.phase, capture, index).is_some()
+    }
+
+    fn toggle_loupe_color_format(&mut self) {
+        let index = match self.capture.as_mut() {
+            Some(capture) => {
+                capture.loupe_color_format = capture.loupe_color_format.toggled();
+                capture.cursor_monitor
+            }
+            None => None,
+        };
+        if let Some(index) = index {
+            self.invalidate_capture_monitor(index);
+        }
+    }
+
+    fn on_shift_key_down(&mut self) {
+        if let Some(capture) = self.capture.as_mut() {
+            if !capture.loupe_shift_down {
+                capture.loupe_shift_down = true;
+                capture.loupe_shift_used = false;
+            }
+        }
+    }
+
+    fn on_shift_key_up(&mut self) {
+        let clean_tap = match self.capture.as_mut() {
+            Some(capture) => {
+                let clean = capture.loupe_shift_down && !capture.loupe_shift_used;
+                capture.loupe_shift_down = false;
+                capture.loupe_shift_used = false;
+                clean
+            }
+            None => false,
+        };
+        // A bare Shift tap toggles the color readout (Snipaste-style); Shift
+        // used as a modifier (e.g. Shift+WASD) must not toggle it.
+        if clean_tap && self.loupe_visible() {
+            self.toggle_loupe_color_format();
+        }
+    }
+
+    fn copy_loupe_color(&mut self) {
+        let Some(main_handle) = self.main_handle else {
+            return;
+        };
+        let Some(capture) = self.capture.as_ref() else {
+            return;
+        };
+        let Some(index) = capture.cursor_monitor else {
+            return;
+        };
+        let Some(position) = pointer_assist_target(self.phase, capture, index) else {
+            return;
+        };
+        let Some(rgb) = capture
+            .slots
+            .get(index)
+            .and_then(|slot| slot.frame.rgb(position.x, position.y))
+        else {
+            return;
+        };
+        let text = capture.loupe_color_format.format(rgb);
+        let sequence = clipboard::sequence_number();
+        match clipboard::publish_text(main_handle, sequence, &text) {
+            Ok(()) => log::info!("loupe color copied to clipboard: {text}"),
+            Err(PublishError::Changed) => {
+                log::warn!("clipboard changed while copying loupe color; not overwritten");
+            }
+            Err(PublishError::Platform(error)) => {
+                log::warn!("failed to copy loupe color to clipboard: {error}");
+            }
         }
     }
 
@@ -3541,7 +3830,12 @@ impl App {
                 virtual_key,
                 modifiers,
             } => self.handle_session_key(virtual_key, modifiers),
-            WindowEventKind::KeyUp { .. } => self.reassert_session_ime(),
+            WindowEventKind::KeyUp { virtual_key, .. } => {
+                if virtual_key == VK_SHIFT {
+                    self.on_shift_key_up();
+                }
+                self.reassert_session_ime();
+            }
             WindowEventKind::Close if self.phase == Phase::Saving => {
                 if let Some(saving) = self.pending_save.as_mut() {
                     saving.close_after_save = true;
@@ -4743,6 +5037,9 @@ impl App {
             job.cancel();
         }
         self.pending_capture = None;
+        if let Some(pending) = self.pending_refinement.take() {
+            pending.job.cancel();
+        }
         if let Some(job) = self.pending_copy_job.take() {
             job.cancel();
         }
@@ -5188,25 +5485,23 @@ impl App {
 
     fn unregister_hotkeys(&mut self, log_errors: bool) {
         let Some(handle) = self.main_handle else {
-            self.hotkey_registered = false;
-            self.pin_hotkey_registered = false;
+            self.capture_hotkey_id = None;
+            self.pin_hotkey_id = None;
             return;
         };
-        if self.hotkey_registered {
-            if let Err(error) = hotkey::unregister(handle, HOTKEY_CAPTURE) {
+        if let Some(id) = self.capture_hotkey_id.take() {
+            if let Err(error) = hotkey::unregister(handle, id) {
                 if log_errors {
                     log::warn!("failed to unregister capture hotkey: {error}");
                 }
             }
-            self.hotkey_registered = false;
         }
-        if self.pin_hotkey_registered {
-            if let Err(error) = hotkey::unregister(handle, HOTKEY_PIN) {
+        if let Some(id) = self.pin_hotkey_id.take() {
+            if let Err(error) = hotkey::unregister(handle, id) {
                 if log_errors {
                     log::warn!("failed to unregister pin hotkey: {error}");
                 }
             }
-            self.pin_hotkey_registered = false;
         }
     }
 }
@@ -5573,35 +5868,35 @@ impl App {
         let Some(main_handle) = self.main_handle else {
             return;
         };
-        let was_capture = self.hotkey_registered;
-        let was_pin = self.pin_hotkey_registered;
-        if was_capture {
-            if let Err(error) = hotkey::unregister(main_handle, HOTKEY_CAPTURE) {
+        let was_capture_id = self.capture_hotkey_id;
+        let was_pin_id = self.pin_hotkey_id;
+        if let Some(id) = was_capture_id {
+            if let Err(error) = hotkey::unregister(main_handle, id) {
                 self.set_settings_status(&format!("无法暂停当前热键：{error}"));
                 return;
             }
-            self.hotkey_registered = false;
+            self.capture_hotkey_id = None;
         }
-        if was_pin {
-            if let Err(error) = hotkey::unregister(main_handle, HOTKEY_PIN) {
-                if was_capture
-                    && self
-                        .capture_hotkey
-                        .register(main_handle, HOTKEY_CAPTURE)
-                        .is_ok()
-                {
-                    self.hotkey_registered = true;
+        if let Some(id) = was_pin_id {
+            if let Err(error) = hotkey::unregister(main_handle, id) {
+                if let Some(capture_id) = was_capture_id {
+                    match self.capture_hotkey.register(main_handle, capture_id) {
+                        Ok(()) => self.capture_hotkey_id = Some(capture_id),
+                        Err(restore_error) => log::warn!(
+                            "failed to restore capture hotkey after recording pause failed: {restore_error}"
+                        ),
+                    }
                 }
                 self.set_settings_status(&format!("无法暂停当前贴图热键：{error}"));
                 return;
             }
-            self.pin_hotkey_registered = false;
+            self.pin_hotkey_id = None;
         }
         if let Some(settings) = self.settings.as_mut() {
             settings.recording = true;
             settings.recording_target = Some(target);
-            settings.recording_restore_capture = was_capture;
-            settings.recording_restore_pin = was_pin;
+            settings.recording_restore_capture = was_capture_id.is_some();
+            settings.recording_restore_pin = was_pin_id.is_some();
             settings.status = match target {
                 HotkeyField::Capture => "请按下新的快捷键；按 Esc 取消录制。".to_owned(),
                 HotkeyField::Pin => {
@@ -5646,24 +5941,26 @@ impl App {
         restore_pin: bool,
     ) -> Result<(), String> {
         let Some(handle) = self.main_handle else {
-            if (restore_capture && !self.hotkey_registered)
-                || (restore_pin && self.pin_hotkey.is_some() && !self.pin_hotkey_registered)
+            if (restore_capture && self.capture_hotkey_id.is_none())
+                || (restore_pin && self.pin_hotkey.is_some() && self.pin_hotkey_id.is_none())
             {
                 return Err("主窗口不可用".to_owned());
             }
             return Ok(());
         };
-        if restore_capture && !self.hotkey_registered {
+        if restore_capture && self.capture_hotkey_id.is_none() {
+            let id = free_hotkey_id(HOTKEY_CAPTURE, HOTKEY_CAPTURE_ALT, self.capture_hotkey_id);
             self.capture_hotkey
-                .register(handle, HOTKEY_CAPTURE)
+                .register(handle, id)
                 .map_err(|error| error.to_string())?;
-            self.hotkey_registered = true;
+            self.capture_hotkey_id = Some(id);
         }
-        if restore_pin && !self.pin_hotkey_registered {
+        if restore_pin && self.pin_hotkey_id.is_none() {
             if let Some(pin) = self.pin_hotkey {
-                pin.register(handle, HOTKEY_PIN)
+                let id = free_hotkey_id(HOTKEY_PIN, HOTKEY_PIN_ALT, self.pin_hotkey_id);
+                pin.register(handle, id)
                     .map_err(|error| error.to_string())?;
-                self.pin_hotkey_registered = true;
+                self.pin_hotkey_id = Some(id);
             }
         }
         Ok(())
@@ -5708,74 +6005,116 @@ impl App {
         }
 
         let old_hotkey = self.capture_hotkey;
-        let old_registered = self.hotkey_registered;
+        let old_capture_id = self.capture_hotkey_id;
         let old_pin = self.pin_hotkey;
-        let old_pin_registered = self.pin_hotkey_registered;
+        let old_pin_id = self.pin_hotkey_id;
         let old_autostart = self.context.config.autostart;
         let Some(main_handle) = self.main_handle else {
             self.set_settings_status("主窗口不可用，无法保存设置。");
             return;
         };
 
-        if candidate != old_hotkey || !old_registered {
-            if old_registered {
-                if let Err(error) = hotkey::unregister(main_handle, HOTKEY_CAPTURE) {
-                    self.set_settings_status(&format!("无法更新截图热键：{error}"));
-                    return;
-                }
-                self.hotkey_registered = false;
-            }
-            if let Err(error) = candidate.register(main_handle, HOTKEY_CAPTURE) {
-                let mut message = format!("无法注册截图热键 {candidate}：{error}");
-                if old_registered {
-                    match old_hotkey.register(main_handle, HOTKEY_CAPTURE) {
-                        Ok(()) => {
-                            self.hotkey_registered = true;
-                            message.push_str("；已恢复原热键。");
-                        }
-                        Err(restore_error) => {
-                            self.hotkey_registered = false;
-                            message.push_str(&format!("；恢复原热键失败：{restore_error}"));
+        let capture_needs_registration = old_capture_id.is_none() || candidate != old_hotkey;
+        let capture_needs_unregister = old_capture_id.is_some() && candidate != old_hotkey;
+        let pin_needs_registration =
+            candidate_pin.is_some_and(|pin| old_pin_id.is_none() || old_pin != Some(pin));
+        let pin_needs_unregister = old_pin_id.is_some() && candidate_pin != old_pin;
+        let capture_slot = free_hotkey_id(HOTKEY_CAPTURE, HOTKEY_CAPTURE_ALT, old_capture_id);
+        let pin_slot = free_hotkey_id(HOTKEY_PIN, HOTKEY_PIN_ALT, old_pin_id);
+
+        // Registering a candidate chord while the old chord stays active needs
+        // a free slot id. A direct capture/pin swap also reuses a chord owned
+        // by the other action, so release that own registration first and
+        // restore it on failure.
+        let mut released_capture: Option<(HotkeyBinding, i32)> = None;
+        let mut released_pin: Option<(HotkeyBinding, i32)> = None;
+        if capture_needs_registration {
+            if let (Some(id), Some(pin)) = (old_pin_id, old_pin) {
+                if pin == candidate {
+                    match hotkey::unregister(main_handle, id) {
+                        Ok(()) => released_pin = Some((pin, id)),
+                        Err(error) => {
+                            self.set_settings_status(&format!(
+                                "无法更新截图热键：{error}；原热键保持不变。"
+                            ));
+                            return;
                         }
                     }
-                } else {
-                    self.hotkey_registered = false;
-                    message.push_str("；新热键未启用。");
                 }
-                self.set_settings_status(&message);
-                self.notify_tray("Dimple 热键", &message);
-                return;
             }
-            self.hotkey_registered = true;
+        }
+        if pin_needs_registration {
+            if let (Some(pin), Some(id)) = (candidate_pin, old_capture_id) {
+                if old_hotkey == pin {
+                    if let Err(error) = hotkey::unregister(main_handle, id) {
+                        let rollback_error = self.rollback_hotkey_changes(
+                            main_handle,
+                            None,
+                            None,
+                            None,
+                            released_pin,
+                        );
+                        let message =
+                            rollback_message(format!("无法更新贴图热键：{error}"), rollback_error);
+                        self.set_settings_status(&message);
+                        return;
+                    }
+                    released_capture = Some((old_hotkey, id));
+                }
+            }
         }
 
-        let pin_changed = candidate_pin != old_pin;
-        let pin_needs_enable = candidate_pin.is_some() && !old_pin_registered;
-        if pin_changed || pin_needs_enable {
-            if old_pin_registered {
-                if let Err(error) = hotkey::unregister(main_handle, HOTKEY_PIN) {
-                    self.pin_hotkey_registered = false;
-                    let message = format!("无法更新贴图热键：{error}");
-                    self.rollback_hotkeys(old_hotkey, old_registered, old_pin, true);
-                    self.set_settings_status(&message);
-                    return;
-                }
-                self.pin_hotkey_registered = false;
-            }
-            if let Some(pin) = candidate_pin {
-                if let Err(error) = pin.register(main_handle, HOTKEY_PIN) {
-                    self.rollback_hotkeys(old_hotkey, old_registered, old_pin, old_pin_registered);
-                    let mut message = format!("无法注册贴图热键 {pin}：{error}");
-                    if old_pin_registered {
-                        message.push_str("；已恢复原热键。");
+        let mut candidate_capture_id = None;
+        if capture_needs_registration {
+            match candidate.register(main_handle, capture_slot) {
+                Ok(()) => candidate_capture_id = Some(capture_slot),
+                Err(error) => {
+                    let rollback_error = self.rollback_hotkey_changes(
+                        main_handle,
+                        None,
+                        None,
+                        released_capture,
+                        released_pin,
+                    );
+                    let mut message = format!("无法注册截图热键 {candidate}：{error}");
+                    if old_capture_id.is_some() {
+                        message.push_str("；原热键保持不变");
                     } else {
-                        message.push_str("；新热键未启用。");
+                        message.push_str("；新热键未启用");
                     }
+                    let message = rollback_message(message, rollback_error);
                     self.set_settings_status(&message);
                     self.notify_tray("Dimple 热键", &message);
                     return;
                 }
-                self.pin_hotkey_registered = true;
+            }
+        }
+
+        let mut candidate_pin_id = None;
+        if pin_needs_registration {
+            if let Some(pin) = candidate_pin {
+                match pin.register(main_handle, pin_slot) {
+                    Ok(()) => candidate_pin_id = Some(pin_slot),
+                    Err(error) => {
+                        let rollback_error = self.rollback_hotkey_changes(
+                            main_handle,
+                            candidate_capture_id,
+                            None,
+                            released_capture,
+                            released_pin,
+                        );
+                        let mut message = format!("无法注册贴图热键 {pin}：{error}");
+                        if old_pin_id.is_some() {
+                            message.push_str("；原热键保持不变");
+                        } else {
+                            message.push_str("；新热键未启用");
+                        }
+                        let message = rollback_message(message, rollback_error);
+                        self.set_settings_status(&message);
+                        self.notify_tray("Dimple 热键", &message);
+                        return;
+                    }
+                }
             }
         }
 
@@ -5787,10 +6126,18 @@ impl App {
             match std::env::current_exe() {
                 Ok(exe) => Some(exe),
                 Err(error) => {
-                    self.rollback_hotkeys(old_hotkey, old_registered, old_pin, old_pin_registered);
-                    self.set_settings_status(&format!(
-                        "无法读取程序路径：{error}；已回滚热键更改。"
-                    ));
+                    let rollback_error = self.rollback_hotkey_changes(
+                        main_handle,
+                        candidate_capture_id,
+                        candidate_pin_id,
+                        released_capture,
+                        released_pin,
+                    );
+                    let message = rollback_message(
+                        format!("无法读取程序路径：{error}；已回滚热键更改"),
+                        rollback_error,
+                    );
+                    self.set_settings_status(&message);
                     return;
                 }
             }
@@ -5799,8 +6146,17 @@ impl App {
         };
         if let Some(exe) = exe.as_ref() {
             if let Err(error) = autostart::set_enabled(autostart_target, exe) {
-                self.rollback_hotkeys(old_hotkey, old_registered, old_pin, old_pin_registered);
-                let message = format!("应用开机自启失败：{error}；已回滚热键更改。");
+                let rollback_error = self.rollback_hotkey_changes(
+                    main_handle,
+                    candidate_capture_id,
+                    candidate_pin_id,
+                    released_capture,
+                    released_pin,
+                );
+                let message = rollback_message(
+                    format!("应用开机自启失败：{error}；已回滚热键更改"),
+                    rollback_error,
+                );
                 self.set_settings_status(&message);
                 self.notify_tray("Dimple 设置", &message);
                 return;
@@ -5820,21 +6176,52 @@ impl App {
             let autostart_rollback = exe
                 .as_ref()
                 .and_then(|exe| autostart::set_enabled(old_autostart, exe).err());
-            self.rollback_hotkeys(old_hotkey, old_registered, old_pin, old_pin_registered);
-            let message = match (&exe, autostart_rollback) {
+            let rollback_error = self.rollback_hotkey_changes(
+                main_handle,
+                candidate_capture_id,
+                candidate_pin_id,
+                released_capture,
+                released_pin,
+            );
+            let mut message = match (&exe, autostart_rollback) {
                 (_, Some(rollback_error)) => format!(
                     "保存设置失败：{error}；已回滚热键，但开机自启回滚失败：{rollback_error}"
                 ),
                 (Some(_), None) => {
-                    format!("保存设置失败：{error}；已回滚热键和开机自启。")
+                    format!("保存设置失败：{error}；已回滚热键和开机自启")
                 }
-                (None, None) => format!("保存设置失败：{error}；已回滚热键更改。"),
+                (None, None) => format!("保存设置失败：{error}；已回滚热键更改"),
             };
+            message = rollback_message(message, rollback_error);
             self.set_settings_status(&message);
             self.notify_tray("Dimple 设置", &message);
             return;
         }
 
+        if capture_needs_unregister && released_capture.is_none() {
+            if let Some(id) = old_capture_id {
+                if let Err(error) = hotkey::unregister(main_handle, id) {
+                    log::warn!("failed to unregister old capture hotkey after save: {error}");
+                }
+            }
+        }
+        if pin_needs_unregister && released_pin.is_none() {
+            if let Some(id) = old_pin_id {
+                if let Err(error) = hotkey::unregister(main_handle, id) {
+                    log::warn!("failed to unregister old pin hotkey after save: {error}");
+                }
+            }
+        }
+        if capture_needs_registration {
+            self.capture_hotkey_id = candidate_capture_id;
+        }
+        self.pin_hotkey_id = if pin_needs_registration {
+            candidate_pin_id
+        } else if pin_needs_unregister {
+            None
+        } else {
+            old_pin_id
+        };
         self.context.config = new_config;
         self.capture_hotkey = candidate;
         self.pin_hotkey = candidate_pin;
@@ -5864,50 +6251,44 @@ impl App {
         log::info!("settings saved");
     }
 
-    fn rollback_hotkeys(
+    fn rollback_hotkey_changes(
         &mut self,
-        old_hotkey: HotkeyBinding,
-        old_registered: bool,
-        old_pin: Option<HotkeyBinding>,
-        old_pin_registered: bool,
-    ) {
-        let Some(handle) = self.main_handle else {
-            self.hotkey_registered = false;
-            self.pin_hotkey_registered = false;
-            return;
-        };
-        if self.hotkey_registered {
-            if let Err(error) = hotkey::unregister(handle, HOTKEY_CAPTURE) {
-                log::warn!("failed to unregister candidate hotkey during rollback: {error}");
+        handle: WindowHandle,
+        candidate_capture_id: Option<i32>,
+        candidate_pin_id: Option<i32>,
+        released_capture: Option<(HotkeyBinding, i32)>,
+        released_pin: Option<(HotkeyBinding, i32)>,
+    ) -> Option<String> {
+        if let Some(id) = candidate_capture_id {
+            if let Err(error) = hotkey::unregister(handle, id) {
+                log::warn!(
+                    "failed to unregister candidate capture hotkey during rollback: {error}"
+                );
             }
-            self.hotkey_registered = false;
         }
-        if self.pin_hotkey_registered {
-            if let Err(error) = hotkey::unregister(handle, HOTKEY_PIN) {
+        if let Some(id) = candidate_pin_id {
+            if let Err(error) = hotkey::unregister(handle, id) {
                 log::warn!("failed to unregister candidate pin hotkey during rollback: {error}");
             }
-            self.pin_hotkey_registered = false;
         }
-        if old_registered {
-            match old_hotkey.register(handle, HOTKEY_CAPTURE) {
-                Ok(()) => self.hotkey_registered = true,
-                Err(error) => {
-                    self.hotkey_registered = false;
-                    log::warn!("failed to restore old hotkey: {error}");
+        let mut failure = None;
+        if let Some((binding, id)) = released_capture {
+            if let Err(error) = binding.register(handle, id) {
+                self.capture_hotkey_id = None;
+                log::warn!("failed to restore old capture hotkey: {error}");
+                failure = Some(error.to_string());
+            }
+        }
+        if let Some((binding, id)) = released_pin {
+            if let Err(error) = binding.register(handle, id) {
+                self.pin_hotkey_id = None;
+                log::warn!("failed to restore old pin hotkey: {error}");
+                if failure.is_none() {
+                    failure = Some(error.to_string());
                 }
             }
         }
-        if old_pin_registered {
-            if let Some(pin) = old_pin {
-                match pin.register(handle, HOTKEY_PIN) {
-                    Ok(()) => self.pin_hotkey_registered = true,
-                    Err(error) => {
-                        self.pin_hotkey_registered = false;
-                        log::warn!("failed to restore old pin hotkey: {error}");
-                    }
-                }
-            }
-        }
+        failure
     }
 
     fn cancel_settings(&mut self) {
@@ -6321,6 +6702,17 @@ impl App {
         let before = self.pins.len();
         self.pins.retain(|pin| pin.id != pin_id);
         if self.pins.len() != before {
+            if self
+                .pending_pin_copy
+                .as_ref()
+                .is_some_and(|copy| copy.pin_id == pin_id)
+            {
+                if let Some(job) = self.pending_pin_copy_job.take() {
+                    job.cancel();
+                }
+                self.pending_pin_copy = None;
+                log::info!("canceled pending pin copy for closed pin (id {pin_id})");
+            }
             set_cursor_shape(CursorShape::Default);
             log::info!("pin closed (id {pin_id})");
         }
@@ -6782,6 +7174,7 @@ impl App {
         self.gpu = Some(gpu);
         self.capture = Some(CaptureState {
             toolbar: None,
+            capture_id: 0,
             slots: vec![OverlaySlot {
                 _window: window,
                 handle,
@@ -6795,6 +7188,7 @@ impl App {
             anchor: None,
             active_monitor: Some(0),
             windows: Vec::new(),
+            refinements: HashMap::new(),
             preview: None,
             preview_monitor: None,
             press_region: None,
@@ -6803,6 +7197,9 @@ impl App {
             drag_threshold: mouse_drag_threshold(),
             cursor: None,
             cursor_monitor: None,
+            loupe_color_format: LoupeColorFormat::Rgb,
+            loupe_shift_down: false,
+            loupe_shift_used: false,
             hint: selection_hint(Some(selection)),
             document: Document::default(),
             mosaics_revision: 0,
@@ -6908,8 +7305,19 @@ impl App {
     }
 
     fn begin_pin_copy(&mut self, pin_id: u64) {
-        if self.exiting || self.pending_pin_copy.is_some() {
+        if self.exiting {
             return;
+        }
+        if let Some(pending) = self.pending_pin_copy.as_ref() {
+            if pending.pin_id == pin_id {
+                return;
+            }
+            // The user asked to copy a different pin; abandon the stale encode
+            // so it cannot publish or keep blocking this request.
+            if let Some(job) = self.pending_pin_copy_job.take() {
+                job.cancel();
+            }
+            self.pending_pin_copy = None;
         }
         let Some((source, text)) = self
             .pins
@@ -6941,6 +7349,7 @@ impl App {
         }
         let (sender, receiver) = mpsc::channel();
         self.pending_pin_copy = Some(PinCopyState {
+            pin_id,
             receiver,
             sequence,
             pending_clipboard_pin: false,
@@ -6974,8 +7383,12 @@ impl App {
         };
         let pending_clipboard_pin = state.pending_clipboard_pin;
         let payload = match state.receiver.try_recv() {
-            Ok(Ok(payload)) => payload,
+            Ok(Ok(payload)) => {
+                self.pending_pin_copy_job = None;
+                payload
+            }
             Ok(Err(error)) => {
+                self.pending_pin_copy_job = None;
                 self.pin_operation_failed(&format!("复制贴图失败：{error}"));
                 return;
             }
@@ -6984,11 +7397,11 @@ impl App {
                 return;
             }
             Err(TryRecvError::Disconnected) => {
+                self.pending_pin_copy_job = None;
                 self.pin_operation_failed("复制贴图失败：工作线程提前结束，请重试。");
                 return;
             }
         };
-        self.pending_pin_copy_job = None;
         let Some(main_handle) = self.main_handle else {
             self.pin_operation_failed("主窗口不可用，无法复制贴图。");
             return;
@@ -7459,6 +7872,33 @@ fn mosaic_block_size(dpi: u32) -> i32 {
     scale_dip(MOSAIC_BLOCK_DIP, dpi).max(2)
 }
 
+fn free_hotkey_id(primary: i32, alternate: i32, active: Option<i32>) -> i32 {
+    if active == Some(primary) {
+        alternate
+    } else {
+        primary
+    }
+}
+
+fn pending_hotkey_conflict(
+    target: HotkeyField,
+    candidate: HotkeyBinding,
+    pending_capture: HotkeyBinding,
+    pending_pin: Option<HotkeyBinding>,
+) -> bool {
+    match target {
+        HotkeyField::Capture => pending_pin == Some(candidate),
+        HotkeyField::Pin => pending_capture == candidate,
+    }
+}
+
+fn rollback_message(prefix: String, rollback_error: Option<String>) -> String {
+    match rollback_error {
+        Some(error) => format!("{prefix}；恢复原热键失败：{error}。"),
+        None => format!("{prefix}。"),
+    }
+}
+
 fn scale_dip(value: i32, dpi: u32) -> i32 {
     let scaled = i64::from(value) * i64::from(dpi.max(96)) + 48;
     i32::try_from(scaled / 96).unwrap_or(i32::MAX)
@@ -7726,6 +8166,70 @@ fn hit_test_selection_handle(
         }
     }
     best.map(|(_, handle)| handle)
+}
+
+/// Pixel the magnifier and crosshair lock onto during a capture session
+/// (ADR-0020). While framing this is the raw cursor; while resizing the
+/// committed selection it is the effective endpoint of the active handle, so
+/// a grab offset inside the handle never shifts the magnifier off the pixel
+/// being positioned.
+fn pointer_assist_target(phase: Phase, capture: &CaptureState, index: usize) -> Option<PointI> {
+    let resize_handle = capture
+        .adjust
+        .as_ref()
+        .and_then(|adjust| match adjust.kind {
+            AdjustKind::Resize(handle) => Some(handle),
+            AdjustKind::Move => None,
+        });
+    pointer_assist_position(
+        phase,
+        capture.cursor_monitor,
+        capture.cursor,
+        resize_handle,
+        capture.selection,
+        index,
+    )
+}
+
+fn pointer_assist_position(
+    phase: Phase,
+    cursor_monitor: Option<usize>,
+    cursor: Option<PointI>,
+    resize_handle: Option<SelectionHandle>,
+    selection: Option<RectI>,
+    index: usize,
+) -> Option<PointI> {
+    if cursor_monitor != Some(index) {
+        return None;
+    }
+    let cursor = cursor?;
+    match phase {
+        Phase::Selecting => Some(cursor),
+        Phase::Editing => {
+            let handle = resize_handle?;
+            let selection = selection?;
+            Some(selection_resize_endpoint(selection, handle, cursor))
+        }
+        _ => None,
+    }
+}
+
+fn selection_resize_endpoint(selection: RectI, handle: SelectionHandle, cursor: PointI) -> PointI {
+    if selection.is_empty() {
+        return cursor;
+    }
+    let max_x = selection.right.saturating_sub(1);
+    let max_y = selection.bottom.saturating_sub(1);
+    match handle {
+        SelectionHandle::TopLeft => PointI::new(selection.left, selection.top),
+        SelectionHandle::Top => PointI::new(cursor.x.clamp(selection.left, max_x), selection.top),
+        SelectionHandle::TopRight => PointI::new(max_x, selection.top),
+        SelectionHandle::Right => PointI::new(max_x, cursor.y.clamp(selection.top, max_y)),
+        SelectionHandle::BottomRight => PointI::new(max_x, max_y),
+        SelectionHandle::Bottom => PointI::new(cursor.x.clamp(selection.left, max_x), max_y),
+        SelectionHandle::BottomLeft => PointI::new(selection.left, max_y),
+        SelectionHandle::Left => PointI::new(selection.left, cursor.y.clamp(selection.top, max_y)),
+    }
 }
 
 /// Computes the updated selection for a move/resize gesture from its snapshot,
@@ -8720,9 +9224,12 @@ fn overlay_canvas(capture: &CaptureState, index: usize) -> Option<RectI> {
     ))
 }
 
-/// Returns the topmost snapshot window under `pointer`, clipped to `monitor`
-/// and converted to overlay-local physical pixels.
-fn window_region_at(regions: &[WindowRegion], monitor: RectI, pointer: PointI) -> Option<RectI> {
+/// Returns the topmost snapshot window under `pointer`, clipped to `monitor`.
+fn window_region_at(
+    regions: &[WindowRegion],
+    monitor: RectI,
+    pointer: PointI,
+) -> Option<WindowRegion> {
     if !monitor.contains_point(pointer) {
         return None;
     }
@@ -8732,14 +9239,61 @@ fn window_region_at(regions: &[WindowRegion], monitor: RectI, pointer: PointI) -
         }
         match region.kind {
             WindowRegionKind::Candidate => {
-                let clipped = region.bounds.intersect(&monitor)?;
-                return Some(clipped.offset(-monitor.left, -monitor.top));
+                region.bounds.intersect(&monitor)?;
+                return Some(*region);
             }
             WindowRegionKind::Blocker => return None,
             WindowRegionKind::Ignored => {}
         }
     }
     None
+}
+
+/// Resolves the preview rectangle for a hit top-level window: the smallest
+/// cached UIA subregion containing `pointer`, or the window itself, clipped to
+/// the monitor and converted to overlay-local physical pixels.
+fn refined_preview_rect(
+    window: &WindowRegion,
+    refinement: Option<&WindowRefinement>,
+    monitor: RectI,
+    pointer: PointI,
+) -> Option<RectI> {
+    let base = window.bounds.intersect(&monitor)?;
+    let selected = match refinement {
+        Some(WindowRefinement::Ready(regions)) => regions
+            .iter()
+            .filter(|region| region.contains_point(pointer))
+            .filter_map(|region| region.intersect(&window.bounds)?.intersect(&monitor))
+            .min_by_key(|region| {
+                i64::from(region.width()).saturating_mul(i64::from(region.height()))
+            })
+            .unwrap_or(base),
+        _ => base,
+    };
+    Some(selected.offset(-monitor.left, -monitor.top))
+}
+
+/// Full hover hit for a monitor: overlay-local preview rect plus the hit
+/// top-level window (whose handle keys refinement requests).
+fn preview_for_pointer(
+    capture: &CaptureState,
+    index: usize,
+    point: PointI,
+) -> Option<(RectI, WindowRegion)> {
+    let slot = capture.slots.get(index)?;
+    let monitor = slot.bounds;
+    let screen = PointI::new(
+        monitor.left.saturating_add(point.x),
+        monitor.top.saturating_add(point.y),
+    );
+    let window = window_region_at(&capture.windows, monitor, screen)?;
+    let rect = refined_preview_rect(
+        &window,
+        capture.refinements.get(&window.window),
+        monitor,
+        screen,
+    )?;
+    Some((rect, window))
 }
 
 fn drag_threshold_crossed(anchor: PointI, current: PointI, threshold: PointI) -> bool {
@@ -9114,6 +9668,7 @@ mod tests {
         WindowRegion {
             bounds: RectI::new(left, top, right, bottom),
             kind: WindowRegionKind::Candidate,
+            window: 1,
         }
     }
 
@@ -9121,6 +9676,7 @@ mod tests {
         WindowRegion {
             bounds: RectI::new(left, top, right, bottom),
             kind: WindowRegionKind::Blocker,
+            window: 0,
         }
     }
 
@@ -9128,7 +9684,13 @@ mod tests {
         WindowRegion {
             bounds: RectI::new(left, top, right, bottom),
             kind: WindowRegionKind::Ignored,
+            window: 0,
         }
+    }
+
+    fn preview_rect_at(regions: &[WindowRegion], monitor: RectI, pointer: PointI) -> Option<RectI> {
+        let window = window_region_at(regions, monitor, pointer)?;
+        refined_preview_rect(&window, None, monitor, pointer)
     }
 
     #[test]
@@ -9137,15 +9699,15 @@ mod tests {
         let regions = [region(10, 10, 80, 80), region(20, 20, 60, 60)];
 
         assert_eq!(
-            window_region_at(&regions, monitor, PointI::new(30, 30)),
+            preview_rect_at(&regions, monitor, PointI::new(30, 30)),
             Some(RectI::new(10, 10, 80, 80))
         );
         assert_eq!(
-            window_region_at(&regions, monitor, PointI::new(70, 70)),
+            preview_rect_at(&regions, monitor, PointI::new(70, 70)),
             Some(RectI::new(10, 10, 80, 80))
         );
         assert_eq!(
-            window_region_at(&regions, monitor, PointI::new(90, 90)),
+            preview_rect_at(&regions, monitor, PointI::new(90, 90)),
             None
         );
     }
@@ -9158,15 +9720,15 @@ mod tests {
         let blocker = blocker(0, 0, 100, 100);
 
         assert_eq!(
-            window_region_at(&[ignored_overlay, candidate], monitor, PointI::new(20, 20)),
+            preview_rect_at(&[ignored_overlay, candidate], monitor, PointI::new(20, 20)),
             Some(RectI::new(10, 10, 50, 50))
         );
         assert_eq!(
-            window_region_at(&[blocker, candidate], monitor, PointI::new(20, 20)),
+            preview_rect_at(&[blocker, candidate], monitor, PointI::new(20, 20)),
             None
         );
         assert_eq!(
-            window_region_at(
+            preview_rect_at(
                 &[ignored_overlay, candidate, blocker],
                 monitor,
                 PointI::new(20, 20)
@@ -9181,7 +9743,7 @@ mod tests {
         let regions = [region(80, 180, 350, 450)];
 
         assert_eq!(
-            window_region_at(&regions, monitor, PointI::new(150, 250)),
+            preview_rect_at(&regions, monitor, PointI::new(150, 250)),
             Some(RectI::new(0, 0, 200, 200))
         );
     }
@@ -9192,12 +9754,89 @@ mod tests {
         let regions = [region(-1900, 100, -100, 500)];
 
         assert_eq!(
-            window_region_at(&regions, monitor, PointI::new(-1800, 200)),
+            preview_rect_at(&regions, monitor, PointI::new(-1800, 200)),
             Some(RectI::new(20, 100, 1820, 500))
         );
         assert_eq!(
-            window_region_at(&regions, monitor, PointI::new(10, 200)),
+            preview_rect_at(&regions, monitor, PointI::new(10, 200)),
             None
+        );
+    }
+
+    #[test]
+    fn refined_preview_selects_the_smallest_subregion_under_the_pointer() {
+        let monitor = RectI::new(0, 0, 1000, 800);
+        let window = region(100, 100, 900, 700);
+        let refinement = WindowRefinement::Ready(vec![
+            RectI::new(100, 100, 400, 700),
+            RectI::new(400, 100, 900, 500),
+            RectI::new(420, 120, 600, 300),
+        ]);
+
+        // Sidebar region.
+        assert_eq!(
+            refined_preview_rect(&window, Some(&refinement), monitor, PointI::new(200, 400)),
+            Some(RectI::new(100, 100, 400, 700))
+        );
+        // Editor region outside the inner group.
+        assert_eq!(
+            refined_preview_rect(&window, Some(&refinement), monitor, PointI::new(700, 400)),
+            Some(RectI::new(400, 100, 900, 500))
+        );
+        // Nested group wins over the larger editor region.
+        assert_eq!(
+            refined_preview_rect(&window, Some(&refinement), monitor, PointI::new(500, 200)),
+            Some(RectI::new(420, 120, 600, 300))
+        );
+        // Gaps inside the window fall back to the whole window.
+        assert_eq!(
+            refined_preview_rect(&window, Some(&refinement), monitor, PointI::new(700, 600)),
+            Some(RectI::new(100, 100, 900, 700))
+        );
+    }
+
+    #[test]
+    fn refined_preview_falls_back_while_pending_unavailable_or_without_hit() {
+        let monitor = RectI::new(0, 0, 1000, 800);
+        let window = region(100, 100, 900, 700);
+        let pointer = PointI::new(200, 200);
+
+        assert_eq!(
+            refined_preview_rect(&window, Some(&WindowRefinement::Pending), monitor, pointer),
+            Some(RectI::new(100, 100, 900, 700))
+        );
+        assert_eq!(
+            refined_preview_rect(
+                &window,
+                Some(&WindowRefinement::Unavailable),
+                monitor,
+                pointer
+            ),
+            Some(RectI::new(100, 100, 900, 700))
+        );
+        let empty = WindowRefinement::Ready(Vec::new());
+        assert_eq!(
+            refined_preview_rect(&window, Some(&empty), monitor, pointer),
+            Some(RectI::new(100, 100, 900, 700))
+        );
+    }
+
+    #[test]
+    fn refined_preview_clips_subregions_to_the_monitor_and_window() {
+        let monitor = RectI::new(100, 200, 300, 400);
+        let window = region(80, 180, 350, 450);
+        // A stale/oversized subregion is clipped to both the window and monitor.
+        let refinement = WindowRefinement::Ready(vec![RectI::new(0, 0, 400, 500)]);
+
+        assert_eq!(
+            refined_preview_rect(&window, Some(&refinement), monitor, PointI::new(150, 250)),
+            Some(RectI::new(0, 0, 200, 200))
+        );
+        // A subregion outside the monitor never becomes a preview.
+        let off_monitor = WindowRefinement::Ready(vec![RectI::new(250, 300, 340, 440)]);
+        assert_eq!(
+            refined_preview_rect(&window, Some(&off_monitor), monitor, PointI::new(150, 250)),
+            Some(RectI::new(0, 0, 200, 200))
         );
     }
 
@@ -9296,6 +9935,138 @@ mod tests {
         assert_eq!(
             adjust_selection_rect(start, AdjustKind::Move, PointI::new(100, 100), canvas),
             RectI::new(60, 50, 100, 80)
+        );
+    }
+
+    #[test]
+    fn selection_resize_endpoint_locks_corners_and_follows_dragged_edges() {
+        // Half-open selection [20, 120) x [40, 100): the last included pixel
+        // is (119, 99).
+        let selection = RectI::new(20, 40, 120, 100);
+
+        // Corner handles ignore the grab offset inside the handle.
+        assert_eq!(
+            selection_resize_endpoint(selection, SelectionHandle::TopLeft, PointI::new(26, 46)),
+            PointI::new(20, 40)
+        );
+        assert_eq!(
+            selection_resize_endpoint(selection, SelectionHandle::TopRight, PointI::new(113, 44)),
+            PointI::new(119, 40)
+        );
+        assert_eq!(
+            selection_resize_endpoint(
+                selection,
+                SelectionHandle::BottomRight,
+                PointI::new(113, 95)
+            ),
+            PointI::new(119, 99)
+        );
+        assert_eq!(
+            selection_resize_endpoint(selection, SelectionHandle::BottomLeft, PointI::new(24, 95)),
+            PointI::new(20, 99)
+        );
+
+        // Edge handles slide along the dragged axis and clamp to the range.
+        assert_eq!(
+            selection_resize_endpoint(selection, SelectionHandle::Top, PointI::new(77, 44)),
+            PointI::new(77, 40)
+        );
+        assert_eq!(
+            selection_resize_endpoint(selection, SelectionHandle::Top, PointI::new(150, 44)),
+            PointI::new(119, 40)
+        );
+        assert_eq!(
+            selection_resize_endpoint(selection, SelectionHandle::Bottom, PointI::new(77, 96)),
+            PointI::new(77, 99)
+        );
+        assert_eq!(
+            selection_resize_endpoint(selection, SelectionHandle::Left, PointI::new(24, 70)),
+            PointI::new(20, 70)
+        );
+        assert_eq!(
+            selection_resize_endpoint(selection, SelectionHandle::Left, PointI::new(24, 120)),
+            PointI::new(20, 99)
+        );
+        assert_eq!(
+            selection_resize_endpoint(selection, SelectionHandle::Right, PointI::new(113, 70)),
+            PointI::new(119, 70)
+        );
+
+        assert_eq!(
+            selection_resize_endpoint(
+                RectI::new(0, 0, 0, 0),
+                SelectionHandle::BottomRight,
+                PointI::new(5, 6)
+            ),
+            PointI::new(5, 6)
+        );
+    }
+
+    #[test]
+    fn pointer_assist_locks_onto_the_resize_endpoint_only_on_its_monitor() {
+        let selection = RectI::new(100, 200, 300, 260);
+        let cursor = PointI::new(106, 206);
+
+        // Selecting: follows the raw cursor on its own monitor.
+        assert_eq!(
+            pointer_assist_position(Phase::Selecting, Some(1), Some(cursor), None, None, 1),
+            Some(cursor)
+        );
+        assert_eq!(
+            pointer_assist_position(Phase::Selecting, Some(1), Some(cursor), None, None, 0),
+            None
+        );
+
+        // Editing with a resize gesture: locks onto the handle's endpoint
+        // even though the cursor sits inside the handle.
+        assert_eq!(
+            pointer_assist_position(
+                Phase::Editing,
+                Some(0),
+                Some(cursor),
+                Some(SelectionHandle::TopLeft),
+                Some(selection),
+                0
+            ),
+            Some(PointI::new(100, 200))
+        );
+        assert_eq!(
+            pointer_assist_position(
+                Phase::Editing,
+                Some(0),
+                Some(cursor),
+                Some(SelectionHandle::BottomRight),
+                Some(selection),
+                0
+            ),
+            Some(PointI::new(299, 259))
+        );
+
+        // Editing without resizing the selection (move gesture / no gesture)
+        // hides the magnifier.
+        assert_eq!(
+            pointer_assist_position(
+                Phase::Editing,
+                Some(0),
+                Some(cursor),
+                None,
+                Some(selection),
+                0
+            ),
+            None
+        );
+
+        // Other phases never show it.
+        assert_eq!(
+            pointer_assist_position(
+                Phase::Copying,
+                Some(0),
+                Some(cursor),
+                Some(SelectionHandle::TopLeft),
+                Some(selection),
+                0
+            ),
+            None
         );
     }
 
@@ -10322,18 +11093,39 @@ mod tests {
             hit_test_annotation(&annotations, PointI::new(4, 4), 96),
             Some(0)
         );
+        // Hollow rectangle interiors do not block shapes above or below them.
         assert_eq!(
-            hit_test_annotation(&annotations, PointI::new(20, 40), 96),
-            Some(1)
+            hit_test_annotation(&annotations, PointI::new(20, 35), 96),
+            None
         );
         assert_eq!(
             hit_test_annotation(&annotations, PointI::new(20, 15), 96),
             Some(2)
         );
         assert_eq!(
+            hit_test_annotation(&annotations, PointI::new(10, 30), 96),
+            Some(1)
+        );
+        assert_eq!(
             hit_test_annotation(&annotations, PointI::new(60, 60), 96),
             None
         );
+
+        let nested = vec![
+            Annotation::rectangle(RectI::new(10, 10, 60, 60), style),
+            Annotation::text(
+                PointI::new(20, 20),
+                "inside".to_owned(),
+                18,
+                dimple_core::TextExtent::new(50, 20),
+                style,
+            ),
+        ];
+        assert_eq!(
+            hit_test_annotation(&nested, PointI::new(30, 30), 96),
+            Some(1)
+        );
+        assert_eq!(hit_test_annotation(&nested, PointI::new(50, 50), 96), None);
 
         let far_line = vec![Annotation::line(
             PointI::new(15, 60),
@@ -10951,5 +11743,171 @@ mod tests {
             tray_tooltip("Alt+D", Some("Alt+P")),
             "Dimple ·Alt+D 截图，Alt+P 贴图"
         );
+    }
+
+    #[test]
+    fn pending_hotkey_conflicts_allow_swapping_before_save() {
+        let capture = HotkeyBinding::parse("Alt+D").expect("capture hotkey");
+        let pin = HotkeyBinding::parse("Alt+P").expect("pin hotkey");
+        let mut pending_capture = capture;
+        let mut pending_pin = Some(pin);
+
+        assert!(pending_hotkey_conflict(
+            HotkeyField::Capture,
+            pin,
+            pending_capture,
+            pending_pin
+        ));
+        pending_capture = pin;
+        assert!(!pending_hotkey_conflict(
+            HotkeyField::Pin,
+            capture,
+            pending_capture,
+            pending_pin
+        ));
+        pending_pin = Some(capture);
+
+        assert_eq!(pending_capture, pin);
+        assert_eq!(pending_pin, Some(capture));
+        assert!(!pending_hotkey_conflict(
+            HotkeyField::Capture,
+            pending_capture,
+            pending_capture,
+            pending_pin
+        ));
+        assert!(!pending_hotkey_conflict(
+            HotkeyField::Pin,
+            capture,
+            pending_capture,
+            pending_pin
+        ));
+        assert!(pending_hotkey_conflict(
+            HotkeyField::Pin,
+            pin,
+            pending_capture,
+            pending_pin
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session"]
+    fn hotkey_swap_through_ui_controls_rebinds_both_actions() {
+        let dir = test_dir("hotkey-swap-ui");
+        let mut config = crate::AppConfig::default();
+        config.hotkeys.capture = "Ctrl+Alt+Shift+F9".to_owned();
+        config.hotkeys.pin_clipboard = Some("Ctrl+Alt+Shift+F10".to_owned());
+        config.check_updates_on_start = false;
+        let paths = crate::AppPaths {
+            data_dir: dir.clone(),
+            settings_file: dir.join("settings.json"),
+            logs_dir: dir.join("logs"),
+            log_file: dir.join("logs").join("dimple.log"),
+        };
+        let context = AppContext {
+            paths,
+            config,
+            config_source: crate::ConfigSource::Defaults,
+            logging_error: None,
+            _com: ComApartment::initialize().expect("initialize COM"),
+        };
+        let app = Rc::new(RefCell::new(App::new(context).expect("create app")));
+        {
+            let mut state = app.borrow_mut();
+            state.this = Rc::downgrade(&app);
+        }
+        app.borrow_mut().create_ui(false).expect("create ui");
+        let handle = app.borrow().main_handle.expect("main handle");
+        let size = handle.client_size().expect("client size");
+        let dpi = handle.dpi();
+        let old_capture = app.borrow().capture_hotkey;
+        let old_pin = app.borrow().pin_hotkey.expect("initial pin hotkey");
+        let old_capture_id = app.borrow().capture_hotkey_id.expect("capture registered");
+        let old_pin_id = app.borrow().pin_hotkey_id.expect("pin registered");
+
+        let click = |rect: RectI| {
+            let x = rect.left + rect.width() / 2;
+            let y = rect.top + rect.height() / 2;
+            let mut state = app.borrow_mut();
+            for kind in [
+                WindowEventKind::MouseDown {
+                    x,
+                    y,
+                    modifiers: KeyModifiers::default(),
+                },
+                WindowEventKind::MouseUp {
+                    x,
+                    y,
+                    modifiers: KeyModifiers::default(),
+                },
+            ] {
+                state.on_main_event(WindowEvent { handle, kind });
+            }
+        };
+        let press_hotkey = |binding: HotkeyBinding| {
+            let modifiers = KeyModifiers {
+                control: binding.modifiers() & 0x0002 != 0,
+                alt: binding.modifiers() & 0x0001 != 0,
+                shift: binding.modifiers() & 0x0004 != 0,
+                win: binding.modifiers() & 0x0008 != 0,
+            };
+            app.borrow_mut().on_main_event(WindowEvent {
+                handle,
+                kind: WindowEventKind::KeyDown {
+                    virtual_key: binding.virtual_key(),
+                    modifiers,
+                },
+            });
+        };
+
+        click(tab_bar_layout(size.width, dpi).hotkey);
+        assert_eq!(app.borrow().active_tab, MainTab::Hotkey);
+        let layout = hotkey_layout(size.width, size.height, dpi);
+        click(layout.hotkey);
+        assert!(app.borrow().settings.as_ref().is_some_and(|s| s.recording));
+        press_hotkey(old_pin);
+        {
+            let state = app.borrow();
+            let settings = state.settings.as_ref().expect("settings");
+            assert!(!settings.recording, "first swap candidate must be accepted");
+            assert_eq!(settings.pending_capture, old_pin);
+            assert_eq!(settings.pending_pin, Some(old_pin));
+            assert!(settings.status.contains("相同"));
+        }
+
+        click(layout.pin_hotkey);
+        assert!(app.borrow().settings.as_ref().is_some_and(|s| s.recording));
+        press_hotkey(old_capture);
+        {
+            let state = app.borrow();
+            let settings = state.settings.as_ref().expect("settings");
+            assert!(
+                !settings.recording,
+                "second swap candidate must be accepted"
+            );
+            assert_eq!(settings.pending_capture, old_pin);
+            assert_eq!(settings.pending_pin, Some(old_capture));
+        }
+
+        click(layout.rect(HotkeyControl::Save));
+        {
+            let state = app.borrow();
+            assert_eq!(state.active_tab, MainTab::Home);
+            assert!(state.settings.is_none());
+            assert_eq!(state.capture_hotkey, old_pin);
+            assert_eq!(state.pin_hotkey, Some(old_capture));
+            assert_ne!(state.capture_hotkey_id, Some(old_capture_id));
+            assert_ne!(state.pin_hotkey_id, Some(old_pin_id));
+            assert!(state.capture_hotkey_id.is_some());
+            assert!(state.pin_hotkey_id.is_some());
+            assert!(state.main_status.contains("设置已保存"));
+        }
+        let loaded = crate::AppConfig::load(&dir.join("settings.json")).expect("load saved config");
+        assert_eq!(loaded.config.hotkeys.capture, "Ctrl+Alt+Shift+F10");
+        assert_eq!(
+            loaded.config.hotkeys.pin_clipboard.as_deref(),
+            Some("Ctrl+Alt+Shift+F9")
+        );
+        app.borrow_mut().shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

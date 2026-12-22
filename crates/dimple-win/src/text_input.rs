@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, LWA_COLORKEY, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOZORDER, SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, WINDOW_STYLE, WM_CHAR, WM_CLEAR, WM_CUT, WM_IME_CHAR, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_MOUSEMOVE, WM_PASTE,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_PASTE,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFONT, WM_SETTEXT, WM_UNDO, WNDPROC, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -326,6 +326,7 @@ struct SubclassState {
     notify: HWND,
     message_token: usize,
     composing: bool,
+    suppress_commit_newline: bool,
     key_brush: HBRUSH,
     font: HFONT,
     font_px: i32,
@@ -455,6 +456,7 @@ impl TextInput {
             notify: notify.hwnd(),
             message_token,
             composing: false,
+            suppress_commit_newline: false,
             key_brush,
             font,
             font_px,
@@ -642,7 +644,24 @@ unsafe extern "system" fn subclass_proc(
                 update_layout(hwnd, state.font, state.font_px, state.composing);
                 return result;
             }
-            WM_CHAR | WM_IME_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | WM_SETTEXT => {
+            WM_CHAR => {
+                // TranslateMessage queues WM_CHAR before WM_KEYDOWN is
+                // dispatched, so the newline from Ctrl+Enter arrives after
+                // the commit keydown. Drop exactly that pending newline.
+                let suppress = &mut (*state_ptr).suppress_commit_newline;
+                if is_suppressed_commit_newline(suppress, wparam.0 as u32) {
+                    return LRESULT(0);
+                }
+                let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
+                let state = &*state_ptr;
+                update_layout(hwnd, state.font, state.font_px, state.composing);
+                return result;
+            }
+            WM_KEYUP if wparam.0 as u32 == VK_RETURN.0 as u32 => {
+                (*state_ptr).suppress_commit_newline = false;
+                return CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
+            }
+            WM_IME_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | WM_SETTEXT => {
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
                 let state = &*state_ptr;
                 update_layout(hwnd, state.font, state.font_px, state.composing);
@@ -731,6 +750,7 @@ unsafe extern "system" fn subclass_proc(
                         return LRESULT(0);
                     }
                     if key == VK_RETURN.0 as u32 && control_down {
+                        (*state_ptr).suppress_commit_newline = true;
                         let _ = PostMessageW(
                             Some((*state_ptr).notify),
                             MSG_TEXT_COMMIT,
@@ -754,9 +774,33 @@ unsafe extern "system" fn subclass_proc(
     }
 }
 
+fn is_suppressed_commit_newline(suppress: &mut bool, ch: u32) -> bool {
+    if !*suppress {
+        return false;
+    }
+    *suppress = false;
+    matches!(ch, 0x0A | 0x0D)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_newline_is_suppressed_once() {
+        let mut suppress = false;
+        assert!(!is_suppressed_commit_newline(&mut suppress, 0x0D));
+        suppress = true;
+        assert!(is_suppressed_commit_newline(&mut suppress, 0x0D));
+        assert!(!suppress);
+        assert!(!is_suppressed_commit_newline(&mut suppress, 0x0D));
+
+        suppress = true;
+        assert!(is_suppressed_commit_newline(&mut suppress, 0x0A));
+        suppress = true;
+        assert!(!is_suppressed_commit_newline(&mut suppress, 'a' as u32));
+        assert!(!suppress);
+    }
 
     #[test]
     fn key_color_stays_distinct_from_text_color() {

@@ -57,6 +57,8 @@ pub enum WindowRegionKind {
 pub struct WindowRegion {
     pub bounds: RectI,
     pub kind: WindowRegionKind,
+    /// Native top-level window handle, used to key UI Automation refinements.
+    pub window: isize,
 }
 
 /// Captures visible top-level windows in real Z order, topmost first.
@@ -103,6 +105,7 @@ fn window_region(hwnd: HWND) -> Option<WindowRegion> {
     Some(WindowRegion {
         bounds,
         kind: window_kind(hwnd),
+        window: hwnd.0 as isize,
     })
 }
 
@@ -144,7 +147,7 @@ fn ex_style_is_ignored(ex_style: u32) -> bool {
     layered && non_interactive
 }
 
-fn is_cloaked(hwnd: HWND) -> bool {
+pub(crate) fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: `cloaked` is a valid u32 out-buffer for the length passed below.
     let result = unsafe {
@@ -173,7 +176,7 @@ fn window_class(hwnd: HWND) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..length]))
 }
 
-fn window_bounds(hwnd: HWND) -> Option<RectI> {
+pub(crate) fn window_bounds(hwnd: HWND) -> Option<RectI> {
     let mut extended = RECT::default();
     // SAFETY: `extended` is a valid RECT out-buffer for the length passed below.
     let extended_result = unsafe {

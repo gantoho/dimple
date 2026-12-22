@@ -25,6 +25,7 @@ pub mod tray;
 pub mod update;
 pub mod util;
 pub mod window;
+pub mod window_elements;
 pub mod window_regions;
 
 pub use error::{WinError, WinResultExt};
