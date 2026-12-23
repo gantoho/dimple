@@ -25,8 +25,8 @@ use dimple_win::{clipboard, pin};
 
 use crate::app::{
     App, CopyPayload, CopyResult, Effect, MSG_PIN_CLIPBOARD_READY, MSG_PIN_COPY_READY,
-    MSG_PIN_SAVE_READY, Phase, SaveFailure, SaveResult, clamp_point, io_error_summary,
-    normalize_png_destination, save_image_to_temp_with_cancel, scale_dip,
+    MSG_PIN_SAVE_READY, MSG_PIN_ZOOM_READY, Phase, SaveFailure, SaveResult, clamp_point,
+    io_error_summary, normalize_png_destination, save_image_to_temp_with_cancel, scale_dip,
 };
 use crate::jobs;
 use crate::jobs::{JobHandle, JobToken};
@@ -154,6 +154,35 @@ pub(in crate::app) struct PendingPinSave {
     pub(in crate::app) receiver: Receiver<SaveResult>,
     pub(in crate::app) job: JobHandle,
     pub(in crate::app) destination: PathBuf,
+}
+
+/// Geometry a pending zoom will apply once its frame is rendered. It is stored
+/// so a request that arrives while the frame is rendering can be composed on
+/// top of the pending state instead of the stale on-screen state.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app) struct PinZoomTarget {
+    pub(in crate::app) zoom_percent: i32,
+    pub(in crate::app) display_size: SizeU,
+    pub(in crate::app) shadow_padding: i32,
+    /// Image top-left after the zoom, before any drag that happened meanwhile.
+    pub(in crate::app) position: PointI,
+    /// Position the target was computed from, used to carry over drags.
+    pub(in crate::app) base_position: PointI,
+}
+
+/// Shadow-composited frame rendered by a CPU worker for one pin zoom.
+pub(in crate::app) struct PinZoomFrame {
+    pub(in crate::app) frame: Bitmap,
+    pub(in crate::app) padding: i32,
+}
+
+pub(in crate::app) struct PendingPinZoom {
+    pub(in crate::app) receiver: Receiver<Result<PinZoomFrame, String>>,
+    pub(in crate::app) job: JobHandle,
+    pub(in crate::app) target: PinZoomTarget,
+    /// Latest target accumulated while `target` renders; it is submitted as
+    /// soon as the current frame is applied.
+    pub(in crate::app) queued: Option<PinZoomTarget>,
 }
 
 impl PinCreateOutcome {
@@ -682,6 +711,7 @@ impl App {
         let before = self.pins.len();
         self.pins.retain(|pin| pin.id != pin_id);
         if self.pins.len() != before {
+            self.cancel_pending_pin_zoom(pin_id);
             if self
                 .pending_pin_copy
                 .as_ref()
@@ -755,7 +785,7 @@ impl App {
                 };
                 if let Some(resize) = self.pins[index].resize {
                     let zoom = pin_resize_target_zoom(resize, cursor);
-                    if zoom != self.pins[index].zoom_percent {
+                    if self.pin_target_zoom(pin_id) != Some(zoom) {
                         let _ = self.set_pin_zoom(pin_id, zoom, Some(resize.anchor));
                     }
                     set_cursor_shape(selection_cursor_shape(resize.handle));
@@ -823,18 +853,21 @@ impl App {
                     Ok(cursor) => cursor,
                     Err(_) => return,
                 };
-                let pin = &self.pins[index];
-                if !pin.handle.is_foreground() {
+                let (foreground, image_rect, current_opacity) = {
+                    let pin = &self.pins[index];
+                    let image_rect = RectI::from_xywh(
+                        pin.position.x,
+                        pin.position.y,
+                        i32::try_from(pin.display_size.width).unwrap_or(0),
+                        i32::try_from(pin.display_size.height).unwrap_or(0),
+                    );
+                    (pin.handle.is_foreground(), image_rect, pin.opacity_percent)
+                };
+                if !foreground {
                     return;
                 }
                 // Only while the pointer actually covers the pin image, not
                 // just its shadow frame (interaction spec 5).
-                let image_rect = RectI::from_xywh(
-                    pin.position.x,
-                    pin.position.y,
-                    i32::try_from(pin.display_size.width).unwrap_or(0),
-                    i32::try_from(pin.display_size.height).unwrap_or(0),
-                );
                 if !image_rect.contains_point(cursor) {
                     return;
                 }
@@ -845,28 +878,28 @@ impl App {
                 if modifiers.control {
                     // Ctrl+wheel: opacity, bounded so the pin stays visible.
                     let opacity = stepped_pin_value(
-                        pin.opacity_percent,
+                        current_opacity,
                         steps,
                         PIN_OPACITY_STEP,
                         PIN_OPACITY_MIN,
                         PIN_OPACITY_MAX,
                     );
-                    if opacity != pin.opacity_percent {
+                    if opacity != current_opacity {
                         if let Err(error) = self.set_pin_opacity(pin_id, opacity) {
                             self.pin_operation_failed(&format!("无法调整贴图透明度：{error}"));
                         }
                     }
                 } else {
                     // Wheel: zoom anchored at the cursor, bounded so the pin
-                    // never shrinks to invisibility.
-                    let zoom = stepped_pin_value(
-                        pin.zoom_percent,
-                        steps,
-                        PIN_ZOOM_STEP,
-                        PIN_ZOOM_MIN,
-                        PIN_ZOOM_MAX,
-                    );
-                    if zoom != pin.zoom_percent {
+                    // never shrinks to invisibility. Steps accumulate on the
+                    // requested zoom so fast notches are not lost while a
+                    // frame renders on a worker.
+                    let Some(base) = self.pin_target_zoom(pin_id) else {
+                        return;
+                    };
+                    let zoom =
+                        stepped_pin_value(base, steps, PIN_ZOOM_STEP, PIN_ZOOM_MIN, PIN_ZOOM_MAX);
+                    if zoom != base {
                         if let Err(error) = self.set_pin_zoom(pin_id, zoom, Some(cursor)) {
                             self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
                         }
@@ -882,8 +915,9 @@ impl App {
         }
     }
 
-    /// Zooms a pin, keeping the image point under `anchor` fixed on screen
-    /// (interaction spec 5); `anchor` of `None` keeps the top-left position.
+    /// Requests a zoom rendered by a CPU worker; the layered window updates
+    /// when the frame arrives, so large rescales never block the UI thread.
+    /// A newer request while a frame renders only replaces the queued target.
     pub(in crate::app) fn set_pin_zoom(
         &mut self,
         pin_id: u64,
@@ -893,58 +927,193 @@ impl App {
         let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
             return Err("贴图已不存在".to_owned());
         };
+        // A lost wake (failed post or a dead worker) must not strand the pin on
+        // a target that never applies, so pending results are drained first.
+        self.on_pin_zoom_ready();
         let zoom = zoom_percent.clamp(PIN_ZOOM_MIN, PIN_ZOOM_MAX);
-        let (source, current_zoom, position, padding, opacity) = {
-            let pin = &self.pins[index];
-            (
-                Arc::clone(&pin.source),
-                pin.zoom_percent,
-                pin.position,
-                pin.shadow_padding,
-                pin.opacity_percent,
-            )
+        // Compose on the pending target when one exists, otherwise on the
+        // on-screen state; chained requests must not drift from each other.
+        let (base_zoom, base_position) = match self.pending_pin_zoom.get(&pin_id) {
+            Some(pending) => {
+                let target = pending.queued.unwrap_or(pending.target);
+                (target.zoom_percent, target.position)
+            }
+            None => {
+                let pin = &self.pins[index];
+                (pin.zoom_percent, pin.position)
+            }
         };
-        if zoom == current_zoom {
+        if zoom == base_zoom {
             return Ok(());
         }
+        let source = Arc::clone(&self.pins[index].source);
         let (width, height) = pin_display_dimensions(&source, zoom)?;
         let display_size = SizeU::new(width, height);
-        let scaled = if width == source.width() && height == source.height() {
-            source.as_ref().clone()
-        } else {
-            scale_bitmap(source.as_ref(), width, height)
-                .map_err(|error| format!("无法缩放贴图：{error}"))?
-        };
-        let (frame, padding) =
-            pin::render_pin_frame(&scaled, padding).map_err(|error| error.to_string())?;
         // A cursor-anchored zoom must not be clamped back into the work area:
         // the cursor is always on-screen, so the anchored image point stays
         // visible, while pulling the pin in would fight the user's intent when
         // part of it was deliberately moved off-screen. Unanchored changes
         // (menu reset) still clamp so the pin cannot get lost.
-        let new_position = match anchor {
-            Some(cursor) => anchored_zoom_position(position, cursor, current_zoom, zoom),
+        let position = match anchor {
+            Some(cursor) => anchored_zoom_position(base_position, cursor, base_zoom, zoom),
             None => {
                 let monitors = enumerate_monitors().unwrap_or_default();
-                nearest_pin_work_area(position, display_size, &monitors)
-                    .map(|work_area| clamp_pin_position(position, display_size, work_area))
-                    .unwrap_or(position)
+                nearest_pin_work_area(base_position, display_size, &monitors)
+                    .map(|work_area| clamp_pin_position(base_position, display_size, work_area))
+                    .unwrap_or(base_position)
             }
         };
+        let target = PinZoomTarget {
+            zoom_percent: zoom,
+            display_size,
+            shadow_padding: self.pins[index].shadow_padding,
+            position,
+            base_position,
+        };
+        if let Some(pending) = self.pending_pin_zoom.get_mut(&pin_id) {
+            pending.queued = Some(target);
+            return Ok(());
+        }
+        self.spawn_pin_zoom_job(pin_id, source, target)
+    }
+
+    fn spawn_pin_zoom_job(
+        &mut self,
+        pin_id: u64,
+        source: Arc<Bitmap>,
+        target: PinZoomTarget,
+    ) -> Result<(), String> {
+        let Some(main_handle) = self.main_handle else {
+            return Err("主窗口不可用，无法缩放贴图。".to_owned());
+        };
+        let (sender, receiver) = mpsc::channel();
+        let message_token = self.message_token;
+        let width = target.display_size.width;
+        let height = target.display_size.height;
+        let padding = target.shadow_padding;
+        let job = jobs::spawn_cpu(move |cancel| {
+            let result = (|| -> Result<PinZoomFrame, String> {
+                let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+                let scaled = if width == source.width() && height == source.height() {
+                    source.as_ref().clone()
+                } else {
+                    scale_bitmap(source.as_ref(), width, height)
+                        .map_err(|error| format!("无法缩放贴图：{error}"))?
+                };
+                if cancel.is_cancelled() {
+                    return Err("缩放已取消".to_owned());
+                }
+                let (frame, padding) =
+                    pin::render_pin_frame(&scaled, padding).map_err(|error| error.to_string())?;
+                Ok(PinZoomFrame { frame, padding })
+            })();
+            if sender.send(result).is_ok() {
+                if let Err(error) =
+                    main_handle.post_app_message(MSG_PIN_ZOOM_READY, message_token, 0)
+                {
+                    log::warn!("failed to wake UI after pin zoom rendering: {error}");
+                }
+            }
+        });
+        self.pending_pin_zoom.insert(
+            pin_id,
+            PendingPinZoom {
+                receiver,
+                job,
+                target,
+                queued: None,
+            },
+        );
+        Ok(())
+    }
+
+    pub(in crate::app) fn on_pin_zoom_ready(&mut self) {
+        let pin_ids: Vec<u64> = self.pending_pin_zoom.keys().copied().collect();
+        for pin_id in pin_ids {
+            let Some(pending) = self.pending_pin_zoom.get(&pin_id) else {
+                continue;
+            };
+            let result = match pending.receiver.try_recv() {
+                Ok(result) => result,
+                // The wake can belong to another pin's frame.
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Disconnected) => Err("缩放工作线程提前结束，请重试。".to_owned()),
+            };
+            let Some(pending) = self.pending_pin_zoom.remove(&pin_id) else {
+                continue;
+            };
+            match result {
+                Ok(frame) => self.apply_pin_zoom(pin_id, pending.target, frame),
+                Err(error) => {
+                    if self.pins.iter().any(|pin| pin.id == pin_id) {
+                        self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
+                    }
+                }
+            }
+            let Some(queued) = pending.queued else {
+                continue;
+            };
+            let Some(source) = self
+                .pins
+                .iter()
+                .find(|pin| pin.id == pin_id)
+                .map(|pin| Arc::clone(&pin.source))
+            else {
+                continue;
+            };
+            if let Err(error) = self.spawn_pin_zoom_job(pin_id, source, queued) {
+                self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
+            }
+        }
+    }
+
+    fn apply_pin_zoom(&mut self, pin_id: u64, target: PinZoomTarget, frame: PinZoomFrame) {
+        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+            return;
+        };
+        // Carry over a drag that started while this frame was rendering so the
+        // user's latest position wins over the request-time geometry.
+        let position = pin_zoom_position_with_drift(
+            target.position,
+            target.base_position,
+            self.pins[index].position,
+        );
         let frame_pos = PointI::new(
-            new_position.x.saturating_sub(padding),
-            new_position.y.saturating_sub(padding),
+            position.x.saturating_sub(frame.padding),
+            position.y.saturating_sub(frame.padding),
         );
         let handle = self.pins[index].handle;
-        update_layered_window(handle, &frame, frame_pos, pin_constant_alpha(opacity))
-            .map_err(|error| error.to_string())?;
+        let opacity = self.pins[index].opacity_percent;
+        if let Err(error) =
+            update_layered_window(handle, &frame.frame, frame_pos, pin_constant_alpha(opacity))
+        {
+            self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
+            return;
+        }
         let pin = &mut self.pins[index];
-        pin.zoom_percent = zoom;
-        pin.display_size = display_size;
-        pin.shadow_padding = padding;
-        pin.position = new_position;
-        pin.frame = frame;
-        Ok(())
+        pin.zoom_percent = target.zoom_percent;
+        pin.display_size = target.display_size;
+        pin.shadow_padding = frame.padding;
+        pin.position = position;
+        pin.frame = frame.frame;
+    }
+
+    /// Zoom currently requested for a pin: the queued target wins over the
+    /// target rendering, which wins over the on-screen state.
+    pub(in crate::app) fn pin_target_zoom(&self, pin_id: u64) -> Option<i32> {
+        if let Some(pending) = self.pending_pin_zoom.get(&pin_id) {
+            return Some(pending.queued.unwrap_or(pending.target).zoom_percent);
+        }
+        self.pins
+            .iter()
+            .find(|pin| pin.id == pin_id)
+            .map(|pin| pin.zoom_percent)
+    }
+
+    fn cancel_pending_pin_zoom(&mut self, pin_id: u64) {
+        if let Some(pending) = self.pending_pin_zoom.remove(&pin_id) {
+            pending.job.cancel();
+        }
     }
 
     /// Adjusts pin opacity (interaction spec 5); the presentation multiplies
@@ -993,6 +1162,9 @@ impl App {
         let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
             return;
         };
+        // A pending zoom frame was rendered for the old padding/DPI; drop it
+        // and rebuild from the applied state below.
+        self.cancel_pending_pin_zoom(pin_id);
         let monitors = enumerate_monitors().unwrap_or_default();
         let dpi = dpi_override
             .map(|dpi| dpi.max(96))
@@ -1092,6 +1264,9 @@ impl App {
         if self.pins[index].text.is_some() {
             return;
         }
+        // The edit session is based on the current on-screen zoom; a frame
+        // still rendering would silently replace the edited result.
+        self.cancel_pending_pin_zoom(pin_id);
         self.hide_history_panel();
         let source = Arc::clone(&self.pins[index].source);
         let pin_position = self.pins[index].position;
@@ -1552,6 +1727,9 @@ impl App {
         let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
             return Err("原贴图已不存在".to_owned());
         };
+        // The committed image replaces the source and resets the zoom, so a
+        // frame still rendering for the old source must not be applied.
+        self.cancel_pending_pin_zoom(pin_id);
         let Some(capture) = self.capture.as_ref() else {
             return Err("编辑画布不可用".to_owned());
         };
@@ -1741,6 +1919,23 @@ pub(in crate::app) fn anchored_zoom_position(
     PointI::new(
         i32::try_from(x).unwrap_or(position.x),
         i32::try_from(y).unwrap_or(position.y),
+    )
+}
+
+/// Applies a drag that happened while a zoom frame was rendering: the target
+/// position is shifted by how far the pin moved since the request.
+pub(in crate::app) fn pin_zoom_position_with_drift(
+    target: PointI,
+    base_position: PointI,
+    current_position: PointI,
+) -> PointI {
+    PointI::new(
+        target
+            .x
+            .saturating_add(current_position.x.saturating_sub(base_position.x)),
+        target
+            .y
+            .saturating_add(current_position.y.saturating_sub(base_position.y)),
     )
 }
 

@@ -1,5 +1,8 @@
 //! Shared Direct2D drawing for previewed and final annotation primitives.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use dimple_core::{
     Annotation, AnnotationShape, DEFAULT_ANNOTATION_COLOR, PointI, RectI, mosaic_grid_dimensions,
 };
@@ -55,6 +58,92 @@ pub(crate) struct AnnotationTarget<'a> {
     pub(crate) factory: &'a ID2D1Factory1,
     pub(crate) origin: PointI,
     pub(crate) clip: RectI,
+    /// Session-scoped text bitmaps. Overlay previews redraw the same committed
+    /// text on every frame, so the uploaded glyph pixels are reused instead of
+    /// being re-encoded and re-uploaded for each repaint. One-shot offscreen
+    /// rasterization passes `None`.
+    pub(crate) text_bitmaps: Option<&'a RefCell<TextBitmapCache>>,
+}
+
+/// Direct2D bitmaps for text primitives, owned by one renderer (one capture
+/// session and graphics device) and dropped with it.
+pub(crate) struct TextBitmapCache {
+    entries: HashMap<(String, i32, u32), ID2D1Bitmap>,
+    bytes: usize,
+}
+
+/// Caps keep pathological documents from retaining large GPU surfaces; the
+/// cache is a repaint optimization, not a pixel store.
+const MAX_TEXT_BITMAP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TEXT_BITMAP_ENTRIES: usize = 64;
+const MAX_SINGLE_TEXT_BITMAP_BYTES: usize = 4 * 1024 * 1024;
+
+impl TextBitmapCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+        }
+    }
+
+    fn get_or_create(
+        &mut self,
+        context: &ID2D1DeviceContext,
+        text: &str,
+        font_px: i32,
+        color_argb: u32,
+    ) -> Result<ID2D1Bitmap, RenderError> {
+        let key = (
+            crate::text_raster::normalize_text(text),
+            font_px.max(1),
+            color_argb,
+        );
+        if let Some(bitmap) = self.entries.get(&key) {
+            return Ok(bitmap.clone());
+        }
+        let raster = crate::text_raster::rasterize_text(&key.0, key.1, key.2)?;
+        let bitmap = create_text_bitmap(context, &raster)?;
+        let bytes = raster.pixels.len();
+        match text_bitmap_admission(self.entries.len(), self.bytes, bytes) {
+            TextBitmapAdmission::Skip => {}
+            TextBitmapAdmission::ReplaceCache => {
+                self.entries.clear();
+                self.bytes = 0;
+                self.bytes = bytes;
+                self.entries.insert(key, bitmap.clone());
+            }
+            TextBitmapAdmission::Store => {
+                self.bytes = self.bytes.saturating_add(bytes);
+                self.entries.insert(key, bitmap.clone());
+            }
+        }
+        Ok(bitmap)
+    }
+}
+
+/// Admitting a new text bitmap only ever grows the cache within fixed limits;
+/// exceeding a limit drops the whole cache instead of tracking LRU order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextBitmapAdmission {
+    Skip,
+    ReplaceCache,
+    Store,
+}
+
+fn text_bitmap_admission(
+    entry_count: usize,
+    used_bytes: usize,
+    bytes: usize,
+) -> TextBitmapAdmission {
+    if bytes > MAX_SINGLE_TEXT_BITMAP_BYTES {
+        return TextBitmapAdmission::Skip;
+    }
+    if entry_count >= MAX_TEXT_BITMAP_ENTRIES
+        || used_bytes.saturating_add(bytes) > MAX_TEXT_BITMAP_BYTES
+    {
+        return TextBitmapAdmission::ReplaceCache;
+    }
+    TextBitmapAdmission::Store
 }
 
 /// Balances Direct2D's BeginDraw/EndDraw pair even when a drawing helper or a
@@ -242,14 +331,7 @@ fn draw_annotation(
             size,
             ..
         } => {
-            draw_text(
-                context,
-                origin,
-                *position,
-                text,
-                *size,
-                annotation.style.color,
-            )?;
+            draw_text(target, *position, text, *size, annotation.style.color)?;
         }
         AnnotationShape::Mosaic { .. } => unreachable!("mosaic handled before styling"),
     }
@@ -260,8 +342,7 @@ fn draw_annotation(
 /// anti-aliasing settings as the native text editor, so the text weight does
 /// not change when editing ends.
 fn draw_text(
-    context: &ID2D1DeviceContext,
-    origin: PointI,
+    target: &AnnotationTarget<'_>,
     position: PointI,
     text: &str,
     font_px: i32,
@@ -270,7 +351,53 @@ fn draw_text(
     if text.is_empty() {
         return Ok(());
     }
-    let raster = crate::text_raster::rasterize_text(text, font_px, color_argb)?;
+    let bitmap = match target.text_bitmaps {
+        Some(cache) => {
+            cache
+                .borrow_mut()
+                .get_or_create(target.context, text, font_px, color_argb)?
+        }
+        None => {
+            let raster = crate::text_raster::rasterize_text(text, font_px, color_argb)?;
+            create_text_bitmap(target.context, &raster)?
+        }
+    };
+    // SAFETY: The bitmap is owned by this call or the renderer's cache and the
+    // query only reads its stored dimensions.
+    let size = unsafe { bitmap.GetPixelSize() };
+    let left = target.origin.x.saturating_add(position.x) as f32;
+    let top = target.origin.y.saturating_add(position.y) as f32;
+    let destination = D2D_RECT_F {
+        left,
+        top,
+        right: left + size.width as f32,
+        bottom: top + size.height as f32,
+    };
+    let source = D2D_RECT_F {
+        left: 0.0,
+        top: 0.0,
+        right: size.width as f32,
+        bottom: size.height as f32,
+    };
+    // SAFETY: Inside BeginDraw/EndDraw; the bitmap is the size of the source
+    // rect and is drawn into the clipped target.
+    unsafe {
+        target.context.DrawBitmap(
+            &bitmap,
+            Some(&destination),
+            1.0,
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            Some(&source),
+            None,
+        );
+    }
+    Ok(())
+}
+
+fn create_text_bitmap(
+    context: &ID2D1DeviceContext,
+    raster: &crate::text_raster::TextRaster,
+) -> Result<ID2D1Bitmap, RenderError> {
     let size = D2D_SIZE_U {
         width: raster.width,
         height: raster.height,
@@ -299,33 +426,7 @@ fn draw_text(
     }
     .context("ID2D1DeviceContext::CreateBitmap(text)")?;
     let bitmap: ID2D1Bitmap = bitmap.cast().context("ID2D1Bitmap1::cast(text)")?;
-    let left = origin.x.saturating_add(position.x) as f32;
-    let top = origin.y.saturating_add(position.y) as f32;
-    let destination = D2D_RECT_F {
-        left,
-        top,
-        right: left + raster.width as f32,
-        bottom: top + raster.height as f32,
-    };
-    let source = D2D_RECT_F {
-        left: 0.0,
-        top: 0.0,
-        right: raster.width as f32,
-        bottom: raster.height as f32,
-    };
-    // SAFETY: Inside BeginDraw/EndDraw; the bitmap is the size of the source
-    // rect and is drawn into the clipped target.
-    unsafe {
-        context.DrawBitmap(
-            &bitmap,
-            Some(&destination),
-            1.0,
-            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            Some(&source),
-            None,
-        );
-    }
-    Ok(())
+    Ok(bitmap)
 }
 
 fn draw_mosaic(
@@ -504,5 +605,31 @@ mod tests {
         let point = vector(PointI::new(1, 2), PointI::new(10, 20));
         assert_eq!(point.X, 11.0);
         assert_eq!(point.Y, 22.0);
+    }
+
+    #[test]
+    fn text_bitmap_cache_admits_within_budgets_and_resets_when_full() {
+        assert_eq!(
+            text_bitmap_admission(0, 0, 1024),
+            TextBitmapAdmission::Store
+        );
+        // A raster larger than the per-entry cap is never retained.
+        assert_eq!(
+            text_bitmap_admission(0, 0, MAX_SINGLE_TEXT_BITMAP_BYTES + 1),
+            TextBitmapAdmission::Skip
+        );
+        // Exactly at the entry cap or byte budget forces a fresh cache.
+        assert_eq!(
+            text_bitmap_admission(MAX_TEXT_BITMAP_ENTRIES, 0, MAX_SINGLE_TEXT_BITMAP_BYTES),
+            TextBitmapAdmission::ReplaceCache
+        );
+        assert_eq!(
+            text_bitmap_admission(1, MAX_TEXT_BITMAP_BYTES - 512, 1024),
+            TextBitmapAdmission::ReplaceCache
+        );
+        assert_eq!(
+            text_bitmap_admission(1, MAX_TEXT_BITMAP_BYTES - 1024, 1024),
+            TextBitmapAdmission::Store
+        );
     }
 }

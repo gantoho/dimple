@@ -2219,6 +2219,28 @@ fn anchored_zoom_keeps_the_cursor_point_fixed_and_off_screen_parts_out() {
 }
 
 #[test]
+fn pin_zoom_target_carries_over_a_drag_started_meanwhile() {
+    // The frame was requested from (100, 100); the user dragged the pin by
+    // (+40, -15) while it rendered. The zoom result must not snap it back.
+    let target = PointI::new(80, 90);
+    let moved = pin_zoom_position_with_drift(target, PointI::new(100, 100), PointI::new(140, 85));
+    assert_eq!(moved, PointI::new(120, 75));
+
+    // No drag: the request-time position applies unchanged.
+    let unchanged =
+        pin_zoom_position_with_drift(target, PointI::new(100, 100), PointI::new(100, 100));
+    assert_eq!(unchanged, target);
+
+    // Extreme coordinates saturate instead of overflowing.
+    let extreme = pin_zoom_position_with_drift(
+        PointI::new(0, 0),
+        PointI::new(i32::MAX, i32::MAX),
+        PointI::new(i32::MIN, i32::MIN),
+    );
+    assert_eq!(extreme, PointI::new(i32::MIN, i32::MIN));
+}
+
+#[test]
 fn pin_wheel_steps_stay_within_bounds() {
     // Zoom: 25%–800%, one notch is 10 points; both directions clamp.
     assert_eq!(

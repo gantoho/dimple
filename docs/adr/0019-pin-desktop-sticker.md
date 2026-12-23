@@ -54,7 +54,7 @@
 - `dimple-app::app`：新增 `PinState`、`PinDrag`、`PinCopyState`、`PendingPinSave`、`Effect::{PinMenu, PinSaveDialog}`、三个应用消息；贴图创建/移动/缩放/回退/复制/保存/关闭、`pin_capture`/`try_pin_from_clipboard`、辅助函数 `pin_display_dimensions`/`pin_auto_fit_zoom`/`pin_frame_bounds`/`clamp_pin_position`/`pin_monitor_at`/`nearest_pin_work_area`/`pin_shadow_padding` 与单元测试；工具栏增加 Pin 按钮及布局/命中测试。
 - 配置：`hotkeys.pin_clipboard` 正式生效（见 ADR-0018）；schema 版本不变。
 - 文档：新增本 ADR；同步架构 6.3/6.4/6.5、视觉规范工具栏与贴图视觉、交互规范快捷键页、实施计划 M4 进度、README 操作说明与兼容性规范（剪贴板图片读取与事件）。
-- 性能/内存：每个贴图常驻一份源图与一份显示帧（显示帧含阴影边距），100% 时显示帧为源图的阴影扩展副本；关闭即释放。缩放与阴影在 UI 线程同步执行（大图时由尺寸上限约束，最大 40M 像素），剪贴板解码、复制编码、PNG 保存编码在 worker 执行。
+- 性能/内存：每个贴图常驻一份源图与一份显示帧（显示帧含阴影边距），100% 时显示帧为源图的阴影扩展副本；关闭即释放。缩放与阴影原在 UI 线程同步执行（大图时由尺寸上限约束，最大 40M 像素），已按 [ADR-0042](0042-async-pin-zoom-rendering.md) 改为在既有有界 CPU 工作池渲染并由 UI 线程应用结果；剪贴板解码、复制编码、PNG 保存编码同样在 worker 执行。
 
 ## 验证方式
 

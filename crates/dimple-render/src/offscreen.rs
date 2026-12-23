@@ -100,6 +100,9 @@ pub fn rasterize_annotations(
                 factory: gpu.d2d_factory(),
                 origin: dimple_core::PointI::new(0, 0),
                 clip: full,
+                // One-shot rasterization: each text is drawn once, so a
+                // renderer-scoped cache would only retain pixels for nothing.
+                text_bitmaps: None,
             },
             annotations,
             None,

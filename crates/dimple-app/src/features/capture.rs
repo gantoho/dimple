@@ -2056,6 +2056,9 @@ impl App {
             job.cancel();
         }
         self.pending_pin_copy = None;
+        for (_, pending) in self.pending_pin_zoom.drain() {
+            pending.job.cancel();
+        }
         self.discard_pending_pin_save();
         self.cancel_history_preview();
         self.cancel_history_backdrop();

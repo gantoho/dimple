@@ -6,6 +6,7 @@ mod features;
 mod ui;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -34,7 +35,9 @@ use crate::app::features::history::{
     CopyHistory, HistoryBackdrop, HistoryKey, HistoryPreviewState, HistoryThumbnailEntry,
     ImageFingerprint, PendingHistoryBackdrop, PendingHistoryPreview, PendingHistoryThumbnail,
 };
-use crate::app::features::pin::{PendingPinRequest, PendingPinSave, PinCopyState, PinState};
+use crate::app::features::pin::{
+    PendingPinRequest, PendingPinSave, PendingPinZoom, PinCopyState, PinState,
+};
 use crate::app::features::preferences::SettingsUi;
 use crate::app::features::update::{PreparedUpdate, UpdateOutcome};
 use crate::app::ui::toolbar::argb_to_hsv;
@@ -76,6 +79,7 @@ const MSG_WINDOW_REFINED: u32 = APP_MESSAGE_BASE + 17;
 const MSG_HISTORY_PREVIEW_READY: u32 = APP_MESSAGE_BASE + 18;
 const MSG_HISTORY_THUMBNAIL_READY: u32 = APP_MESSAGE_BASE + 30;
 const MSG_HISTORY_BACKDROP_READY: u32 = APP_MESSAGE_BASE + 31;
+const MSG_PIN_ZOOM_READY: u32 = APP_MESSAGE_BASE + 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -210,6 +214,10 @@ struct App {
     pending_pin_copy: Option<PinCopyState>,
     pending_pin_copy_job: Option<JobHandle>,
     pending_pin_save: Option<PendingPinSave>,
+    /// One zoom frame rendering per pin. A newer request replaces the queued
+    /// target instead of stacking another job, so dragging or wheeling never
+    /// builds an unbounded backlog of full-image rescales.
+    pending_pin_zoom: HashMap<u64, PendingPinZoom>,
     copy_history: CopyHistory,
     _history_window: Option<Window>,
     history_handle: Option<WindowHandle>,
@@ -302,6 +310,7 @@ impl App {
             pending_pin_copy: None,
             pending_pin_copy_job: None,
             pending_pin_save: None,
+            pending_pin_zoom: HashMap::new(),
             copy_history: CopyHistory::default(),
             _history_window: None,
             history_handle: None,

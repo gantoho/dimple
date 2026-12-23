@@ -1,5 +1,6 @@
 //! GPU-backed screenshot overlay surface.
 
+use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -30,8 +31,8 @@ use windows::core::Interface;
 use windows::core::PCWSTR;
 
 use crate::annotations::{
-    AnnotationTarget, DrawScope, create_annotation_brush, create_annotation_stroke,
-    draw_annotations,
+    AnnotationTarget, DrawScope, TextBitmapCache, create_annotation_brush,
+    create_annotation_stroke, draw_annotations,
 };
 use crate::error::{RenderError, RenderResultExt};
 use crate::gpu::{GpuContext, hwnd_value};
@@ -238,6 +239,9 @@ pub struct OverlayRenderer {
     loupe_swatch_brush: ID2D1SolidColorBrush,
     annotation_brush: ID2D1SolidColorBrush,
     annotation_stroke: ID2D1StrokeStyle,
+    /// Text bitmaps reused across repaints of this session (ADR-0043); dropped
+    /// with the renderer, so a device rebuild starts empty.
+    text_bitmaps: RefCell<TextBitmapCache>,
     d2d_factory: ID2D1Factory1,
     hint_format: IDWriteTextFormat,
     loupe_center_format: IDWriteTextFormat,
@@ -338,6 +342,7 @@ impl OverlayRenderer {
             loupe_swatch_brush,
             annotation_brush,
             annotation_stroke,
+            text_bitmaps: RefCell::new(TextBitmapCache::new()),
             d2d_factory: gpu.d2d_factory().clone(),
             hint_format,
             loupe_center_format,
@@ -548,6 +553,7 @@ impl OverlayRenderer {
                             factory: &self.d2d_factory,
                             origin: PointI::new(region.left, region.top),
                             clip: region,
+                            text_bitmaps: Some(&self.text_bitmaps),
                         },
                         annotations,
                         draft,

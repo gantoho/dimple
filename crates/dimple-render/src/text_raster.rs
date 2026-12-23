@@ -220,7 +220,7 @@ fn text_bitmap_dimensions(
     Ok((width, height))
 }
 
-fn normalize_text(text: &str) -> String {
+pub(crate) fn normalize_text(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
