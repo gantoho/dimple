@@ -1,6 +1,6 @@
 # ADR-0020：选区阶段放大镜与 WASD 像素级调整
 
-- **状态**：已接受（WASD/方向键像素调整部分已按用户要求移除，仅保留放大镜/十字线；固定 8× 倍率与固定 20 像素摆放偏移已由 [ADR-0032](0032-configurable-loupe-zoom-and-offset.md) 修订为固定外框/视口内的可调内容倍率、内容偏移与可配置默认倍率）
+- **状态**：已接受（WASD/方向键像素调整部分已按用户要求移除，仅保留放大镜/十字线；固定 8× 倍率与固定 20 像素摆放偏移已由 [ADR-0032](0032-configurable-loupe-zoom-and-offset.md) 修订为固定外框/视口内的可调内容倍率、内容偏移与可配置默认倍率；显示器边界放不下时的摆放回退已由 [ADR-0037](0037-loupe-inside-selection-fallback.md) 修订为完整放入选区内部）
 - **日期**：2026-12-19
 - **决策者**：项目所有者提出，编码代理实施
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[Windows 兼容性](../WINDOWS_COMPATIBILITY.md)

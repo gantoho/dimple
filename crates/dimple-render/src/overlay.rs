@@ -784,11 +784,10 @@ fn selection_to_d2d(selection: RectI) -> D2D_RECT_F {
     }
 }
 
-fn draw_border(context: &ID2D1DeviceContext, selection: RectI, brush: &ID2D1SolidColorBrush) {
+fn selection_border_rects(selection: RectI) -> [RectI; 4] {
     let border_x = BORDER_WIDTH.min(selection.width());
     let border_y = BORDER_WIDTH.min(selection.height());
-
-    let strips = [
+    [
         RectI::new(
             selection.left,
             selection.top,
@@ -813,9 +812,22 @@ fn draw_border(context: &ID2D1DeviceContext, selection: RectI, brush: &ID2D1Soli
             selection.right,
             selection.bottom,
         ),
-    ];
+    ]
+}
 
-    for strip in strips {
+fn selection_interior(selection: RectI) -> RectI {
+    let border_x = BORDER_WIDTH.min(selection.width());
+    let border_y = BORDER_WIDTH.min(selection.height());
+    RectI::new(
+        selection.left + border_x,
+        selection.top + border_y,
+        selection.right - border_x,
+        selection.bottom - border_y,
+    )
+}
+
+fn draw_border(context: &ID2D1DeviceContext, selection: RectI, brush: &ID2D1SolidColorBrush) {
+    for strip in selection_border_rects(selection) {
         if strip.is_empty() {
             continue;
         }
@@ -873,6 +885,30 @@ fn loupe_rects(box_rect: RectI) -> LoupeRects {
     }
 }
 
+/// Area where `candidate` overlaps the selection border (the frame that
+/// `draw_border` paints). A candidate fully outside the selection or fully
+/// inside its interior leaves the border visible and scores zero.
+fn selection_boundary_overlap(candidate: RectI, selection: RectI) -> i64 {
+    let Some(hit) = candidate.intersect(&selection) else {
+        return 0;
+    };
+    let interior = selection_interior(selection);
+    let inner_hit = if interior.is_empty() {
+        0
+    } else {
+        candidate
+            .intersect(&interior)
+            .map(|rect| i64::from(rect.width()) * i64::from(rect.height()))
+            .unwrap_or(0)
+    };
+    i64::from(hit.width()) * i64::from(hit.height()) - inner_hit
+}
+
+fn inside_selection_interior(candidate: RectI, selection: RectI) -> bool {
+    let interior = selection_interior(selection);
+    !interior.is_empty() && candidate.intersect(&interior) == Some(candidate)
+}
+
 /// Computes the magnifier source, destination and box rectangles.
 ///
 /// The magnifier box and its 200×200 content viewport stay fixed. The zoom
@@ -884,10 +920,13 @@ fn loupe_rects(box_rect: RectI) -> LoupeRects {
 /// source is clipped to `canvas` and the destination shifts by the same
 /// amount, keeping the endpoint pixel's true position visible.
 ///
-/// The box is placed on the side of the pixel with the least overlap with the
-/// selection interior and the toolbar, so the magnifier never covers the
-/// preview it exists to serve (e.g. anchors on the top/left edges put the
-/// loupe outside the selection).
+/// Placement considers four corners around the pixel, clamped to the canvas,
+/// plus interior corners when the selection can fully contain the box.
+/// Candidates are ranked by: never covering the selection border, avoiding
+/// the toolbar, preferring a position outside the selection, and finally the
+/// smallest drift from the ideal corner. When screen edges make every
+/// outside position cross the border, the box moves fully inside the
+/// selection instead of hiding the boundary the magnifier exists to align.
 fn loupe_layout(
     cursor: PointI,
     canvas: RectI,
@@ -901,19 +940,16 @@ fn loupe_layout(
     let box_width = loupe_box_width();
     let box_height = loupe_box_height();
     let placement = LOUPE_PLACEMENT_OFFSET;
-    let clamp = |mut left: i32, mut top: i32| {
-        left = left.clamp(canvas.left, (canvas.right - box_width).max(canvas.left));
-        top = top.clamp(canvas.top, (canvas.bottom - box_height).max(canvas.top));
+    let clamp = |bounds: RectI, mut left: i32, mut top: i32| {
+        left = left.clamp(bounds.left, (bounds.right - box_width).max(bounds.left));
+        top = top.clamp(bounds.top, (bounds.bottom - box_height).max(bounds.top));
         RectI::new(left, top, left + box_width, top + box_height)
     };
-    let overlap = |rect: &RectI| {
-        let mut area = 0i64;
-        for avoid in [selection, toolbar].into_iter().flatten() {
-            if let Some(hit) = rect.intersect(&avoid) {
-                area += i64::from(hit.width()) * i64::from(hit.height());
-            }
-        }
-        area
+    let overlap_area = |rect: &RectI, avoid: Option<RectI>| {
+        avoid
+            .and_then(|avoid| rect.intersect(&avoid))
+            .map(|hit| i64::from(hit.width()) * i64::from(hit.height()))
+            .unwrap_or(0)
     };
     let ideals = [
         (cursor.x + placement, cursor.y + placement),
@@ -924,20 +960,36 @@ fn loupe_layout(
             cursor.y - placement - box_height,
         ),
     ];
-    let placed: Vec<(RectI, i64)> = ideals
+    let candidates_for = |bounds: RectI| -> Vec<(RectI, i64)> {
+        ideals
+            .iter()
+            .map(|(left, top)| {
+                let box_rect = clamp(bounds, *left, *top);
+                let drift = i64::from((box_rect.left - *left).abs())
+                    + i64::from((box_rect.top - *top).abs());
+                (box_rect, drift)
+            })
+            .collect()
+    };
+    let mut candidates = candidates_for(canvas);
+    if let Some(selection) = selection {
+        let interior = selection_interior(selection);
+        if interior.width() >= box_width && interior.height() >= box_height {
+            candidates.extend(candidates_for(interior));
+        }
+    }
+    let box_rect = candidates
         .iter()
-        .map(|(left, top)| {
-            let box_rect = clamp(*left, *top);
-            let drift =
-                i64::from((box_rect.left - *left).abs()) + i64::from((box_rect.top - *top).abs());
-            (box_rect, drift)
+        .min_by_key(|(rect, drift)| {
+            let boundary =
+                selection.map_or(0, |selection| selection_boundary_overlap(*rect, selection));
+            let toolbar_overlap = overlap_area(rect, toolbar);
+            let inside =
+                selection.is_some_and(|selection| inside_selection_interior(*rect, selection));
+            (boundary, toolbar_overlap, inside, *drift)
         })
-        .collect();
-    let box_rect = placed
-        .iter()
-        .min_by_key(|(rect, drift)| (overlap(rect), *drift))
         .map(|(rect, _)| *rect)
-        .unwrap_or_else(|| clamp(cursor.x + placement, cursor.y + placement));
+        .unwrap_or_else(|| clamp(canvas, cursor.x + placement, cursor.y + placement));
 
     let rects = loupe_rects(box_rect);
     let span = loupe_sample_span(zoom);
@@ -1508,6 +1560,40 @@ mod tests {
                 "loupe at {cursor:?} overlaps the selection: {:?}",
                 rects.box_rect
             );
+        }
+    }
+
+    #[test]
+    fn loupe_falls_back_inside_selection_when_edges_leave_no_outside_room() {
+        let canvas = RectI::new(0, 0, 1920, 1080);
+        let zero = PointI::new(0, 0);
+        let cases = [
+            (RectI::new(0, 0, 700, 600), PointI::new(0, 0)),
+            (RectI::new(0, 600, 1920, 1080), PointI::new(1919, 1079)),
+            (RectI::new(1220, 0, 1920, 600), PointI::new(1919, 0)),
+        ];
+
+        for (selection, cursor) in cases {
+            let (_, _, rects) = loupe_layout(
+                cursor,
+                canvas,
+                Some(selection),
+                None,
+                LOUPE_DEFAULT_ZOOM,
+                zero,
+            );
+            assert!(
+                inside_selection_interior(rects.box_rect, selection),
+                "loupe at {cursor:?} did not move inside selection {selection:?}: {:?}",
+                rects.box_rect
+            );
+            for strip in selection_border_rects(selection) {
+                assert!(
+                    rects.box_rect.intersect(&strip).is_none(),
+                    "loupe at {cursor:?} covers selection border {strip:?}: {:?}",
+                    rects.box_rect
+                );
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 # ADR-0032：运行时放大镜内容倍率/内容偏移调整与默认倍率设置
 
-- **状态**：已接受
+- **状态**：已接受（摆放回退规则已由 [ADR-0037](0037-loupe-inside-selection-fallback.md) 修订：选区外放不下时完整放入选区内部并避开边框）
 - **日期**：2026-12-23
 - **决策者**：项目所有者提出，编码代理实施
 - **关联文档**：[ADR-0020](0020-loupe-and-pixel-nudge.md)、[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[Windows 兼容性](../WINDOWS_COMPATIBILITY.md)
