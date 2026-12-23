@@ -11,8 +11,8 @@ use dimple_win::app_ui::{
     HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
     MAIN_CLIENT_WIDTH_DIP, MainAction, MainControl, MainTab, MainWindowSurface, SettingsControl,
     SettingsWindowSurface, WindowAction, header_actions_layout, hotkey_layout, main_layout,
-    render_hotkey_window, render_main_window, render_settings_window, settings_layout,
-    tab_bar_layout,
+    render_hotkey_window, render_main_window, render_settings_window, scroll_shortcut_rows,
+    settings_layout, tab_bar_layout,
 };
 use dimple_win::client::present_window_frame;
 use dimple_win::hotkey::HotkeyBinding;
@@ -401,6 +401,38 @@ impl App {
                     }
                 }
             }
+            WindowEventKind::MouseWheel { delta, .. } => {
+                if self.active_tab == MainTab::Hotkey {
+                    let layout = self
+                        .main_handle
+                        .and_then(|handle| {
+                            let size = handle.client_size().ok()?;
+                            Some(hotkey_layout(size.width, size.height, handle.dpi()))
+                        })
+                        .unwrap_or_else(|| {
+                            hotkey_layout(
+                                MAIN_CLIENT_WIDTH_DIP as u32,
+                                MAIN_CLIENT_HEIGHT_DIP as u32,
+                                96,
+                            )
+                        });
+                    let mut changed = false;
+                    if let Some(settings) = self.settings.as_mut() {
+                        let next = scroll_shortcut_rows(
+                            settings.shortcut_scroll,
+                            delta,
+                            layout.shortcut_max_scroll(),
+                        );
+                        if next != settings.shortcut_scroll {
+                            settings.shortcut_scroll = next;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.invalidate_main();
+                    }
+                }
+            }
             WindowEventKind::KeyDown {
                 virtual_key,
                 modifiers,
@@ -730,6 +762,7 @@ impl App {
                     hovered: hotkey_control_of(self.main_hovered),
                     pressed: hotkey_control_of(self.main_pressed),
                     focused: hotkey_control_of(self.main_focused),
+                    shortcut_scroll: settings.shortcut_scroll,
                 };
                 render_hotkey_window(&surface)
             }

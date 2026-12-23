@@ -28,6 +28,7 @@ use windows::core::PCWSTR;
 
 use crate::error::{WinError, WinResultExt};
 use crate::gdi::{MemoryDc, OwnedBitmap, ScreenDc, SelectedBitmapGuard};
+use crate::shortcuts;
 use crate::theme::Theme;
 use crate::util::wide_string;
 
@@ -73,6 +74,11 @@ const CARD_PADDING_DIP: i32 = 20;
 const CARD_CONTROL_INSET_DIP: i32 = 16;
 const CARD_LABEL_GAP_DIP: i32 = 16;
 const STATUS_HEIGHT_DIP: i32 = 52;
+const SHORTCUT_CARD_TITLE_DIP: i32 = 18;
+const SHORTCUT_CARD_PADDING_DIP: i32 = 6;
+const SHORTCUT_CARD_SIDE_PADDING_DIP: i32 = 12;
+const SHORTCUT_ROW_HEIGHT_DIP: i32 = 15;
+const SHORTCUT_WHEEL_ROWS_PER_NOTCH: i32 = 2;
 /// Page side margin (single source for every page).
 const CONTENT_MARGIN_DIP: i32 = 16;
 /// Vertical gap between stacked blocks (cards, status, header).
@@ -437,6 +443,9 @@ pub struct HotkeyLayout {
     pub save: RectI,
     hotkey_card: RectI,
     status_card: RectI,
+    shortcuts_card: RectI,
+    shortcuts_viewport: RectI,
+    shortcut_row_height: i32,
 }
 
 impl HotkeyLayout {
@@ -454,6 +463,32 @@ impl HotkeyLayout {
         HotkeyControl::TAB_ORDER
             .into_iter()
             .find(|control| self.rect(*control).contains_point(point))
+    }
+
+    pub fn shortcut_visible_rows(&self) -> usize {
+        if self.shortcut_row_height <= 0 {
+            return 0;
+        }
+        (self.shortcuts_viewport.height().max(0) / self.shortcut_row_height) as usize
+    }
+
+    pub fn shortcut_max_scroll(&self) -> usize {
+        shortcuts::fixed_shortcut_row_count().saturating_sub(self.shortcut_visible_rows())
+    }
+}
+
+/// Scrolls the shortcut reference by whole wheel notches, clamped to the list.
+/// Positive wheel deltas move toward the first rows.
+pub fn scroll_shortcut_rows(current: usize, wheel_delta: i32, max_scroll: usize) -> usize {
+    let notches = wheel_delta / 120;
+    if notches == 0 {
+        return current.min(max_scroll);
+    }
+    let rows = notches.saturating_mul(SHORTCUT_WHEEL_ROWS_PER_NOTCH);
+    if rows > 0 {
+        current.saturating_sub(rows as usize)
+    } else {
+        current.saturating_add((-rows) as usize).min(max_scroll)
     }
 }
 
@@ -481,6 +516,7 @@ pub struct HotkeyWindowSurface<'a> {
     pub hovered: Option<HotkeyControl>,
     pub pressed: Option<HotkeyControl>,
     pub focused: Option<HotkeyControl>,
+    pub shortcut_scroll: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1000,6 +1036,25 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
         right,
         status_top + dip_px(STATUS_HEIGHT_DIP, dpi),
     );
+    let shortcuts_top = status_card.bottom + dip_px(CARD_GAP_DIP, dpi);
+    let shortcuts_bottom = (footer_top - dip_px(CARD_GAP_DIP, dpi)).max(shortcuts_top);
+    let shortcuts_card = RectI::new(left, shortcuts_top, right, shortcuts_bottom);
+    let shortcuts_padding = dip_px(SHORTCUT_CARD_SIDE_PADDING_DIP, dpi);
+    let shortcuts_left = shortcuts_card.left + shortcuts_padding;
+    let shortcuts_right = (shortcuts_card.right - shortcuts_padding).max(shortcuts_left);
+    let shortcuts_viewport_top = (shortcuts_card.top
+        + dip_px(SHORTCUT_CARD_PADDING_DIP + SHORTCUT_CARD_TITLE_DIP + 2, dpi))
+    .min(shortcuts_card.bottom);
+    let shortcuts_viewport_bottom = (shortcuts_card.bottom
+        - dip_px(SHORTCUT_CARD_PADDING_DIP, dpi))
+    .max(shortcuts_viewport_top);
+    let shortcuts_viewport = RectI::new(
+        shortcuts_left,
+        shortcuts_viewport_top,
+        shortcuts_right,
+        shortcuts_viewport_bottom,
+    );
+    let shortcut_row_height = dip_px(SHORTCUT_ROW_HEIGHT_DIP, dpi).max(1);
     let (cancel, save) = footer_rects(right, footer_top, dpi);
     HotkeyLayout {
         hotkey,
@@ -1012,6 +1067,9 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
         save,
         hotkey_card,
         status_card,
+        shortcuts_card,
+        shortcuts_viewport,
+        shortcut_row_height,
     }
 }
 
@@ -1316,6 +1374,7 @@ struct Fonts {
     status: OwnedFont,
     caption: OwnedFont,
     row_value: OwnedFont,
+    shortcut: OwnedFont,
 }
 
 impl Fonts {
@@ -1327,6 +1386,7 @@ impl Fonts {
             status: create_font(12.0, FW_NORMAL, unit)?,
             caption: create_font(10.5, FW_SEMIBOLD, unit)?,
             row_value: create_font(16.0, FW_SEMIBOLD, unit)?,
+            shortcut: create_font(11.0, FW_NORMAL, unit)?,
         })
     }
 }
@@ -2586,6 +2646,153 @@ fn draw_status_card(
     )
 }
 
+fn draw_shortcut_reference_card(
+    dc: HDC,
+    layout: &HotkeyLayout,
+    unit: f32,
+    dpi: u32,
+    fonts: &Fonts,
+    scroll: usize,
+) -> Result<(), WinError> {
+    draw_card(
+        dc,
+        layout.shortcuts_card,
+        12.0,
+        unit,
+        col!(card_bg),
+        col!(card_border),
+    )?;
+    if layout.shortcuts_card.is_empty() {
+        return Ok(());
+    }
+    let padding = dip_px(SHORTCUT_CARD_SIDE_PADDING_DIP, dpi);
+    let content_left = layout.shortcuts_card.left + padding;
+    let content_right = (layout.shortcuts_card.right - padding).max(content_left);
+    let title_top = layout.shortcuts_card.top + dip_px(SHORTCUT_CARD_PADDING_DIP, dpi);
+    let title_bottom =
+        (title_top + dip_px(SHORTCUT_CARD_TITLE_DIP, dpi)).min(layout.shortcuts_card.bottom);
+    draw_text_px(
+        dc,
+        "快捷键一览",
+        RectI::new(content_left, title_top, content_right, title_bottom),
+        &fonts.label,
+        col!(text_primary),
+        single_left_vcenter_ellipsis(),
+    )?;
+    let viewport = layout.shortcuts_viewport;
+    if viewport.is_empty() {
+        return Ok(());
+    }
+    let visible_rows = layout.shortcut_visible_rows();
+    if visible_rows == 0 {
+        return Ok(());
+    }
+    let max_scroll = layout.shortcut_max_scroll();
+    let scroll = scroll.min(max_scroll);
+    let scrollbar_width = dip_px(3, dpi);
+    let scrollbar_gap = dip_px(4, dpi);
+    let show_scrollbar = max_scroll > 0;
+    let row_content_right = if show_scrollbar {
+        (viewport.right - scrollbar_width - scrollbar_gap).max(viewport.left)
+    } else {
+        viewport.right
+    };
+    if show_scrollbar {
+        draw_text_px(
+            dc,
+            "滚轮浏览",
+            RectI::new(content_left, title_top, row_content_right, title_bottom),
+            &fonts.caption,
+            col!(text_secondary),
+            single_right_vcenter_ellipsis(),
+        )?;
+    }
+    let content_width = row_content_right.saturating_sub(viewport.left);
+    let action_width = content_width * 44 / 100;
+    let action_right = viewport.left + action_width;
+    let keys_left = (action_right + dip_px(6, dpi)).min(row_content_right);
+    let total_rows = shortcuts::fixed_shortcut_row_count();
+    let start = scroll.min(total_rows);
+    let end = (start + visible_rows).min(total_rows);
+    let row_height = layout.shortcut_row_height;
+    let mut row_index = 0usize;
+    for group in shortcuts::FIXED_SHORTCUT_GROUPS {
+        let header_index = row_index;
+        if header_index >= start && header_index < end {
+            let top = viewport.top + (header_index - start) as i32 * row_height;
+            draw_text_px(
+                dc,
+                group.title,
+                RectI::new(viewport.left, top, row_content_right, top + row_height),
+                &fonts.caption,
+                col!(accent_text),
+                single_left_vcenter_ellipsis(),
+            )?;
+        }
+        row_index += 1;
+        for item in group.items {
+            let item_index = row_index;
+            if item_index >= start && item_index < end {
+                let top = viewport.top + (item_index - start) as i32 * row_height;
+                draw_text_px(
+                    dc,
+                    item.action,
+                    RectI::new(viewport.left, top, action_right, top + row_height),
+                    &fonts.shortcut,
+                    col!(text_primary),
+                    single_left_vcenter_ellipsis(),
+                )?;
+                draw_text_px(
+                    dc,
+                    item.keys,
+                    RectI::new(keys_left, top, row_content_right, top + row_height),
+                    &fonts.shortcut,
+                    col!(text_secondary),
+                    single_right_vcenter_ellipsis(),
+                )?;
+            }
+            row_index += 1;
+        }
+    }
+    if show_scrollbar {
+        let track = RectI::new(
+            viewport.right - scrollbar_width,
+            viewport.top,
+            viewport.right,
+            viewport.bottom,
+        );
+        let radius = ss(scrollbar_width) as f32 * 0.5;
+        fill_round_rect_ss(
+            dc,
+            ss(track.left),
+            ss(track.top),
+            ss(track.right),
+            ss(track.bottom),
+            radius,
+            col!(divider),
+        )?;
+        let track_height = track.height();
+        let thumb_min = dip_px(24, dpi).min(track_height);
+        let thumb_height =
+            (((track_height as i64 * visible_rows as i64) / total_rows.max(1) as i64) as i32)
+                .max(thumb_min)
+                .min(track_height);
+        let travel = track_height - thumb_height;
+        let thumb_top =
+            track.top + ((travel as i64 * scroll as i64) / max_scroll.max(1) as i64) as i32;
+        fill_round_rect_ss(
+            dc,
+            ss(track.left),
+            ss(thumb_top),
+            ss(track.right),
+            ss(thumb_top + thumb_height),
+            radius,
+            col!(checkbox_border),
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_footer(
     dc: HDC,
@@ -2983,6 +3190,7 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
         surface.status,
         surface.status_tone,
     )?;
+    draw_shortcut_reference_card(dc, &layout, unit, dpi, &fonts, surface.shortcut_scroll)?;
 
     let cancel_hovered = surface.hovered == Some(HotkeyControl::Cancel);
     let cancel_pressed = surface.pressed == Some(HotkeyControl::Cancel) && cancel_hovered;
@@ -4143,6 +4351,20 @@ mod tests {
         assert_eq!(layout.save.bottom, MAIN_CLIENT_HEIGHT_DIP - 12);
         assert_eq!(layout.status_card.top, 214);
         assert_eq!(layout.status_card.bottom, 266);
+        assert_eq!(layout.shortcuts_card.left, 16);
+        assert_eq!(layout.shortcuts_card.right, MAIN_CLIENT_WIDTH_DIP - 16);
+        assert_eq!(layout.shortcuts_card.top, 274);
+        assert_eq!(layout.shortcuts_card.bottom, 386);
+        assert_eq!(
+            layout.shortcuts_viewport,
+            RectI::new(28, 300, MAIN_CLIENT_WIDTH_DIP - 28, 380)
+        );
+        assert_eq!(layout.shortcut_row_height, 15);
+        assert_eq!(layout.shortcut_visible_rows(), 5);
+        assert_eq!(
+            layout.shortcut_max_scroll(),
+            crate::shortcuts::fixed_shortcut_row_count() - 5
+        );
         assert!(layout.hotkey.left > layout.hotkey_card.left);
         assert!(layout.hotkey.right < layout.hotkey_card.right);
         assert!(layout.status_card.top > layout.hotkey_card.bottom);
@@ -4401,6 +4623,21 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_wheel_scrolls_by_two_rows_and_clamps() {
+        let max = 24;
+        assert_eq!(scroll_shortcut_rows(0, -120, max), 2);
+        assert_eq!(scroll_shortcut_rows(0, -240, max), 4);
+        assert_eq!(scroll_shortcut_rows(4, 120, max), 2);
+        assert_eq!(scroll_shortcut_rows(0, 120, max), 0);
+        assert_eq!(scroll_shortcut_rows(23, -120, max), 24);
+        assert_eq!(scroll_shortcut_rows(24, -240, max), 24);
+        assert_eq!(scroll_shortcut_rows(10, 60, max), 10);
+        assert_eq!(scroll_shortcut_rows(30, 0, max), 24);
+        assert_eq!(scroll_shortcut_rows(2, -120, 1), 1);
+        assert_eq!(scroll_shortcut_rows(2, 120, 0), 0);
+    }
+
+    #[test]
     fn renders_opaque_main_hotkey_and_settings_frames() {
         let main = render_main_window(&sample_main_surface()).expect("render main");
         assert_eq!(
@@ -4436,6 +4673,7 @@ mod tests {
             hovered: Some(HotkeyControl::Hotkey),
             pressed: Some(HotkeyControl::Hotkey),
             focused: Some(HotkeyControl::Hotkey),
+            shortcut_scroll: 0,
         };
         let hotkey = render_hotkey_window(&hotkey_surface).expect("render hotkey");
         assert_eq!(
@@ -4453,6 +4691,13 @@ mod tests {
             )
             .save,
         );
+        let mut scrolled_surface = hotkey_surface;
+        scrolled_surface.shortcut_scroll = 24;
+        let scrolled = render_hotkey_window(&scrolled_surface).expect("render scrolled hotkey");
+        assert_ne!(hotkey.data(), scrolled.data());
+        scrolled_surface.shortcut_scroll = usize::MAX;
+        let clamped = render_hotkey_window(&scrolled_surface).expect("render clamped hotkey");
+        assert_eq!(scrolled.data(), clamped.data());
 
         let settings_surface = SettingsWindowSurface {
             width: SETTINGS_CLIENT_WIDTH_DIP as u32,

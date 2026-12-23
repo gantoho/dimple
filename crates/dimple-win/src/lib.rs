@@ -17,6 +17,7 @@ pub mod monitor;
 pub mod os;
 pub mod paths;
 pub mod pin;
+pub mod shortcuts;
 pub mod single_instance;
 pub mod text_input;
 pub mod theme;

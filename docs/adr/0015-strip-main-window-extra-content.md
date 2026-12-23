@@ -1,6 +1,6 @@
 # ADR-0015：主窗口极致精简
 
-- **状态**：已接受（客户区宽度与首页/快捷键页卡片内容排布由 [ADR-0016](0016-narrow-main-window-and-center-card-content.md) 修订：宽度由 `760` 收窄为 `520` DIP，标题与按钮/键帽改为居中成组排列；卡片排布与客户区高度进一步由 [ADR-0017](0017-compact-row-card-layout.md) 修订为左右行式紧凑布局与 `520 × 280` DIP；双热键布局与高度由 [ADR-0018](0018-main-window-dark-theme-and-dual-hotkey-layout.md) 修订为 `520 × 300` DIP）
+- **状态**：已接受（客户区宽度与首页/快捷键页卡片内容排布由 [ADR-0016](0016-narrow-main-window-and-center-card-content.md) 修订：宽度由 `760` 收窄为 `520` DIP，标题与按钮/键帽改为居中成组排列；卡片排布与客户区高度进一步由 [ADR-0017](0017-compact-row-card-layout.md) 修订为左右行式紧凑布局与 `520 × 280` DIP；双热键布局与高度由 [ADR-0018](0018-main-window-dark-theme-and-dual-hotkey-layout.md) 修订为 `520 × 300` DIP；快捷键页新增只读快捷键参考卡片由 [ADR-0039](0039-tray-menu-order-and-shortcut-reference.md) 部分修订，不恢复页面标题、引导或说明段落）
 - **日期**：2026-12-19
 - **决策者**：项目所有者提出，编码代理实施
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[ADR-0009](0009-merged-settings-view-in-main-window.md)、[ADR-0010](0010-global-tabs-home-hotkey-settings.md)、[ADR-0011](0011-window-actions-in-global-header.md)、[ADR-0012](0012-app-logo-resource-and-header-cleanup.md)、[ADR-0013](0013-compact-main-window-layout.md)、[ADR-0014](0014-minimal-main-window-visual.md)

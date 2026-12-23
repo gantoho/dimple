@@ -10,14 +10,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow, HICON, HMENU,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, IsWindow, LoadIconW, MF_SEPARATOR, MF_STRING,
-    PostMessageW, RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetForegroundWindow, SetWindowPos, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WM_CONTEXTMENU, WM_NULL,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, IsWindow, LoadIconW, MF_DISABLED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterWindowMessageW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CONTEXTMENU, WM_NULL,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::error::{WinError, WinResultExt};
+use crate::shortcuts;
 use crate::window::WindowHandle;
 
 /// The application-defined message the tray icon posts to its owner window.
@@ -115,6 +116,193 @@ const MENU_SETTINGS: u32 = 104;
 const MENU_PIN_CLIPBOARD: u32 = 105;
 const MENU_HISTORY: u32 = 106;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuEntry {
+    Command {
+        label: String,
+        choice: TrayMenuChoice,
+    },
+    Info {
+        label: String,
+    },
+    Separator,
+    Submenu {
+        label: String,
+        children: Vec<MenuEntry>,
+    },
+}
+
+fn menu_id(choice: TrayMenuChoice) -> u32 {
+    match choice {
+        TrayMenuChoice::ShowWindow => MENU_SHOW,
+        TrayMenuChoice::Capture => MENU_CAPTURE,
+        TrayMenuChoice::PinClipboard => MENU_PIN_CLIPBOARD,
+        TrayMenuChoice::History => MENU_HISTORY,
+        TrayMenuChoice::Settings => MENU_SETTINGS,
+        TrayMenuChoice::Exit => MENU_EXIT,
+    }
+}
+
+fn choice_from_id(id: u32) -> Option<TrayMenuChoice> {
+    match id {
+        MENU_SHOW => Some(TrayMenuChoice::ShowWindow),
+        MENU_CAPTURE => Some(TrayMenuChoice::Capture),
+        MENU_PIN_CLIPBOARD => Some(TrayMenuChoice::PinClipboard),
+        MENU_HISTORY => Some(TrayMenuChoice::History),
+        MENU_SETTINGS => Some(TrayMenuChoice::Settings),
+        MENU_EXIT => Some(TrayMenuChoice::Exit),
+        _ => None,
+    }
+}
+
+fn hotkey_suffix(hotkey: Option<&str>) -> Option<&str> {
+    hotkey.filter(|text| !text.is_empty())
+}
+
+fn menu_entries(
+    capture_hotkey: &str,
+    pin_hotkey: Option<&str>,
+    history_hotkey: Option<&str>,
+) -> Vec<MenuEntry> {
+    let pin = hotkey_suffix(pin_hotkey);
+    let history = hotkey_suffix(history_hotkey);
+    let pin_label = match pin {
+        Some(hotkey) => format!("将剪贴板内容贴图\t{hotkey}"),
+        None => "将剪贴板内容贴图".to_owned(),
+    };
+    let history_label = match history {
+        Some(hotkey) => format!("复制历史\t{hotkey}"),
+        None => "复制历史".to_owned(),
+    };
+    let mut shortcut_entries = vec![
+        MenuEntry::Info {
+            label: "全局热键".to_owned(),
+        },
+        MenuEntry::Info {
+            label: format!("开始截图\t{capture_hotkey}"),
+        },
+        MenuEntry::Info {
+            label: format!("将剪贴板内容贴图\t{}", pin.unwrap_or("未设置")),
+        },
+        MenuEntry::Info {
+            label: format!("复制历史\t{}", history.unwrap_or("未设置")),
+        },
+    ];
+    for group in shortcuts::FIXED_SHORTCUT_GROUPS {
+        shortcut_entries.push(MenuEntry::Info {
+            label: group.title.to_owned(),
+        });
+        for item in group.items {
+            shortcut_entries.push(MenuEntry::Info {
+                label: format!("{}\t{}", item.action, item.keys),
+            });
+        }
+    }
+    vec![
+        MenuEntry::Command {
+            label: "显示主窗口".to_owned(),
+            choice: TrayMenuChoice::ShowWindow,
+        },
+        MenuEntry::Command {
+            label: format!("截图\t{capture_hotkey}"),
+            choice: TrayMenuChoice::Capture,
+        },
+        MenuEntry::Command {
+            label: pin_label,
+            choice: TrayMenuChoice::PinClipboard,
+        },
+        MenuEntry::Command {
+            label: history_label,
+            choice: TrayMenuChoice::History,
+        },
+        MenuEntry::Command {
+            label: "设置…".to_owned(),
+            choice: TrayMenuChoice::Settings,
+        },
+        MenuEntry::Separator,
+        MenuEntry::Submenu {
+            label: "快捷键一览".to_owned(),
+            children: shortcut_entries,
+        },
+        MenuEntry::Separator,
+        MenuEntry::Command {
+            label: "退出".to_owned(),
+            choice: TrayMenuChoice::Exit,
+        },
+    ]
+}
+
+fn utf16_label(label: &str) -> Vec<u16> {
+    label.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn append_menu_entries(menu: HMENU, entries: &[MenuEntry]) -> Result<(), WinError> {
+    for entry in entries {
+        match entry {
+            MenuEntry::Command { label, choice } => {
+                let text = utf16_label(label);
+                // SAFETY: `text` is a live NUL-terminated UTF-16 string and
+                // `menu` is valid for the duration of the call.
+                unsafe {
+                    AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        menu_id(*choice) as usize,
+                        PCWSTR(text.as_ptr()),
+                    )
+                }
+                .context("AppendMenuW(command)")?;
+            }
+            MenuEntry::Info { label } => {
+                let text = utf16_label(label);
+                // SAFETY: Same lifetime argument as above.
+                unsafe {
+                    AppendMenuW(
+                        menu,
+                        MF_STRING | MF_DISABLED | MF_GRAYED,
+                        0,
+                        PCWSTR(text.as_ptr()),
+                    )
+                }
+                .context("AppendMenuW(shortcut info)")?;
+            }
+            MenuEntry::Separator => {
+                // SAFETY: The separator ignores the label argument.
+                unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, w!("")) }
+                    .context("AppendMenuW(separator)")?;
+            }
+            MenuEntry::Submenu { label, children } => {
+                // SAFETY: The submenu is created and destroyed by this
+                // function (either explicitly on error or with its parent).
+                let submenu: HMENU =
+                    unsafe { CreatePopupMenu() }.context("CreatePopupMenu(submenu)")?;
+                if let Err(error) = append_menu_entries(submenu, children) {
+                    // SAFETY: The submenu is still owned by this function.
+                    unsafe {
+                        let _ = DestroyMenu(submenu);
+                    }
+                    return Err(error);
+                }
+                let text = utf16_label(label);
+                // SAFETY: `text` is live for the call; `submenu` is attached
+                // to the parent and freed when the parent is destroyed.
+                let result = unsafe {
+                    AppendMenuW(menu, MF_POPUP, submenu.0 as usize, PCWSTR(text.as_ptr()))
+                }
+                .context("AppendMenuW(submenu)");
+                if let Err(error) = result {
+                    // SAFETY: The submenu was not attached to the parent.
+                    unsafe {
+                        let _ = DestroyMenu(submenu);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Displays the tray context menu and returns the chosen action.
 ///
 /// `owner` must be a visible top-level window of this thread; a hidden window
@@ -131,67 +319,9 @@ pub fn show_menu(
 ) -> Result<Option<TrayMenuChoice>, WinError> {
     // SAFETY: The popup menu is created and destroyed by this function.
     let menu: HMENU = unsafe { CreatePopupMenu() }.context("CreatePopupMenu")?;
-    let capture_label: Vec<u16> = format!("截图\t{capture_hotkey}")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let pin_label: Vec<u16> = match pin_hotkey.filter(|text| !text.is_empty()) {
-        Some(hotkey) => format!("将剪贴板内容贴图	{hotkey}"),
-        None => "将剪贴板内容贴图".to_owned(),
-    }
-    .encode_utf16()
-    .chain(std::iter::once(0))
-    .collect();
-    let history_label: Vec<u16> = match history_hotkey.filter(|text| !text.is_empty()) {
-        Some(hotkey) => format!("复制历史	{hotkey}"),
-        None => "复制历史".to_owned(),
-    }
-    .encode_utf16()
-    .chain(std::iter::once(0))
-    .collect();
+    let entries = menu_entries(capture_hotkey, pin_hotkey, history_hotkey);
     let result = (|| -> Result<Option<TrayMenuChoice>, WinError> {
-        // SAFETY: Each label is a live NUL-terminated UTF-16 string and the
-        // menu handle is valid for the duration of this closure.
-        unsafe {
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                MENU_CAPTURE as usize,
-                PCWSTR(capture_label.as_ptr()),
-            )
-        }
-        .context("AppendMenuW(capture)")?;
-        // SAFETY: Same lifetime argument as above.
-        unsafe { AppendMenuW(menu, MF_STRING, MENU_SHOW as usize, w!("显示主窗口")) }
-            .context("AppendMenuW(show)")?;
-        // SAFETY: Same lifetime argument as above.
-        unsafe {
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                MENU_PIN_CLIPBOARD as usize,
-                PCWSTR(pin_label.as_ptr()),
-            )
-        }
-        .context("AppendMenuW(pin clipboard)")?;
-        // SAFETY: Same lifetime argument as above.
-        unsafe {
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                MENU_HISTORY as usize,
-                PCWSTR(history_label.as_ptr()),
-            )
-        }
-        .context("AppendMenuW(history)")?;
-        // SAFETY: Same lifetime argument as above.
-        unsafe { AppendMenuW(menu, MF_STRING, MENU_SETTINGS as usize, w!("设置…")) }
-            .context("AppendMenuW(settings)")?;
-        // SAFETY: The separator ignores the label argument.
-        unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, w!("")) }.context("AppendMenuW(separator)")?;
-        // SAFETY: Same lifetime argument as above.
-        unsafe { AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("退出")) }
-            .context("AppendMenuW(exit)")?;
+        append_menu_entries(menu, &entries)?;
 
         let point = match anchor {
             Some((x, y)) => POINT { x, y },
@@ -266,16 +396,7 @@ pub fn show_menu(
                 }
             }
         }
-        let id = selected.0 as u32;
-        Ok(match id {
-            MENU_SHOW => Some(TrayMenuChoice::ShowWindow),
-            MENU_CAPTURE => Some(TrayMenuChoice::Capture),
-            MENU_PIN_CLIPBOARD => Some(TrayMenuChoice::PinClipboard),
-            MENU_HISTORY => Some(TrayMenuChoice::History),
-            MENU_SETTINGS => Some(TrayMenuChoice::Settings),
-            MENU_EXIT => Some(TrayMenuChoice::Exit),
-            _ => None,
-        })
+        Ok(choice_from_id(selected.0 as u32))
     })();
 
     // SAFETY: The menu is owned by this function and is no longer displayed.
@@ -476,6 +597,132 @@ mod tests {
         assert!(is_routine_notification(event(NIN_POPUPCLOSE)));
         assert!(!is_routine_notification(event(NIN_SELECT)));
         assert!(!is_routine_notification(event(WM_CONTEXTMENU)));
+    }
+
+    #[test]
+    fn menu_orders_show_window_first_and_lists_every_shortcut() {
+        let entries = menu_entries("Alt+D", Some("Alt+P"), None);
+        assert_eq!(
+            entries,
+            vec![
+                MenuEntry::Command {
+                    label: "显示主窗口".to_owned(),
+                    choice: TrayMenuChoice::ShowWindow,
+                },
+                MenuEntry::Command {
+                    label: "截图\tAlt+D".to_owned(),
+                    choice: TrayMenuChoice::Capture,
+                },
+                MenuEntry::Command {
+                    label: "将剪贴板内容贴图\tAlt+P".to_owned(),
+                    choice: TrayMenuChoice::PinClipboard,
+                },
+                MenuEntry::Command {
+                    label: "复制历史".to_owned(),
+                    choice: TrayMenuChoice::History,
+                },
+                MenuEntry::Command {
+                    label: "设置…".to_owned(),
+                    choice: TrayMenuChoice::Settings,
+                },
+                MenuEntry::Separator,
+                MenuEntry::Submenu {
+                    label: "快捷键一览".to_owned(),
+                    children: shortcut_info_entries("Alt+D", Some("Alt+P"), None),
+                },
+                MenuEntry::Separator,
+                MenuEntry::Command {
+                    label: "退出".to_owned(),
+                    choice: TrayMenuChoice::Exit,
+                },
+            ]
+        );
+        let MenuEntry::Submenu { children, .. } = &entries[6] else {
+            unreachable!("shortcut submenu");
+        };
+        assert!(
+            children
+                .iter()
+                .all(|entry| matches!(entry, MenuEntry::Info { .. }))
+        );
+        assert_eq!(
+            children.len(),
+            4 + shortcuts::FIXED_SHORTCUT_GROUPS
+                .iter()
+                .map(|group| 1 + group.items.len())
+                .sum::<usize>()
+        );
+        assert_eq!(
+            children.first(),
+            Some(&MenuEntry::Info {
+                label: "全局热键".to_owned(),
+            })
+        );
+        assert_eq!(
+            children.last(),
+            Some(&MenuEntry::Info {
+                label: format!(
+                    "{}\t{}",
+                    shortcuts::FIXED_SHORTCUT_GROUPS
+                        .last()
+                        .expect("last group")
+                        .items
+                        .last()
+                        .expect("last item")
+                        .action,
+                    shortcuts::FIXED_SHORTCUT_GROUPS
+                        .last()
+                        .expect("last group")
+                        .items
+                        .last()
+                        .expect("last item")
+                        .keys
+                ),
+            })
+        );
+        assert!(choice_from_id(0).is_none());
+        for choice in [
+            TrayMenuChoice::ShowWindow,
+            TrayMenuChoice::Capture,
+            TrayMenuChoice::PinClipboard,
+            TrayMenuChoice::History,
+            TrayMenuChoice::Settings,
+            TrayMenuChoice::Exit,
+        ] {
+            assert_eq!(choice_from_id(menu_id(choice)), Some(choice));
+        }
+    }
+
+    fn shortcut_info_entries(
+        capture_hotkey: &str,
+        pin_hotkey: Option<&str>,
+        history_hotkey: Option<&str>,
+    ) -> Vec<MenuEntry> {
+        let mut entries = vec![
+            MenuEntry::Info {
+                label: "全局热键".to_owned(),
+            },
+            MenuEntry::Info {
+                label: format!("开始截图\t{capture_hotkey}"),
+            },
+            MenuEntry::Info {
+                label: format!("将剪贴板内容贴图\t{}", pin_hotkey.unwrap_or("未设置")),
+            },
+            MenuEntry::Info {
+                label: format!("复制历史\t{}", history_hotkey.unwrap_or("未设置")),
+            },
+        ];
+        for group in shortcuts::FIXED_SHORTCUT_GROUPS {
+            entries.push(MenuEntry::Info {
+                label: group.title.to_owned(),
+            });
+            for item in group.items {
+                entries.push(MenuEntry::Info {
+                    label: format!("{}\t{}", item.action, item.keys),
+                });
+            }
+        }
+        entries
     }
 
     #[test]
