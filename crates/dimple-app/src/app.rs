@@ -1,7 +1,7 @@
 //! Interactive M1/M2 shell: media window, tray, hotkey, capture and copy.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -159,6 +159,10 @@ const PIN_MAX_DIMENSION: u32 = 16_384;
 const PIN_MAX_PIXEL_COUNT: i64 = 40_000_000;
 const PIN_MAX_COUNT: usize = 64;
 const PIN_MAX_TOTAL_SOURCE_BYTES: usize = 256 * 1024 * 1024;
+/// Compressed copy/pin history budget (ADR-0031): newest entries win and old
+/// ones are evicted, keeping idle retention bounded without decoded bitmaps.
+const COPY_HISTORY_MAX_ENTRIES: usize = 16;
+const COPY_HISTORY_MAX_BYTES: usize = 12 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -465,9 +469,117 @@ type CaptureResult = Result<CapturePayload, String>;
 struct CopyPayload {
     dib: Vec<u8>,
     png: Vec<u8>,
+    fingerprint: ImageFingerprint,
 }
 
 type CopyResult = Result<CopyPayload, String>;
+
+/// Content identity used by the copy history to deduplicate entries and skip
+/// images that are currently pinned (ADR-0031).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImageFingerprint {
+    width: u32,
+    height: u32,
+    first: u64,
+    second: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HistoryKey {
+    Image(ImageFingerprint),
+    Text(String),
+}
+
+/// One re-pinnable clipboard payload. Images stay PNG-compressed while idle;
+/// they are decoded on a CPU worker only when re-pinned.
+#[derive(Clone)]
+enum CopyHistoryEntry {
+    Image {
+        png: Arc<Vec<u8>>,
+        fingerprint: ImageFingerprint,
+    },
+    Text(Arc<String>),
+}
+
+impl CopyHistoryEntry {
+    fn key(&self) -> HistoryKey {
+        match self {
+            Self::Image { fingerprint, .. } => HistoryKey::Image(*fingerprint),
+            Self::Text(text) => HistoryKey::Text(text.as_ref().clone()),
+        }
+    }
+
+    fn matches_key(&self, key: &HistoryKey) -> bool {
+        match (self, key) {
+            (Self::Image { fingerprint, .. }, HistoryKey::Image(other)) => fingerprint == other,
+            (Self::Text(text), HistoryKey::Text(other)) => text.as_str() == other,
+            _ => false,
+        }
+    }
+
+    fn stored_bytes(&self) -> usize {
+        match self {
+            Self::Image { png, .. } => png.len(),
+            Self::Text(text) => text.len(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CopyHistory {
+    entries: VecDeque<CopyHistoryEntry>,
+    bytes: usize,
+}
+
+impl CopyHistory {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn record(&mut self, entry: CopyHistoryEntry) {
+        let added = entry.stored_bytes();
+        if added == 0 || added > COPY_HISTORY_MAX_BYTES {
+            return;
+        }
+        let key = entry.key();
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|existing| existing.matches_key(&key))
+            && let Some(removed) = self.entries.remove(index)
+        {
+            self.bytes = self.bytes.saturating_sub(removed.stored_bytes());
+        }
+        self.bytes = self.bytes.saturating_add(added);
+        self.entries.push_front(entry);
+        while self.entries.len() > COPY_HISTORY_MAX_ENTRIES || self.bytes > COPY_HISTORY_MAX_BYTES {
+            let Some(removed) = self.entries.pop_back() else {
+                self.bytes = 0;
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(removed.stored_bytes());
+        }
+    }
+
+    fn next_unpinned(
+        &self,
+        tried: &[HistoryKey],
+        is_pinned: impl Fn(&CopyHistoryEntry) -> bool,
+    ) -> Option<&CopyHistoryEntry> {
+        self.entries
+            .iter()
+            .find(|entry| !tried.iter().any(|key| entry.matches_key(key)) && !is_pinned(entry))
+    }
+
+    fn has_entry_other_than(&self, key: &HistoryKey) -> bool {
+        self.entries.iter().any(|entry| !entry.matches_key(key))
+    }
+}
 
 /// Result of one background update task (ADR-0024).
 enum UpdateOutcome {
@@ -520,6 +632,8 @@ struct PinState {
     source: Arc<Bitmap>,
     /// Original Unicode text for a text/code pin. Image pins leave this `None`.
     text: Option<Arc<String>>,
+    /// Pixel identity for image pins; used to skip already-pinned history items.
+    fingerprint: Option<ImageFingerprint>,
     /// Last shadow-composited frame submitted to the layered window. Kept so
     /// opacity changes only update the window's constant alpha.
     frame: Bitmap,
@@ -544,8 +658,25 @@ struct PinCopyState {
 
 /// Result of reading/decoding one clipboard pin request on a worker.
 enum PreparedClipboardPin {
-    Image(Bitmap),
+    Image { image: Bitmap, png: Option<Vec<u8>> },
     Text { text: String, image: Bitmap },
+}
+
+enum PinPrepareInput {
+    Clipboard(ClipboardContent),
+    History(CopyHistoryEntry),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinRequestSource {
+    Clipboard,
+    History,
+}
+
+struct PendingPinRequest {
+    receiver: Receiver<Result<PreparedClipboardPin, String>>,
+    source: PinRequestSource,
+    tried: Vec<HistoryKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -699,11 +830,12 @@ struct App {
     update_busy: bool,
     prepared_update: Option<PreparedUpdate>,
     pending_save: Option<SavingState>,
-    pending_pin_clipboard: Option<Receiver<Result<PreparedClipboardPin, String>>>,
+    pending_pin_clipboard: Option<PendingPinRequest>,
     pending_pin_clipboard_job: Option<JobHandle>,
     pending_pin_copy: Option<PinCopyState>,
     pending_pin_copy_job: Option<JobHandle>,
     pending_pin_save: Option<PendingPinSave>,
+    copy_history: CopyHistory,
     pins: Vec<PinState>,
     next_pin_id: u64,
     copy_sequence: u32,
@@ -789,6 +921,7 @@ impl App {
             pending_pin_copy: None,
             pending_pin_copy_job: None,
             pending_pin_save: None,
+            copy_history: CopyHistory::default(),
             pins: Vec::new(),
             next_pin_id: 1,
             copy_sequence: 0,
@@ -4632,7 +4765,11 @@ impl App {
                     return Err("复制已取消".to_owned());
                 }
                 let png = encode_png(&cropped).map_err(|error| error.to_string())?;
-                Ok(CopyPayload { dib, png })
+                Ok(CopyPayload {
+                    dib,
+                    png,
+                    fingerprint: bitmap_fingerprint(&cropped),
+                })
             })();
             if sender.send(result).is_ok() {
                 if let Err(error) = main_handle.post_app_message(MSG_COPY_READY, message_token, 0) {
@@ -4678,7 +4815,12 @@ impl App {
         };
         match clipboard::publish_image(main_handle, self.copy_sequence, &payload.dib, &payload.png)
         {
-            Ok(()) => {}
+            Ok(()) => {
+                self.copy_history.record(CopyHistoryEntry::Image {
+                    png: Arc::new(payload.png),
+                    fingerprint: payload.fingerprint,
+                });
+            }
             Err(PublishError::Changed) => {
                 self.copy_failed(
                     "剪贴板已被其他程序修改，未覆盖用户新内容",
@@ -5328,6 +5470,7 @@ impl App {
         let pin = &mut self.pins[index];
         pin.source = source;
         pin.text = None;
+        pin.fingerprint = Some(bitmap_fingerprint(&pin.source));
         pin.frame = frame;
         pin.zoom_percent = PIN_DEFAULT_ZOOM;
         pin.display_size = display_size;
@@ -5447,6 +5590,7 @@ impl App {
         self.drain_pending_saves_for_exit();
         self.cancel_all_background_jobs();
         self.prepared_update = None;
+        self.copy_history.clear();
         self.pins.clear();
         self.editing_pin_id = None;
         self.effects.clear();
@@ -5470,6 +5614,7 @@ impl App {
         self.drain_pending_saves_for_exit();
         self.cancel_all_background_jobs();
         self.prepared_update = None;
+        self.copy_history.clear();
         self.pins.clear();
         self.editing_pin_id = None;
         self.effects.clear();
@@ -6451,8 +6596,14 @@ impl App {
             Ok(Some(content)) => content,
             Ok(None) => {
                 log::info!("pin clipboard requested but clipboard has no image or text");
-                self.notify_tray("Dimple 贴图", "剪贴板中没有可贴图的图片或文字。");
-                self.set_status("剪贴板中没有可贴图的图片或文字。");
+                if self.copy_history.is_empty() {
+                    self.notify_tray("Dimple 贴图", "剪贴板中没有可贴图的图片或文字。");
+                    self.set_status("剪贴板中没有可贴图的图片或文字。");
+                } else if !self.try_pin_next_history(Vec::new()) {
+                    let message = "复制历史中的内容均已贴出。";
+                    self.notify_tray("Dimple 贴图", message);
+                    self.set_status(message);
+                }
                 return;
             }
             Err(error) => {
@@ -6460,83 +6611,210 @@ impl App {
                 return;
             }
         };
-        let text_dpi = cursor_position()
+        self.start_pin_preparation(
+            PinPrepareInput::Clipboard(content),
+            PinRequestSource::Clipboard,
+            Vec::new(),
+        );
+    }
+
+    fn pin_text_dpi(&self) -> u32 {
+        cursor_position()
             .ok()
             .and_then(|point| {
                 let monitors = enumerate_monitors().ok()?;
                 pin_monitor_at(point, &monitors).map(|monitor| monitor.dpi.max(96))
             })
-            .unwrap_or(96);
+            .unwrap_or(96)
+    }
+
+    fn start_pin_preparation(
+        &mut self,
+        input: PinPrepareInput,
+        source: PinRequestSource,
+        tried: Vec<HistoryKey>,
+    ) -> bool {
+        let Some(main_handle) = self.main_handle else {
+            return false;
+        };
+        let text_dpi = self.pin_text_dpi();
         let (sender, receiver) = mpsc::channel();
-        self.pending_pin_clipboard = Some(receiver);
+        self.pending_pin_clipboard = Some(PendingPinRequest {
+            receiver,
+            source,
+            tried,
+        });
         let message_token = self.message_token;
         let job = jobs::spawn_cpu(move |cancel| {
-            let result = (|| -> Result<PreparedClipboardPin, String> {
-                if cancel.is_cancelled() {
-                    return Err("读取已取消".to_owned());
-                }
-                match content {
-                    ClipboardContent::Image(image) => {
-                        let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
-                        let image = match image {
-                            ClipboardImageData::Png(bytes) => {
-                                decode_png_scaled(&bytes, 0).map_err(|error| error.to_string())?
-                            }
-                            ClipboardImageData::Dib(bytes) => {
-                                decode_dib(&bytes).map_err(|error| error.to_string())?
-                            }
-                        };
-                        Ok(PreparedClipboardPin::Image(image))
-                    }
-                    ClipboardContent::Text(text) => {
-                        if let Some(message) = text_pin_limit_error(&text) {
-                            return Err(message);
-                        }
-                        let image =
-                            render_text_pin(&text, text_dpi).map_err(|error| error.to_string())?;
-                        Ok(PreparedClipboardPin::Text { text, image })
-                    }
-                }
-            })();
+            let result = prepare_pin_input(input, text_dpi, &cancel);
             if sender.send(result).is_ok() {
                 if let Err(error) =
                     main_handle.post_app_message(MSG_PIN_CLIPBOARD_READY, message_token, 0)
                 {
-                    log::warn!("failed to wake UI after clipboard image decode: {error}");
+                    log::warn!("failed to wake UI after clipboard preparation: {error}");
                 }
             }
         });
         self.pending_pin_clipboard_job = Some(job);
+        true
+    }
+
+    fn try_pin_next_history(&mut self, tried: Vec<HistoryKey>) -> bool {
+        let Some(entry) = self
+            .copy_history
+            .next_unpinned(&tried, |entry| self.copy_history_entry_pinned(entry))
+            .cloned()
+        else {
+            return false;
+        };
+        let mut next_tried = tried;
+        next_tried.push(entry.key());
+        log::info!("pin clipboard falling back to copy history");
+        self.set_status("正在读取复制历史内容。");
+        self.start_pin_preparation(
+            PinPrepareInput::History(entry),
+            PinRequestSource::History,
+            next_tried,
+        )
+    }
+
+    fn copy_history_entry_pinned(&self, entry: &CopyHistoryEntry) -> bool {
+        match entry {
+            CopyHistoryEntry::Image { fingerprint, .. } => self
+                .pins
+                .iter()
+                .any(|pin| pin.text.is_none() && pin.fingerprint == Some(*fingerprint)),
+            CopyHistoryEntry::Text(text) => self
+                .pins
+                .iter()
+                .any(|pin| pin.text.as_deref().map(String::as_str) == Some(text.as_str())),
+        }
+    }
+
+    fn pin_content_key(&self, pin_id: u64) -> Option<HistoryKey> {
+        self.pins
+            .iter()
+            .find(|pin| pin.id == pin_id)
+            .and_then(pin_content_key)
+    }
+
+    fn report_pin_exhausted(
+        &mut self,
+        source: PinRequestSource,
+        is_text: bool,
+        current_key: Option<&HistoryKey>,
+    ) {
+        let history_exhausted = match source {
+            PinRequestSource::History => true,
+            PinRequestSource::Clipboard => {
+                current_key.is_some_and(|key| self.copy_history.has_entry_other_than(key))
+            }
+        };
+        let message = if history_exhausted {
+            "复制历史中的内容均已贴出。"
+        } else if is_text {
+            "该文字已在贴图中。"
+        } else {
+            "该图片已在贴图中。"
+        };
+        self.notify_tray("Dimple 贴图", message);
+        self.set_status(message);
     }
 
     fn on_pin_clipboard_ready(&mut self) {
-        let Some(receiver) = self.pending_pin_clipboard.take() else {
+        let Some(state) = self.pending_pin_clipboard.take() else {
             return;
         };
-        let prepared = match receiver.try_recv() {
+        let prepared = match state.receiver.try_recv() {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(error)) => {
-                self.pin_operation_failed(&format!("无法读取剪贴板内容：{error}"));
+                self.pending_pin_clipboard_job = None;
+                let message = match state.source {
+                    PinRequestSource::Clipboard => format!("无法读取剪贴板内容：{error}"),
+                    PinRequestSource::History => format!("无法读取复制历史内容：{error}"),
+                };
+                self.pin_operation_failed(&message);
                 return;
             }
             Err(TryRecvError::Empty) => {
-                self.pending_pin_clipboard = Some(receiver);
+                self.pending_pin_clipboard = Some(state);
                 return;
             }
             Err(TryRecvError::Disconnected) => {
-                self.pin_operation_failed("无法读取剪贴板内容：工作线程提前结束，请重试。");
+                self.pending_pin_clipboard_job = None;
+                let message = match state.source {
+                    PinRequestSource::Clipboard => "无法读取剪贴板内容：工作线程提前结束，请重试。",
+                    PinRequestSource::History => "无法读取复制历史内容：工作线程提前结束，请重试。",
+                };
+                self.pin_operation_failed(message);
                 return;
             }
         };
         self.pending_pin_clipboard_job = None;
-        let created = match prepared {
-            PreparedClipboardPin::Image(image) => self.create_pin_from_clipboard(image, None),
-            PreparedClipboardPin::Text { text, image } => {
-                self.create_pin_from_clipboard(image, Some(Arc::new(text)))
+        let source = state.source;
+
+        match prepared {
+            PreparedClipboardPin::Image { image, png } => {
+                let outcome = match self.create_pin_from_clipboard(image, None) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        self.pin_operation_failed(&format!("无法创建贴图：{error}"));
+                        return;
+                    }
+                };
+                let current_key = self.pin_content_key(outcome.pin_id());
+                if source == PinRequestSource::Clipboard
+                    && let (Some(png), Some(HistoryKey::Image(fingerprint))) =
+                        (png, current_key.as_ref())
+                {
+                    self.copy_history.record(CopyHistoryEntry::Image {
+                        png: Arc::new(png),
+                        fingerprint: *fingerprint,
+                    });
+                }
+                if let PinCreateOutcome::AlreadyExists(_) = outcome {
+                    let mut next_tried = state.tried;
+                    if source == PinRequestSource::Clipboard
+                        && let Some(key) = current_key.clone()
+                    {
+                        next_tried.push(key);
+                    }
+                    if self.try_pin_next_history(next_tried) {
+                        return;
+                    }
+                    self.report_pin_exhausted(source, false, current_key.as_ref());
+                } else if source == PinRequestSource::History {
+                    self.set_status("已贴出复制历史内容。");
+                }
             }
-        };
-        if let Err(error) = created {
-            self.pin_operation_failed(&format!("无法创建贴图：{error}"));
+            PreparedClipboardPin::Text { text, image } => {
+                let text = Arc::new(text);
+                let outcome = match self.create_pin_from_clipboard(image, Some(Arc::clone(&text))) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        self.pin_operation_failed(&format!("无法创建贴图：{error}"));
+                        return;
+                    }
+                };
+                let current_key = self.pin_content_key(outcome.pin_id());
+                if source == PinRequestSource::Clipboard {
+                    self.copy_history.record(CopyHistoryEntry::Text(text));
+                }
+                if let PinCreateOutcome::AlreadyExists(_) = outcome {
+                    let mut next_tried = state.tried;
+                    if source == PinRequestSource::Clipboard
+                        && let Some(key) = current_key.clone()
+                    {
+                        next_tried.push(key);
+                    }
+                    if self.try_pin_next_history(next_tried) {
+                        return;
+                    }
+                    self.report_pin_exhausted(source, true, current_key.as_ref());
+                } else if source == PinRequestSource::History {
+                    self.set_status("已贴出复制历史内容。");
+                }
+            }
         }
     }
 
@@ -6544,7 +6822,7 @@ impl App {
         &mut self,
         source: Bitmap,
         text: Option<Arc<String>>,
-    ) -> Result<(), String> {
+    ) -> Result<PinCreateOutcome, String> {
         let is_text = text.is_some();
         let source = Arc::new(source);
         let monitors = enumerate_monitors().unwrap_or_default();
@@ -6572,16 +6850,9 @@ impl App {
             }
             PinCreateOutcome::AlreadyExists(id) => {
                 log::info!("clipboard content already pinned (id {id}, text={is_text})");
-                let message = if is_text {
-                    "该文字已在贴图中。"
-                } else {
-                    "该图片已在贴图中。"
-                };
-                self.notify_tray("Dimple 贴图", message);
-                self.set_status(message);
             }
         }
-        Ok(())
+        Ok(outcome)
     }
 
     fn create_pin(
@@ -6645,6 +6916,7 @@ impl App {
             position.x.saturating_sub(padding),
             position.y.saturating_sub(padding),
         );
+        let fingerprint = text.is_none().then(|| bitmap_fingerprint(&source));
         let id = self.next_pin_id;
         self.next_pin_id = self.next_pin_id.wrapping_add(1).max(1);
         let weak = self.this.clone();
@@ -6684,6 +6956,7 @@ impl App {
             handle,
             source,
             text,
+            fingerprint,
             frame,
             zoom_percent: zoom,
             opacity_percent: PIN_OPACITY_DEFAULT,
@@ -7335,6 +7608,8 @@ impl App {
         if let Some(text) = text {
             match clipboard::publish_text(main_handle, sequence, &text) {
                 Ok(()) => {
+                    self.copy_history
+                        .record(CopyHistoryEntry::Text(Arc::clone(&text)));
                     self.set_status("已复制文字到剪贴板。");
                     log::info!("pin text copied to clipboard");
                 }
@@ -7364,7 +7639,11 @@ impl App {
                     return Err("复制已取消".to_owned());
                 }
                 let png = encode_png(source.as_ref()).map_err(|error| error.to_string())?;
-                Ok(CopyPayload { dib, png })
+                Ok(CopyPayload {
+                    dib,
+                    png,
+                    fingerprint: bitmap_fingerprint(source.as_ref()),
+                })
             })();
             if sender.send(result).is_ok() {
                 if let Err(error) =
@@ -7416,6 +7695,13 @@ impl App {
                 self.pin_operation_failed(&format!("写入剪贴板失败：{error}"));
                 return;
             }
+        }
+        self.copy_history.record(CopyHistoryEntry::Image {
+            png: Arc::new(payload.png),
+            fingerprint: payload.fingerprint,
+        });
+        if let Some(pin) = self.pins.iter_mut().find(|pin| pin.id == state.pin_id) {
+            pin.fingerprint = Some(payload.fingerprint);
         }
         self.set_status("已复制贴图到剪贴板。");
         log::info!("pin image copied to clipboard");
@@ -9329,6 +9615,110 @@ fn text_pin_limit_error(text: &str) -> Option<String> {
         ))
     } else {
         None
+    }
+}
+
+fn prepare_pin_input(
+    input: PinPrepareInput,
+    text_dpi: u32,
+    cancel: &JobToken,
+) -> Result<PreparedClipboardPin, String> {
+    if cancel.is_cancelled() {
+        return Err("读取已取消".to_owned());
+    }
+    match input {
+        PinPrepareInput::Clipboard(ClipboardContent::Image(image)) => {
+            let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+            let (image, png) = match image {
+                ClipboardImageData::Png(bytes) => {
+                    let image = decode_png_scaled(&bytes, 0).map_err(|error| error.to_string())?;
+                    (image, Some(bytes))
+                }
+                ClipboardImageData::Dib(bytes) => {
+                    let image = decode_dib(&bytes).map_err(|error| error.to_string())?;
+                    match encode_png(&image) {
+                        Ok(png) => match decode_png_scaled(&png, 0) {
+                            Ok(canonical) => (canonical, Some(png)),
+                            Err(error) => {
+                                log::warn!(
+                                    "could not canonicalize clipboard DIB for history: {error}"
+                                );
+                                (image, None)
+                            }
+                        },
+                        Err(error) => {
+                            log::warn!("could not encode clipboard DIB for history: {error}");
+                            (image, None)
+                        }
+                    }
+                }
+            };
+            if cancel.is_cancelled() {
+                return Err("读取已取消".to_owned());
+            }
+            Ok(PreparedClipboardPin::Image { image, png })
+        }
+        PinPrepareInput::Clipboard(ClipboardContent::Text(text)) => {
+            prepare_text_pin(text, text_dpi)
+        }
+        PinPrepareInput::History(CopyHistoryEntry::Image { png, .. }) => {
+            let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+            let image = decode_png_scaled(&png, 0).map_err(|error| error.to_string())?;
+            if cancel.is_cancelled() {
+                return Err("读取已取消".to_owned());
+            }
+            Ok(PreparedClipboardPin::Image { image, png: None })
+        }
+        PinPrepareInput::History(CopyHistoryEntry::Text(text)) => {
+            prepare_text_pin(text.as_ref().clone(), text_dpi)
+        }
+    }
+}
+
+fn prepare_text_pin(text: String, text_dpi: u32) -> Result<PreparedClipboardPin, String> {
+    if let Some(message) = text_pin_limit_error(&text) {
+        return Err(message);
+    }
+    let image = render_text_pin(&text, text_dpi).map_err(|error| error.to_string())?;
+    Ok(PreparedClipboardPin::Text { text, image })
+}
+
+fn pin_content_key(pin: &PinState) -> Option<HistoryKey> {
+    if let Some(text) = pin.text.as_ref() {
+        Some(HistoryKey::Text(text.as_ref().clone()))
+    } else {
+        pin.fingerprint.map(HistoryKey::Image)
+    }
+}
+
+/// Stable 128-bit content fingerprint over dimensions and BGRA bytes. It only
+/// scopes copy-history deduplication and skipping; pin duplicate checks still
+/// compare the full bitmap.
+fn bitmap_fingerprint(image: &Bitmap) -> ImageFingerprint {
+    let mut first =
+        0xcbf2_9ce4_8422_2325u64 ^ ((u64::from(image.width()) << 32) | u64::from(image.height()));
+    let mut second = 0x8422_2325_cbf2_9ce4u64 ^ first.rotate_left(29);
+    let data = image.data();
+    for chunk in data.chunks_exact(8) {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(chunk);
+        let word = u64::from_le_bytes(bytes);
+        first = (first ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+        second =
+            (second.rotate_left(13) ^ word.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_add(first);
+    }
+    let mut tail = 0u64;
+    for (index, byte) in data.chunks_exact(8).remainder().iter().enumerate() {
+        tail |= u64::from(*byte) << (index * 8);
+    }
+    first = (first ^ tail).wrapping_mul(0x0000_0100_0000_01b3);
+    second =
+        (second.rotate_left(17) ^ tail.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_add(first);
+    ImageFingerprint {
+        width: image.width(),
+        height: image.height(),
+        first,
+        second,
     }
 }
 
@@ -11554,6 +11944,159 @@ mod tests {
         let existing = || pins.iter().map(|(id, source)| (*id, *source));
         assert_eq!(find_pin_with_source(existing(), &same), Some(7));
         assert_eq!(find_pin_with_source(existing(), &different), None);
+    }
+
+    fn history_image(first: u64, bytes: usize) -> CopyHistoryEntry {
+        CopyHistoryEntry::Image {
+            png: Arc::new(vec![0u8; bytes]),
+            fingerprint: ImageFingerprint {
+                width: 2,
+                height: 2,
+                first,
+                second: 0,
+            },
+        }
+    }
+
+    fn history_text(text: &str) -> CopyHistoryEntry {
+        CopyHistoryEntry::Text(Arc::new(text.to_owned()))
+    }
+
+    #[test]
+    fn bitmap_fingerprint_tracks_dimensions_and_pixels() {
+        let image = Bitmap::from_bgra8(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).expect("valid bitmap");
+        let same = image.clone();
+        let changed = Bitmap::from_bgra8(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 9]).expect("valid bitmap");
+        let resized = Bitmap::from_bgra8(1, 2, vec![1, 2, 3, 4, 5, 6, 7, 8]).expect("valid bitmap");
+        assert_eq!(bitmap_fingerprint(&image), bitmap_fingerprint(&same));
+        assert_ne!(bitmap_fingerprint(&image), bitmap_fingerprint(&changed));
+        assert_ne!(bitmap_fingerprint(&image), bitmap_fingerprint(&resized));
+    }
+
+    #[test]
+    fn copy_history_deduplicates_moves_to_front_and_keeps_types_apart() {
+        let mut history = CopyHistory::default();
+        history.record(history_image(1, 10));
+        history.record(history_text("hello"));
+        history.record(history_image(2, 20));
+        assert_eq!(history.entries.len(), 3);
+
+        // Re-copying existing content refreshes it to the front without
+        // duplicating and releases the old payload size.
+        history.record(history_image(1, 30));
+        assert_eq!(history.entries.len(), 3);
+        assert!(
+            history.entries[0].matches_key(&HistoryKey::Image(ImageFingerprint {
+                width: 2,
+                height: 2,
+                first: 1,
+                second: 0,
+            }))
+        );
+        assert_eq!(history.bytes, 30 + "hello".len() + 20);
+
+        history.record(history_text("hello"));
+        assert_eq!(history.entries.len(), 3);
+        assert_eq!(history.bytes, 30 + "hello".len() + 20);
+        assert!(matches!(history.entries[0], CopyHistoryEntry::Text(_)));
+        // Text and image fingerprints never collide in the same namespace.
+        assert!(
+            history
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry, CopyHistoryEntry::Image { .. }))
+                .count()
+                == 2
+        );
+    }
+
+    #[test]
+    fn copy_history_evicts_old_entries_and_skips_oversized_payloads() {
+        let mut history = CopyHistory::default();
+        for index in 0..(COPY_HISTORY_MAX_ENTRIES + 4) {
+            history.record(history_image(index as u64, 8));
+        }
+        assert_eq!(history.entries.len(), COPY_HISTORY_MAX_ENTRIES);
+        assert!(
+            history.entries[0].matches_key(&HistoryKey::Image(ImageFingerprint {
+                width: 2,
+                height: 2,
+                first: (COPY_HISTORY_MAX_ENTRIES + 3) as u64,
+                second: 0,
+            }))
+        );
+
+        // Oldest entries are dropped once the compressed byte budget is hit.
+        let mut size_history = CopyHistory::default();
+        let half = COPY_HISTORY_MAX_BYTES / 2 + 1024;
+        size_history.record(history_image(1, half));
+        size_history.record(history_image(2, half));
+        assert_eq!(size_history.entries.len(), 1);
+        assert!(
+            size_history.entries[0].matches_key(&HistoryKey::Image(ImageFingerprint {
+                width: 2,
+                height: 2,
+                first: 2,
+                second: 0,
+            }))
+        );
+
+        // A single payload beyond the total budget is not cached at all;
+        // pinning still works through the current clipboard.
+        let mut oversized = CopyHistory::default();
+        oversized.record(history_image(3, COPY_HISTORY_MAX_BYTES + 1));
+        assert!(oversized.is_empty());
+        assert_eq!(oversized.bytes, 0);
+    }
+
+    #[test]
+    fn copy_history_next_unpinned_skips_tried_and_pinned_entries() {
+        let mut history = CopyHistory::default();
+        history.record(history_image(1, 4));
+        history.record(history_image(2, 4));
+        history.record(history_image(3, 4));
+        // Newest first: 3, 2, 1.
+        let key2 = HistoryKey::Image(ImageFingerprint {
+            width: 2,
+            height: 2,
+            first: 2,
+            second: 0,
+        });
+        let key1 = HistoryKey::Image(ImageFingerprint {
+            width: 2,
+            height: 2,
+            first: 1,
+            second: 0,
+        });
+        let next = history
+            .next_unpinned(
+                &[HistoryKey::Image(ImageFingerprint {
+                    width: 2,
+                    height: 2,
+                    first: 3,
+                    second: 0,
+                })],
+                |entry| entry.matches_key(&key2),
+            )
+            .expect("older unpinned entry");
+        assert!(next.matches_key(&key1));
+        assert!(history.has_entry_other_than(&key2));
+        assert!(
+            history
+                .next_unpinned(&[], |entry| entry.matches_key(&key1)
+                    || entry.matches_key(&key2)
+                    || entry.matches_key(&HistoryKey::Image(ImageFingerprint {
+                        width: 2,
+                        height: 2,
+                        first: 3,
+                        second: 0,
+                    })))
+                .is_none()
+        );
+        let single = HistoryKey::Text("x".to_owned());
+        history.clear();
+        history.record(history_text("x"));
+        assert!(!history.has_entry_other_than(&single));
     }
 
     #[test]
