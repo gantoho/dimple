@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use dimple_render::overlay::{LOUPE_DEFAULT_ZOOM, normalize_loupe_zoom};
 use dimple_win::hotkey::DEFAULT_CAPTURE_HOTKEY;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -57,6 +58,9 @@ pub struct AppConfig {
     /// still logged and shown in the status line where one exists. Off by
     /// default.
     pub disable_notifications: bool,
+    /// Default magnifier zoom for new capture/pin edit sessions (ADR-0032).
+    /// Normalized to a supported level when loaded or used.
+    pub loupe_zoom: i32,
 }
 
 impl Default for AppConfig {
@@ -70,6 +74,7 @@ impl Default for AppConfig {
             updated_to: None,
             pending_update: None,
             disable_notifications: false,
+            loupe_zoom: LOUPE_DEFAULT_ZOOM,
         }
     }
 }
@@ -149,7 +154,7 @@ impl AppConfig {
         };
 
         match serde_json::from_slice::<Self>(&bytes) {
-            Ok(config) => {
+            Ok(mut config) => {
                 if config.schema_version > CONFIG_SCHEMA_VERSION {
                     return Ok(LoadedConfig {
                         config: Self::default(),
@@ -158,6 +163,7 @@ impl AppConfig {
                         },
                     });
                 }
+                config.loupe_zoom = normalize_loupe_zoom(config.loupe_zoom);
                 Ok(LoadedConfig {
                     config,
                     source: ConfigSource::Loaded,
@@ -277,6 +283,40 @@ mod tests {
         let loaded = AppConfig::load(&path).expect("load config");
         assert_eq!(loaded.config, config);
         assert_eq!(loaded.source, ConfigSource::Loaded);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_loupe_zoom_defaults_and_invalid_values_are_normalized() {
+        assert_eq!(AppConfig::default().loupe_zoom, 8);
+
+        let dir = test_dir("loupe-zoom");
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            br#"{
+                "schema_version": 1,
+                "hotkeys": { "capture": "Alt+D", "pin_clipboard": "Alt+P" }
+            }"#,
+        )
+        .expect("write config without loupe field");
+        let loaded = AppConfig::load(&path).expect("load config");
+        assert_eq!(loaded.source, ConfigSource::Loaded);
+        assert_eq!(loaded.config.loupe_zoom, 8);
+
+        fs::write(&path, br#"{ "schema_version": 1, "loupe_zoom": 15 }"#)
+            .expect("write invalid loupe zoom");
+        let loaded = AppConfig::load(&path).expect("load config");
+        assert_eq!(loaded.config.loupe_zoom, 16);
+
+        let config = AppConfig {
+            loupe_zoom: 12,
+            ..AppConfig::default()
+        };
+        config.save(&path).expect("save config");
+        let loaded = AppConfig::load(&path).expect("load saved config");
+        assert_eq!(loaded.config, config);
 
         let _ = fs::remove_dir_all(dir);
     }

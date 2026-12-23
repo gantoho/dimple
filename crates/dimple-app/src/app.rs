@@ -16,8 +16,11 @@ use dimple_core::{
 use dimple_render::{
     GpuContext, LoupeColorFormat, MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES, OverlayRenderer,
     OverlayScene, PointerAssist, RenderError, clear_text_raster_cache, decode_dib,
-    decode_png_scaled, encode_png, measure_text, rasterize_annotations, render_text_pin,
-    scale_bitmap,
+    decode_png_scaled, encode_png, measure_text,
+    overlay::{
+        LOUPE_OFFSET_DEFAULT, normalize_loupe_zoom, stepped_loupe_offset, stepped_loupe_zoom,
+    },
+    rasterize_annotations, render_text_pin, scale_bitmap,
 };
 use dimple_win::app_ui::{
     HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
@@ -755,6 +758,9 @@ struct CaptureState {
     loupe_color_format: LoupeColorFormat,
     loupe_shift_down: bool,
     loupe_shift_used: bool,
+    /// Session-only magnifier zoom and placement offset (ADR-0032).
+    loupe_zoom: i32,
+    loupe_offset: i32,
     hint: String,
     document: Document,
     mosaics_revision: u64,
@@ -773,6 +779,7 @@ struct SettingsUi {
     autostart: bool,
     hide_ui: bool,
     disable_notifications: bool,
+    loupe_zoom: i32,
     auto_update: bool,
     update_title: String,
     update_label: String,
@@ -1468,6 +1475,8 @@ impl App {
             || settings.autostart != self.context.config.autostart
             || settings.hide_ui != self.context.config.hide_ui_on_capture
             || settings.disable_notifications != self.context.config.disable_notifications
+            || normalize_loupe_zoom(settings.loupe_zoom)
+                != normalize_loupe_zoom(self.context.config.loupe_zoom)
             || settings.auto_update != self.context.config.check_updates_on_start
     }
 
@@ -1643,6 +1652,7 @@ impl App {
                 let Some(settings) = self.settings.as_ref() else {
                     return;
                 };
+                let loupe_zoom_label = format!("{}×", settings.loupe_zoom);
                 let surface = SettingsWindowSurface {
                     width: size.width,
                     height: size.height,
@@ -1652,6 +1662,11 @@ impl App {
                     autostart: settings.autostart,
                     hide_ui: settings.hide_ui,
                     disable_notifications: settings.disable_notifications,
+                    loupe_zoom_label: &loupe_zoom_label,
+                    loupe_zoom_decrease_enabled: stepped_loupe_zoom(settings.loupe_zoom, -1)
+                        != settings.loupe_zoom,
+                    loupe_zoom_increase_enabled: stepped_loupe_zoom(settings.loupe_zoom, 1)
+                        != settings.loupe_zoom,
                     auto_update: settings.auto_update,
                     update_title: &settings.update_title,
                     update_label: &settings.update_label,
@@ -2040,6 +2055,8 @@ impl App {
             loupe_color_format: LoupeColorFormat::Rgb,
             loupe_shift_down: false,
             loupe_shift_used: false,
+            loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom),
+            loupe_offset: LOUPE_OFFSET_DEFAULT,
             drag_threshold: mouse_drag_threshold(),
             hint: DEFAULT_OVERLAY_HINT.to_owned(),
             document: Document::default(),
@@ -2199,6 +2216,8 @@ impl App {
                 ),
                 color,
                 color_format: capture.loupe_color_format,
+                zoom: capture.loupe_zoom,
+                offset: capture.loupe_offset,
             }
         });
         let slot = capture
@@ -2341,6 +2360,9 @@ impl App {
                 self.on_session_display_changed();
             }
             WindowEventKind::MouseRightUp { .. } => self.on_right_click(),
+            WindowEventKind::MouseWheel { delta, modifiers } => {
+                self.handle_session_wheel(delta, modifiers);
+            }
             WindowEventKind::KeyDown {
                 virtual_key,
                 modifiers,
@@ -2718,6 +2740,44 @@ impl App {
             return false;
         };
         pointer_assist_target(self.phase, capture, index).is_some()
+    }
+
+    fn handle_session_wheel(&mut self, delta: i32, modifiers: KeyModifiers) {
+        if self.exiting || self.text_edit.is_some() || delta == 0 {
+            return;
+        }
+        if modifiers.alt || modifiers.shift || modifiers.win {
+            return;
+        }
+        let steps = delta / 120;
+        if steps == 0 || !self.loupe_visible() {
+            return;
+        }
+        let Some(capture) = self.capture.as_mut() else {
+            return;
+        };
+        let changed = if modifiers.control {
+            let next = stepped_loupe_offset(capture.loupe_offset, steps);
+            if next != capture.loupe_offset {
+                capture.loupe_offset = next;
+                true
+            } else {
+                false
+            }
+        } else {
+            let next = stepped_loupe_zoom(capture.loupe_zoom, steps);
+            if next != capture.loupe_zoom {
+                capture.loupe_zoom = next;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            if let Some(index) = capture.cursor_monitor {
+                self.invalidate_capture_monitor(index);
+            }
+        }
     }
 
     fn toggle_loupe_color_format(&mut self) {
@@ -3959,6 +4019,9 @@ impl App {
                 self.on_session_display_changed();
             }
             WindowEventKind::MouseRightUp { .. } => self.on_right_click(),
+            WindowEventKind::MouseWheel { delta, modifiers } => {
+                self.handle_session_wheel(delta, modifiers);
+            }
             WindowEventKind::KeyDown {
                 virtual_key,
                 modifiers,
@@ -5686,6 +5749,7 @@ impl App {
             autostart: self.context.config.autostart,
             hide_ui: self.context.config.hide_ui_on_capture,
             disable_notifications: self.context.config.disable_notifications,
+            loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom),
             auto_update: self.context.config.check_updates_on_start,
             update_title: format!("当前版本 {}", update::current_version()),
             update_label: self.update_action_label(),
@@ -5981,6 +6045,17 @@ impl App {
                 }
                 self.invalidate_main();
             }
+            SettingsControl::LoupeZoomDecrease | SettingsControl::LoupeZoomIncrease => {
+                let steps = if matches!(control, SettingsControl::LoupeZoomDecrease) {
+                    -1
+                } else {
+                    1
+                };
+                if let Some(settings) = self.settings.as_mut() {
+                    settings.loupe_zoom = stepped_loupe_zoom(settings.loupe_zoom, steps);
+                }
+                self.invalidate_main();
+            }
             SettingsControl::Update => self.on_update_action(),
             SettingsControl::AutoUpdate => {
                 if let Some(settings) = self.settings.as_mut() {
@@ -6132,6 +6207,7 @@ impl App {
             autostart_target,
             hide_ui_target,
             disable_notifications_target,
+            loupe_zoom_target,
         )) = self.settings.as_ref().map(|settings| {
             (
                 settings.pending_capture,
@@ -6139,6 +6215,7 @@ impl App {
                 settings.autostart,
                 settings.hide_ui,
                 settings.disable_notifications,
+                normalize_loupe_zoom(settings.loupe_zoom),
             )
         })
         else {
@@ -6314,6 +6391,7 @@ impl App {
         new_config.autostart = autostart_target;
         new_config.hide_ui_on_capture = hide_ui_target;
         new_config.disable_notifications = disable_notifications_target;
+        new_config.loupe_zoom = loupe_zoom_target;
         if let Some(settings) = self.settings.as_ref() {
             new_config.check_updates_on_start = settings.auto_update;
         }
@@ -6391,7 +6469,7 @@ impl App {
             .map(|binding| binding.to_string())
             .unwrap_or_else(|| "未设置".to_owned());
         self.set_status(&format!(
-            "设置已保存：截图热键 {candidate}，贴图热键{pin_text}，开机自启{autostart_text}，截图前自动隐藏窗口{hide_ui_text}，禁止通知{disable_notifications_text}。"
+            "设置已保存：截图热键 {candidate}，贴图热键{pin_text}，开机自启{autostart_text}，截图前自动隐藏窗口{hide_ui_text}，禁止通知{disable_notifications_text}，放大镜倍数{loupe_zoom_target}×。"
         ));
         log::info!("settings saved");
     }
@@ -7473,6 +7551,8 @@ impl App {
             loupe_color_format: LoupeColorFormat::Rgb,
             loupe_shift_down: false,
             loupe_shift_used: false,
+            loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom),
+            loupe_offset: LOUPE_OFFSET_DEFAULT,
             hint: selection_hint(Some(selection)),
             document: Document::default(),
             mosaics_revision: 0,

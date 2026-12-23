@@ -36,10 +36,10 @@ const SS: i32 = 4;
 /// 460 DIP keeps the header actions clear of the tab strip (tabs end at 240,
 /// the right action group spans 170 + 24 margin) while staying narrow.
 pub const MAIN_CLIENT_WIDTH_DIP: i32 = 300;
-/// Tall enough for the settings page with the update card and the
-/// "disable notifications" row (ADR-0024); every page shares this size and
-/// Tab switches never resize the window.
-pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 400;
+/// Tall enough for the settings page with the update card, the
+/// "disable notifications" row (ADR-0024) and the magnifier zoom row
+/// (ADR-0032); every page shares this size and Tab switches never resize it.
+pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 440;
 pub const SETTINGS_CLIENT_WIDTH_DIP: i32 = MAIN_CLIENT_WIDTH_DIP;
 pub const SETTINGS_CLIENT_HEIGHT_DIP: i32 = MAIN_CLIENT_HEIGHT_DIP;
 const CARD_TOP_DIP: i32 = 58;
@@ -443,6 +443,8 @@ pub enum SettingsControl {
     Autostart,
     HideUi,
     DisableNotifications,
+    LoupeZoomDecrease,
+    LoupeZoomIncrease,
     Update,
     AutoUpdate,
     Cancel,
@@ -450,10 +452,12 @@ pub enum SettingsControl {
 }
 
 impl SettingsControl {
-    pub const TAB_ORDER: [SettingsControl; 7] = [
+    pub const TAB_ORDER: [SettingsControl; 9] = [
         SettingsControl::Autostart,
         SettingsControl::HideUi,
         SettingsControl::DisableNotifications,
+        SettingsControl::LoupeZoomDecrease,
+        SettingsControl::LoupeZoomIncrease,
         SettingsControl::Update,
         SettingsControl::AutoUpdate,
         SettingsControl::Cancel,
@@ -486,6 +490,10 @@ pub struct SettingsLayout {
     pub autostart: RectI,
     pub hide_ui: RectI,
     pub disable_notifications: RectI,
+    pub loupe_zoom: RectI,
+    pub loupe_zoom_decrease: RectI,
+    pub loupe_zoom_increase: RectI,
+    loupe_zoom_value: RectI,
     pub update: RectI,
     pub auto_update: RectI,
     pub cancel: RectI,
@@ -501,6 +509,8 @@ impl SettingsLayout {
             SettingsControl::Autostart => self.autostart,
             SettingsControl::HideUi => self.hide_ui,
             SettingsControl::DisableNotifications => self.disable_notifications,
+            SettingsControl::LoupeZoomDecrease => self.loupe_zoom_decrease,
+            SettingsControl::LoupeZoomIncrease => self.loupe_zoom_increase,
             SettingsControl::Update => self.update,
             SettingsControl::AutoUpdate => self.auto_update,
             SettingsControl::Cancel => self.cancel,
@@ -525,6 +535,10 @@ pub struct SettingsWindowSurface<'a> {
     pub autostart: bool,
     pub hide_ui: bool,
     pub disable_notifications: bool,
+    /// Draft zoom shown in the stepper, e.g. `8×`.
+    pub loupe_zoom_label: &'a str,
+    pub loupe_zoom_decrease_enabled: bool,
+    pub loupe_zoom_increase_enabled: bool,
     pub auto_update: bool,
     /// Version shown as the update row title, e.g. `当前版本 0.1.0`.
     pub update_title: &'a str,
@@ -569,7 +583,7 @@ const HOTKEY_ORDER: [MainControl; 9] = [
     MainControl::Hotkey(HotkeyControl::Save),
 ];
 
-const SETTINGS_ORDER: [MainControl; 9] = [
+const SETTINGS_ORDER: [MainControl; 14] = [
     MainControl::Tab(MainTab::Home),
     MainControl::Tab(MainTab::Hotkey),
     MainControl::Tab(MainTab::Settings),
@@ -577,6 +591,11 @@ const SETTINGS_ORDER: [MainControl; 9] = [
     MainControl::Window(WindowAction::Exit),
     MainControl::Setting(SettingsControl::Autostart),
     MainControl::Setting(SettingsControl::HideUi),
+    MainControl::Setting(SettingsControl::DisableNotifications),
+    MainControl::Setting(SettingsControl::LoupeZoomDecrease),
+    MainControl::Setting(SettingsControl::LoupeZoomIncrease),
+    MainControl::Setting(SettingsControl::Update),
+    MainControl::Setting(SettingsControl::AutoUpdate),
     MainControl::Setting(SettingsControl::Cancel),
     MainControl::Setting(SettingsControl::Save),
 ];
@@ -830,7 +849,7 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
     let left = margin;
     let right = (width_i - margin).max(left);
     let card_top = dip_px(CARD_TOP_DIP, dpi);
-    let options_card = RectI::new(left, card_top, right, card_top + dip_px(120, dpi));
+    let options_card = RectI::new(left, card_top, right, card_top + dip_px(156, dpi));
     let row_left = options_card.left + dip_px(6, dpi);
     let row_right = options_card.right - dip_px(6, dpi);
     let row_height = dip_px(36, dpi);
@@ -849,6 +868,38 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
         disable_notifications_top,
         row_right,
         disable_notifications_top + row_height,
+    );
+    let loupe_zoom_top = disable_notifications.bottom;
+    let loupe_zoom = RectI::new(
+        row_left,
+        loupe_zoom_top,
+        row_right,
+        loupe_zoom_top + row_height,
+    );
+    let step_height = dip_px(28, dpi);
+    let step_top = loupe_zoom.top + (row_height - step_height).max(0) / 2;
+    let step_width = dip_px(30, dpi);
+    let step_value_width = dip_px(44, dpi);
+    let step_gap = dip_px(4, dpi);
+    let step_right = row_right - dip_px(8, dpi);
+    let loupe_zoom_increase = RectI::new(
+        step_right - step_width,
+        step_top,
+        step_right,
+        step_top + step_height,
+    );
+    let step_value_left = loupe_zoom_increase.left - step_gap - step_value_width;
+    let loupe_zoom_value = RectI::new(
+        step_value_left,
+        step_top,
+        step_value_left + step_value_width,
+        step_top + step_height,
+    );
+    let loupe_zoom_decrease = RectI::new(
+        step_value_left - step_gap - step_width,
+        step_top,
+        step_value_left - step_gap,
+        step_top + step_height,
     );
 
     let update_card_top = options_card.bottom + dip_px(CARD_GAP_DIP, dpi);
@@ -888,6 +939,10 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
         autostart,
         hide_ui,
         disable_notifications,
+        loupe_zoom,
+        loupe_zoom_decrease,
+        loupe_zoom_increase,
+        loupe_zoom_value,
         update,
         auto_update,
         cancel,
@@ -1580,6 +1635,171 @@ fn draw_secondary_button(
         font,
         text_color,
         single_center_vcenter(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_step_button(
+    dc: HDC,
+    rect: RectI,
+    unit: f32,
+    label: &str,
+    enabled: bool,
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+    font: &OwnedFont,
+) -> Result<(), WinError> {
+    if rect.is_empty() {
+        return Ok(());
+    }
+    let left = ss(rect.left);
+    let top = ss(rect.top);
+    let right = ss(rect.right);
+    let bottom = ss(rect.bottom);
+    let radius = 8.0 * unit;
+    if focused {
+        draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
+    }
+    let hovered = enabled && hovered;
+    let pressed = enabled && pressed;
+    let background = if pressed {
+        col!(button_pressed_bg)
+    } else if hovered {
+        col!(button_hover_bg)
+    } else {
+        col!(button_bg)
+    };
+    let border = if !enabled {
+        col!(divider)
+    } else if hovered || pressed {
+        col!(button_hover_border)
+    } else {
+        col!(button_border)
+    };
+    fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
+    stroke_round_rect_ss(
+        dc,
+        left,
+        top,
+        right,
+        bottom,
+        radius,
+        border,
+        (1.0 * unit).round().max(1.0) as i32,
+    )?;
+    let text_color = if !enabled {
+        col!(checkbox_border)
+    } else if hovered || pressed {
+        col!(text_primary)
+    } else {
+        col!(text_secondary)
+    };
+    draw_text_ss(
+        dc,
+        label,
+        left,
+        top,
+        right,
+        bottom,
+        font,
+        text_color,
+        single_center_vcenter(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_loupe_zoom_row(
+    dc: HDC,
+    layout: &SettingsLayout,
+    unit: f32,
+    label: &str,
+    value: &str,
+    decrease_enabled: bool,
+    increase_enabled: bool,
+    hovered: Option<SettingsControl>,
+    pressed: Option<SettingsControl>,
+    focused: Option<SettingsControl>,
+    fonts: &Fonts,
+) -> Result<(), WinError> {
+    let row = layout.loupe_zoom;
+    if row.is_empty() {
+        return Ok(());
+    }
+    let label_left = ss(row.left) + (40.0 * unit).round() as i32;
+    let label_right = ss(layout.loupe_zoom_decrease.left) - (8.0 * unit).round() as i32;
+    draw_text_ss(
+        dc,
+        label,
+        label_left,
+        ss(row.top),
+        label_right.max(label_left),
+        ss(row.bottom),
+        &fonts.label,
+        col!(text_primary),
+        single_left_vcenter_ellipsis(),
+    )?;
+
+    let value_left = ss(layout.loupe_zoom_value.left);
+    let value_top = ss(layout.loupe_zoom_value.top);
+    let value_right = ss(layout.loupe_zoom_value.right);
+    let value_bottom = ss(layout.loupe_zoom_value.bottom);
+    fill_round_rect_ss(
+        dc,
+        value_left,
+        value_top,
+        value_right,
+        value_bottom,
+        8.0 * unit,
+        col!(button_bg),
+    )?;
+    stroke_round_rect_ss(
+        dc,
+        value_left,
+        value_top,
+        value_right,
+        value_bottom,
+        8.0 * unit,
+        col!(button_border),
+        (1.0 * unit).round().max(1.0) as i32,
+    )?;
+    draw_text_ss(
+        dc,
+        value,
+        value_left,
+        value_top,
+        value_right,
+        value_bottom,
+        &fonts.label,
+        col!(text_primary),
+        single_center_vcenter(),
+    )?;
+
+    let decrease_hovered = hovered == Some(SettingsControl::LoupeZoomDecrease);
+    let decrease_pressed = pressed == Some(SettingsControl::LoupeZoomDecrease) && decrease_hovered;
+    draw_step_button(
+        dc,
+        layout.loupe_zoom_decrease,
+        unit,
+        "-",
+        decrease_enabled,
+        decrease_hovered,
+        decrease_pressed,
+        focused == Some(SettingsControl::LoupeZoomDecrease),
+        &fonts.label,
+    )?;
+    let increase_hovered = hovered == Some(SettingsControl::LoupeZoomIncrease);
+    let increase_pressed = pressed == Some(SettingsControl::LoupeZoomIncrease) && increase_hovered;
+    draw_step_button(
+        dc,
+        layout.loupe_zoom_increase,
+        unit,
+        "+",
+        increase_enabled,
+        increase_hovered,
+        increase_pressed,
+        focused == Some(SettingsControl::LoupeZoomIncrease),
+        &fonts.label,
     )
 }
 
@@ -2407,6 +2627,28 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         surface.focused == Some(SettingsControl::DisableNotifications),
         &fonts,
     )?;
+    let divider_y = ss(layout.disable_notifications.bottom);
+    fill_rect_ss(
+        dc,
+        ss(layout.options_card.left + dip_px(14, dpi)),
+        divider_y,
+        ss(layout.options_card.right - dip_px(14, dpi)),
+        divider_y + (1.0 * unit).round().max(1.0) as i32,
+        col!(divider),
+    )?;
+    draw_loupe_zoom_row(
+        dc,
+        &layout,
+        unit,
+        "放大镜倍数",
+        surface.loupe_zoom_label,
+        surface.loupe_zoom_decrease_enabled,
+        surface.loupe_zoom_increase_enabled,
+        surface.hovered,
+        surface.pressed,
+        surface.focused,
+        &fonts,
+    )?;
 
     // Update card (ADR-0024)
     draw_card(
@@ -2685,24 +2927,34 @@ mod tests {
         assert_eq!(layout.options_card.left, 16);
         assert_eq!(layout.options_card.right, MAIN_CLIENT_WIDTH_DIP - 16);
         assert_eq!(layout.options_card.top, 58);
-        assert_eq!(layout.options_card.bottom, 178);
+        assert_eq!(layout.options_card.bottom, 214);
         assert_eq!(layout.autostart.height(), 36);
         assert_eq!(layout.hide_ui.height(), 36);
         assert_eq!(layout.disable_notifications.height(), 36);
+        assert_eq!(layout.loupe_zoom.height(), 36);
         assert_eq!(layout.autostart.top, 64);
         assert_eq!(layout.autostart.bottom, 100);
         assert_eq!(layout.hide_ui.top, 100);
         assert_eq!(layout.hide_ui.bottom, 136);
         assert_eq!(layout.disable_notifications.top, 136);
         assert_eq!(layout.disable_notifications.bottom, 172);
-        assert_eq!(layout.update.top, 192);
-        assert_eq!(layout.auto_update.bottom, 264);
+        assert_eq!(layout.loupe_zoom.top, 172);
+        assert_eq!(layout.loupe_zoom.bottom, 208);
+        assert_eq!(layout.loupe_zoom_decrease.width(), 30);
+        assert_eq!(layout.loupe_zoom_decrease.height(), 28);
+        assert_eq!(layout.loupe_zoom_increase.width(), 30);
+        assert_eq!(layout.loupe_zoom_increase.height(), 28);
+        assert!(layout.loupe_zoom_decrease.right < layout.loupe_zoom_value.left);
+        assert!(layout.loupe_zoom_value.right < layout.loupe_zoom_increase.left);
+        assert!(layout.loupe_zoom_increase.right < layout.loupe_zoom.right);
+        assert_eq!(layout.update.top, 228);
+        assert_eq!(layout.auto_update.bottom, 300);
         // The footer adapts: it never rides over the status card and keeps
         // its edge margin in short windows (spec 7.1).
         assert!(layout.save.top > layout.status_card.bottom);
         assert!(layout.save.bottom <= MAIN_CLIENT_HEIGHT_DIP - 8);
-        assert_eq!(layout.status_card.top, 278);
-        assert_eq!(layout.status_card.bottom, 330);
+        assert_eq!(layout.status_card.top, 314);
+        assert_eq!(layout.status_card.bottom, 366);
         for control in SettingsControl::TAB_ORDER {
             let rect = layout.rect(control);
             assert!(rect.width() > 0 && rect.height() > 0);
@@ -2950,6 +3202,9 @@ mod tests {
             autostart: true,
             hide_ui: false,
             disable_notifications: false,
+            loupe_zoom_label: "8×",
+            loupe_zoom_decrease_enabled: true,
+            loupe_zoom_increase_enabled: false,
             auto_update: false,
             update_title: "当前版本 0.1.0",
             update_label: "检查更新",
