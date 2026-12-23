@@ -1,6 +1,6 @@
 # ADR-0002：选区确认后可移动/缩放，标注工具不默认选中
 
-- **状态**：已接受
+- **状态**：已接受（选区缩放手柄越过对边时的翻转行为已由 [ADR-0038](0038-selection-resize-flip.md) 修订）
 - **日期**：2026-12-19
 - **决策者**：项目所有者提出，编码代理实施
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[Windows 兼容性](../WINDOWS_COMPATIBILITY.md)

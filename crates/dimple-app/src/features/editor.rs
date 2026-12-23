@@ -25,9 +25,9 @@ use crate::app::{App, GraphicsFailure, Phase, VK_SHIFT, clamp_point, scale_dip};
 
 use super::capture::{
     AdjustGesture, AdjustKind, CaptureState, DEFAULT_OVERLAY_HINT, SelectionHandle,
-    adjust_selection_rect, drag_threshold_crossed, hit_test_selection_handle, overlay_canvas,
-    selection_cursor_shape, selection_handle_rects, selection_handle_size, selection_hint,
-    square_endpoint,
+    adjust_annotation_bounds, adjust_selection_rect, drag_threshold_crossed,
+    hit_test_selection_handle, overlay_canvas, selection_cursor_shape, selection_handle_rects,
+    selection_handle_size, selection_hint, square_endpoint,
 };
 use super::shell::run_effect;
 
@@ -2448,7 +2448,7 @@ pub(in crate::app) fn adjust_annotation(
                 return start.clone();
             };
             let updated_bounds =
-                adjust_selection_rect(start_bounds, AdjustKind::Resize(handle), delta, canvas);
+                adjust_annotation_bounds(start_bounds, AdjustKind::Resize(handle), delta, canvas);
             let mut annotation = start.clone();
             match &mut annotation.shape {
                 AnnotationShape::Rectangle { bounds } | AnnotationShape::Ellipse { bounds } => {

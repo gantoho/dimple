@@ -330,49 +330,105 @@ fn selection_resize_endpoint_locks_corners_and_follows_dragged_edges() {
 
     // Corner handles ignore the grab offset inside the handle.
     assert_eq!(
-        selection_resize_endpoint(selection, SelectionHandle::TopLeft, PointI::new(26, 46)),
+        selection_resize_endpoint(
+            selection,
+            SelectionHandle::TopLeft,
+            PointI::new(26, 46),
+            false,
+            false
+        ),
         PointI::new(20, 40)
     );
     assert_eq!(
-        selection_resize_endpoint(selection, SelectionHandle::TopRight, PointI::new(113, 44)),
+        selection_resize_endpoint(
+            selection,
+            SelectionHandle::TopRight,
+            PointI::new(113, 44),
+            false,
+            false
+        ),
         PointI::new(119, 40)
     );
     assert_eq!(
         selection_resize_endpoint(
             selection,
             SelectionHandle::BottomRight,
-            PointI::new(113, 95)
+            PointI::new(113, 95),
+            false,
+            false
         ),
         PointI::new(119, 99)
     );
     assert_eq!(
-        selection_resize_endpoint(selection, SelectionHandle::BottomLeft, PointI::new(24, 95)),
+        selection_resize_endpoint(
+            selection,
+            SelectionHandle::BottomLeft,
+            PointI::new(24, 95),
+            false,
+            false
+        ),
         PointI::new(20, 99)
     );
 
     // Edge handles slide along the dragged axis and clamp to the range.
     assert_eq!(
-        selection_resize_endpoint(selection, SelectionHandle::Top, PointI::new(77, 44)),
+        selection_resize_endpoint(
+            selection,
+            SelectionHandle::Top,
+            PointI::new(77, 44),
+            false,
+            false
+        ),
         PointI::new(77, 40)
     );
     assert_eq!(
-        selection_resize_endpoint(selection, SelectionHandle::Top, PointI::new(150, 44)),
+        selection_resize_endpoint(
+            selection,
+            SelectionHandle::Top,
+            PointI::new(150, 44),
+            false,
+            false
+        ),
         PointI::new(119, 40)
     );
     assert_eq!(
-        selection_resize_endpoint(selection, SelectionHandle::Bottom, PointI::new(77, 96)),
+        selection_resize_endpoint(
+            selection,
+            SelectionHandle::Bottom,
+            PointI::new(77, 96),
+            false,
+            false
+        ),
         PointI::new(77, 99)
     );
     assert_eq!(
-        selection_resize_endpoint(selection, SelectionHandle::Left, PointI::new(24, 70)),
+        selection_resize_endpoint(
+            selection,
+            SelectionHandle::Left,
+            PointI::new(24, 70),
+            false,
+            false
+        ),
         PointI::new(20, 70)
     );
     assert_eq!(
-        selection_resize_endpoint(selection, SelectionHandle::Left, PointI::new(24, 120)),
+        selection_resize_endpoint(
+            selection,
+            SelectionHandle::Left,
+            PointI::new(24, 120),
+            false,
+            false
+        ),
         PointI::new(20, 99)
     );
     assert_eq!(
-        selection_resize_endpoint(selection, SelectionHandle::Right, PointI::new(113, 70)),
+        selection_resize_endpoint(
+            selection,
+            SelectionHandle::Right,
+            PointI::new(113, 70),
+            false,
+            false
+        ),
         PointI::new(119, 70)
     );
 
@@ -380,9 +436,97 @@ fn selection_resize_endpoint_locks_corners_and_follows_dragged_edges() {
         selection_resize_endpoint(
             RectI::new(0, 0, 0, 0),
             SelectionHandle::BottomRight,
-            PointI::new(5, 6)
+            PointI::new(5, 6),
+            false,
+            false
         ),
         PointI::new(5, 6)
+    );
+}
+
+#[test]
+fn selection_resize_endpoint_follows_flipped_drag_edges() {
+    let start = RectI::new(20, 40, 120, 100);
+
+    // Right edge flipped left of the anchor: the moving included pixel is
+    // the new left boundary.
+    let flipped_right = adjust_selection_rect(
+        start,
+        AdjustKind::Resize(SelectionHandle::Right),
+        PointI::new(-101, -10),
+        RectI::new(0, 0, 200, 150),
+    );
+    assert_eq!(flipped_right, RectI::new(19, 40, 20, 100));
+    assert_eq!(
+        pointer_assist_position(
+            Phase::Editing,
+            Some(0),
+            Some(PointI::new(19, 70)),
+            Some((SelectionHandle::Right, start)),
+            Some(flipped_right),
+            0
+        ),
+        Some(PointI::new(19, 70))
+    );
+
+    // Left edge flipped right: the moving included pixel is right - 1.
+    let flipped_left = adjust_selection_rect(
+        start,
+        AdjustKind::Resize(SelectionHandle::Left),
+        PointI::new(101, 10),
+        RectI::new(0, 0, 200, 150),
+    );
+    assert_eq!(flipped_left, RectI::new(120, 40, 121, 100));
+    assert_eq!(
+        pointer_assist_position(
+            Phase::Editing,
+            Some(0),
+            Some(PointI::new(121, 70)),
+            Some((SelectionHandle::Left, start)),
+            Some(flipped_left),
+            0
+        ),
+        Some(PointI::new(120, 70))
+    );
+
+    // Bottom-right corner flipped on both axes locks onto the new top-left
+    // included pixel; only the flipped axis changes sides.
+    let flipped_both = adjust_selection_rect(
+        start,
+        AdjustKind::Resize(SelectionHandle::BottomRight),
+        PointI::new(-101, -61),
+        RectI::new(0, 0, 200, 150),
+    );
+    assert_eq!(flipped_both, RectI::new(19, 39, 20, 40));
+    assert_eq!(
+        pointer_assist_position(
+            Phase::Editing,
+            Some(0),
+            Some(PointI::new(19, 39)),
+            Some((SelectionHandle::BottomRight, start)),
+            Some(flipped_both),
+            0
+        ),
+        Some(PointI::new(19, 39))
+    );
+
+    let flipped_one_axis = adjust_selection_rect(
+        start,
+        AdjustKind::Resize(SelectionHandle::BottomRight),
+        PointI::new(-101, 5),
+        RectI::new(0, 0, 200, 150),
+    );
+    assert_eq!(flipped_one_axis, RectI::new(19, 40, 20, 105));
+    assert_eq!(
+        pointer_assist_position(
+            Phase::Editing,
+            Some(0),
+            Some(PointI::new(19, 105)),
+            Some((SelectionHandle::BottomRight, start)),
+            Some(flipped_one_axis),
+            0
+        ),
+        Some(PointI::new(19, 104))
     );
 }
 
@@ -408,7 +552,7 @@ fn pointer_assist_locks_onto_the_resize_endpoint_only_on_its_monitor() {
             Phase::Editing,
             Some(0),
             Some(cursor),
-            Some(SelectionHandle::TopLeft),
+            Some((SelectionHandle::TopLeft, selection)),
             Some(selection),
             0
         ),
@@ -419,7 +563,7 @@ fn pointer_assist_locks_onto_the_resize_endpoint_only_on_its_monitor() {
             Phase::Editing,
             Some(0),
             Some(cursor),
-            Some(SelectionHandle::BottomRight),
+            Some((SelectionHandle::BottomRight, selection)),
             Some(selection),
             0
         ),
@@ -446,7 +590,7 @@ fn pointer_assist_locks_onto_the_resize_endpoint_only_on_its_monitor() {
             Phase::Copying,
             Some(0),
             Some(cursor),
-            Some(SelectionHandle::TopLeft),
+            Some((SelectionHandle::TopLeft, selection)),
             Some(selection),
             0
         ),
@@ -486,16 +630,6 @@ fn adjust_selection_rect_resizes_each_edge_with_a_minimum_size() {
         ),
         RectI::new(0, 20, 60, 50)
     );
-    // Dragging past the opposite edge clamps to 1×1 instead of inverting.
-    assert_eq!(
-        adjust_selection_rect(
-            start,
-            AdjustKind::Resize(SelectionHandle::Right),
-            PointI::new(-1000, 0),
-            canvas
-        ),
-        RectI::new(20, 20, 21, 50)
-    );
     assert_eq!(
         adjust_selection_rect(
             start,
@@ -515,6 +649,179 @@ fn adjust_selection_rect_resizes_each_edge_with_a_minimum_size() {
             canvas
         ),
         RectI::new(20, 20, 65, 50)
+    );
+}
+
+#[test]
+fn adjust_selection_rect_flips_across_opposite_edges_and_recovers() {
+    let canvas = RectI::new(0, 0, 100, 80);
+    let start = RectI::new(20, 20, 60, 50);
+
+    // Reaching the opposite edge keeps a 1px-wide rect on the original side.
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::Right),
+            PointI::new(-40, 0),
+            canvas
+        ),
+        RectI::new(20, 20, 21, 50)
+    );
+    // Crossing it flips the dragged right edge to the other side.
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::Right),
+            PointI::new(-41, 0),
+            canvas
+        ),
+        RectI::new(19, 20, 20, 50)
+    );
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::Right),
+            PointI::new(-1000, 0),
+            canvas
+        ),
+        RectI::new(0, 20, 20, 50)
+    );
+
+    // The other three edges flip the same way.
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::Left),
+            PointI::new(41, 0),
+            canvas
+        ),
+        RectI::new(60, 20, 61, 50)
+    );
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::Left),
+            PointI::new(1000, 0),
+            canvas
+        ),
+        RectI::new(60, 20, 100, 50)
+    );
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::Top),
+            PointI::new(0, 31),
+            canvas
+        ),
+        RectI::new(20, 50, 60, 51)
+    );
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::Bottom),
+            PointI::new(0, -31),
+            canvas
+        ),
+        RectI::new(20, 19, 60, 20)
+    );
+
+    // Corners flip each axis independently.
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::BottomRight),
+            PointI::new(-41, -31),
+            canvas
+        ),
+        RectI::new(19, 19, 20, 20)
+    );
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::BottomRight),
+            PointI::new(-41, 5),
+            canvas
+        ),
+        RectI::new(19, 20, 20, 55)
+    );
+    // Dragging back on the snapshot restores the original side without drift.
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::Right),
+            PointI::new(5, 0),
+            canvas
+        ),
+        RectI::new(20, 20, 65, 50)
+    );
+}
+
+#[test]
+fn adjust_selection_rect_flip_clamps_at_canvas_edges() {
+    let canvas = RectI::new(0, 0, 100, 80);
+
+    // Anchor already at the canvas boundary leaves no room to flip, so the
+    // rect stays 1px wide on the anchor's inner side.
+    assert_eq!(
+        adjust_selection_rect(
+            RectI::new(60, 20, 100, 50),
+            AdjustKind::Resize(SelectionHandle::Left),
+            PointI::new(50, 0),
+            canvas
+        ),
+        RectI::new(99, 20, 100, 50)
+    );
+    assert_eq!(
+        adjust_selection_rect(
+            RectI::new(0, 20, 40, 50),
+            AdjustKind::Resize(SelectionHandle::Right),
+            PointI::new(-50, 0),
+            canvas
+        ),
+        RectI::new(0, 20, 1, 50)
+    );
+    assert_eq!(
+        adjust_selection_rect(
+            RectI::new(20, 60, 60, 80),
+            AdjustKind::Resize(SelectionHandle::Top),
+            PointI::new(0, 30),
+            canvas
+        ),
+        RectI::new(20, 79, 60, 80)
+    );
+    assert_eq!(
+        adjust_selection_rect(
+            RectI::new(20, 0, 60, 20),
+            AdjustKind::Resize(SelectionHandle::Bottom),
+            PointI::new(0, -30),
+            canvas
+        ),
+        RectI::new(20, 0, 60, 1)
+    );
+}
+
+#[test]
+fn adjust_annotation_bounds_keeps_clamping_instead_of_flipping() {
+    let canvas = RectI::new(0, 0, 100, 80);
+    let start = RectI::new(20, 20, 60, 50);
+
+    assert_eq!(
+        adjust_annotation_bounds(
+            start,
+            AdjustKind::Resize(SelectionHandle::Right),
+            PointI::new(-1000, 0),
+            canvas
+        ),
+        RectI::new(20, 20, 21, 50)
+    );
+    assert_eq!(
+        adjust_annotation_bounds(
+            start,
+            AdjustKind::Resize(SelectionHandle::Top),
+            PointI::new(0, 1000),
+            canvas
+        ),
+        RectI::new(20, 49, 60, 50)
     );
 }
 

@@ -2294,18 +2294,18 @@ pub(in crate::app) fn pointer_assist_target(
     capture: &CaptureState,
     index: usize,
 ) -> Option<PointI> {
-    let resize_handle = capture
+    let resize = capture
         .adjust
         .as_ref()
         .and_then(|adjust| match adjust.kind {
-            AdjustKind::Resize(handle) => Some(handle),
+            AdjustKind::Resize(handle) => Some((handle, adjust.start_rect)),
             AdjustKind::Move => None,
         });
     pointer_assist_position(
         phase,
         capture.cursor_monitor,
         capture.cursor,
-        resize_handle,
+        resize,
         capture.selection,
         index,
     )
@@ -2315,7 +2315,7 @@ pub(in crate::app) fn pointer_assist_position(
     phase: Phase,
     cursor_monitor: Option<usize>,
     cursor: Option<PointI>,
-    resize_handle: Option<SelectionHandle>,
+    resize: Option<(SelectionHandle, RectI)>,
     selection: Option<RectI>,
     index: usize,
 ) -> Option<PointI> {
@@ -2326,45 +2326,109 @@ pub(in crate::app) fn pointer_assist_position(
     match phase {
         Phase::Selecting => Some(cursor),
         Phase::Editing => {
-            let handle = resize_handle?;
+            let (handle, start) = resize?;
             let selection = selection?;
-            Some(selection_resize_endpoint(selection, handle, cursor))
+            let (flip_x, flip_y) = selection_resize_flips(selection, start, handle);
+            Some(selection_resize_endpoint(
+                selection, handle, cursor, flip_x, flip_y,
+            ))
         }
         _ => None,
     }
+}
+
+fn selection_resize_flips(selection: RectI, start: RectI, handle: SelectionHandle) -> (bool, bool) {
+    let flip_x = match handle {
+        SelectionHandle::TopLeft | SelectionHandle::Left | SelectionHandle::BottomLeft => {
+            selection.left >= start.right
+        }
+        SelectionHandle::TopRight | SelectionHandle::Right | SelectionHandle::BottomRight => {
+            selection.right <= start.left
+        }
+        _ => false,
+    };
+    let flip_y = match handle {
+        SelectionHandle::TopLeft | SelectionHandle::Top | SelectionHandle::TopRight => {
+            selection.top >= start.bottom
+        }
+        SelectionHandle::BottomLeft | SelectionHandle::Bottom | SelectionHandle::BottomRight => {
+            selection.bottom <= start.top
+        }
+        _ => false,
+    };
+    (flip_x, flip_y)
 }
 
 pub(in crate::app) fn selection_resize_endpoint(
     selection: RectI,
     handle: SelectionHandle,
     cursor: PointI,
+    flip_x: bool,
+    flip_y: bool,
 ) -> PointI {
     if selection.is_empty() {
         return cursor;
     }
     let max_x = selection.right.saturating_sub(1);
     let max_y = selection.bottom.saturating_sub(1);
+    let min_x = if flip_x { max_x } else { selection.left };
+    let max_edge_x = if flip_x { selection.left } else { max_x };
+    let min_y = if flip_y { max_y } else { selection.top };
+    let max_edge_y = if flip_y { selection.top } else { max_y };
     match handle {
-        SelectionHandle::TopLeft => PointI::new(selection.left, selection.top),
-        SelectionHandle::Top => PointI::new(cursor.x.clamp(selection.left, max_x), selection.top),
-        SelectionHandle::TopRight => PointI::new(max_x, selection.top),
-        SelectionHandle::Right => PointI::new(max_x, cursor.y.clamp(selection.top, max_y)),
-        SelectionHandle::BottomRight => PointI::new(max_x, max_y),
-        SelectionHandle::Bottom => PointI::new(cursor.x.clamp(selection.left, max_x), max_y),
-        SelectionHandle::BottomLeft => PointI::new(selection.left, max_y),
-        SelectionHandle::Left => PointI::new(selection.left, cursor.y.clamp(selection.top, max_y)),
+        SelectionHandle::TopLeft => PointI::new(min_x, min_y),
+        SelectionHandle::Top => PointI::new(cursor.x.clamp(selection.left, max_x), min_y),
+        SelectionHandle::TopRight => PointI::new(max_edge_x, min_y),
+        SelectionHandle::Right => PointI::new(max_edge_x, cursor.y.clamp(selection.top, max_y)),
+        SelectionHandle::BottomRight => PointI::new(max_edge_x, max_edge_y),
+        SelectionHandle::Bottom => PointI::new(cursor.x.clamp(selection.left, max_x), max_edge_y),
+        SelectionHandle::BottomLeft => PointI::new(min_x, max_edge_y),
+        SelectionHandle::Left => PointI::new(min_x, cursor.y.clamp(selection.top, max_y)),
     }
 }
 
-/// Computes the updated selection for a move/resize gesture from its snapshot,
-/// clamped to the monitor canvas with a minimum size of 1×1 physical pixels.
-/// The result is always recomputed from `start` so dragging past the opposite
-/// edge and back cannot drift or collapse the gesture.
-pub(in crate::app) fn adjust_selection_rect(
+fn resize_axis_min(
+    moving: i32,
+    anchor: i32,
+    canvas_min: i32,
+    canvas_max: i32,
+    allow_flip: bool,
+) -> (i32, i32) {
+    if allow_flip && moving > anchor {
+        if anchor < canvas_max {
+            (anchor, moving.clamp(anchor.saturating_add(1), canvas_max))
+        } else {
+            (anchor.saturating_sub(1), anchor)
+        }
+    } else {
+        (moving.clamp(canvas_min, anchor.saturating_sub(1)), anchor)
+    }
+}
+
+fn resize_axis_max(
+    moving: i32,
+    anchor: i32,
+    canvas_min: i32,
+    canvas_max: i32,
+    allow_flip: bool,
+) -> (i32, i32) {
+    if allow_flip && moving < anchor {
+        if anchor > canvas_min {
+            (moving.clamp(canvas_min, anchor.saturating_sub(1)), anchor)
+        } else {
+            (anchor, anchor.saturating_add(1))
+        }
+    } else {
+        (anchor, moving.clamp(anchor.saturating_add(1), canvas_max))
+    }
+}
+
+fn resize_rect(
     start: RectI,
     kind: AdjustKind,
     delta: PointI,
     canvas: RectI,
+    allow_flip: bool,
 ) -> RectI {
     match kind {
         AdjustKind::Move => {
@@ -2383,33 +2447,78 @@ pub(in crate::app) fn adjust_selection_rect(
             let mut bottom = start.bottom;
             match handle {
                 SelectionHandle::TopLeft | SelectionHandle::Left | SelectionHandle::BottomLeft => {
-                    left = (start.left.saturating_add(delta.x))
-                        .clamp(canvas.left, start.right.saturating_sub(1));
+                    (left, right) = resize_axis_min(
+                        start.left.saturating_add(delta.x),
+                        start.right,
+                        canvas.left,
+                        canvas.right,
+                        allow_flip,
+                    );
                 }
                 SelectionHandle::TopRight
                 | SelectionHandle::Right
                 | SelectionHandle::BottomRight => {
-                    right = (start.right.saturating_add(delta.x))
-                        .clamp(start.left.saturating_add(1), canvas.right);
+                    (left, right) = resize_axis_max(
+                        start.right.saturating_add(delta.x),
+                        start.left,
+                        canvas.left,
+                        canvas.right,
+                        allow_flip,
+                    );
                 }
                 _ => {}
             }
             match handle {
                 SelectionHandle::TopLeft | SelectionHandle::Top | SelectionHandle::TopRight => {
-                    top = (start.top.saturating_add(delta.y))
-                        .clamp(canvas.top, start.bottom.saturating_sub(1));
+                    (top, bottom) = resize_axis_min(
+                        start.top.saturating_add(delta.y),
+                        start.bottom,
+                        canvas.top,
+                        canvas.bottom,
+                        allow_flip,
+                    );
                 }
                 SelectionHandle::BottomLeft
                 | SelectionHandle::Bottom
                 | SelectionHandle::BottomRight => {
-                    bottom = (start.bottom.saturating_add(delta.y))
-                        .clamp(start.top.saturating_add(1), canvas.bottom);
+                    (top, bottom) = resize_axis_max(
+                        start.bottom.saturating_add(delta.y),
+                        start.top,
+                        canvas.top,
+                        canvas.bottom,
+                        allow_flip,
+                    );
                 }
                 _ => {}
             }
             RectI::new(left, top, right, bottom)
         }
     }
+}
+
+/// Computes the updated selection for a move/resize gesture from its snapshot,
+/// clamped to the monitor canvas with a minimum size of 1×1 physical pixels.
+/// Resize gestures may cross the opposite edge and flip to the other side
+/// (ADR-0038); every pointer move recomputes from `start` so dragging across
+/// and back cannot drift or collapse the gesture.
+pub(in crate::app) fn adjust_selection_rect(
+    start: RectI,
+    kind: AdjustKind,
+    delta: PointI,
+    canvas: RectI,
+) -> RectI {
+    resize_rect(start, kind, delta, canvas, true)
+}
+
+/// Bounding-box resize for annotations (ADR-0002): minimum 1×1, clamped to the
+/// canvas, and never flipped past the opposite edge.
+pub(in crate::app) fn adjust_annotation_bounds(
+    start: RectI,
+    kind: AdjustKind,
+    delta: PointI,
+    canvas: RectI,
+) -> RectI {
+    resize_rect(start, kind, delta, canvas, false)
 }
 
 pub(in crate::app) fn selection_hint(selection: Option<RectI>) -> String {
