@@ -171,23 +171,30 @@ crates/
     src/
       main.rs
       lib.rs
-      app.rs            App 状态、事件、Effect 执行
+      app.rs            App 组合根：共享状态、协议常量、事件与 Effect 执行
+      app_tests.rs     不依赖真实窗口的状态机与行为测试
       config.rs         带版本号的本地配置
       error.rs          启动错误
+      jobs.rs           有界后台任务与取消句柄
       logging.rs        大小滚动文件日志
       paths.rs          Known Folder 下的用户数据路径
       features/
-        shell/          托盘命令、单实例命令、热键路由
-        capture/        抓屏会话、遮罩、框选
-        editor/         工具、工具栏、文本编辑、撤销重做
-        pin/            PinManager、贴图窗口
-        preferences/    快捷键/设置页草稿和配置变更
-      ui/               遮罩工具栏等小型自绘控件辅助
+        mod.rs         垂直切片声明
+        shell.rs       启动、主窗口、托盘命令、单实例命令、热键路由
+        capture.rs     抓屏会话、遮罩、框选、放大镜
+        editor.rs      工具、文本编辑、撤销重做、图像合成
+        history.rs     复制历史、全屏历史浮层、预览与缩略图
+        pin.rs         贴图窗口、缩放、透明度、复制与保存
+        preferences.rs 快捷键/设置页草稿和配置变更
+        update.rs      更新检查、下载与安装
+      ui/
+        mod.rs         界面外壳模块声明
+        toolbar.rs     自绘遮罩工具栏布局、绘制与命中测试
 ```
 
 `dimple-app` 同时提供库和最小 `main.rs`，以便对应用状态转换、命令和状态机做不依赖真实窗口的测试。功能按垂直切片组织在 `features/` 内；不要按“所有窗口类”“所有 handler”横向拆成难以追踪的层。
 
-上面的文件树是目标模块布局，不要求一个里程碑一次补齐所有文件；尚未实现的功能不要创建空文件占位。当前已实现的模块位于 `dimple-core::{annotation, error, geometry, image}`、`dimple-win::{os, monitor, capture_gdi, window, window_regions, controls, text_input, ime, filedialog, toolbar, app_ui, client, layered, gdi, paths, clipboard, hotkey, theme, pin, tray, single_instance, autostart}`、`dimple-render::{gpu, overlay, annotations, offscreen, text_raster, image_io}` 以及 `dimple-app::{app, cli, config, logging, paths, error}`。已经跑通“控制窗口 → 托盘/截图热键 → 抓屏工作线程 → 单显示器框选 → 工作线程准备 DIBV5+PNG → UI 线程发布剪贴板”的最小路径；单实例互斥、显示窗口/`--capture`/`--settings`/`--pin-clipboard` 转发、按配置注册截图、贴图与历史热键、自绘客户区的单一主窗口（首页/快捷键/设置三页全局 Tab 及并列于 Tab 栏的头部窗口动作，ADR-0008、ADR-0009、ADR-0010、ADR-0011；全局头部品牌区与热键 chip 已移除、Logo 驱动 exe/窗口/托盘图标，ADR-0012；Tab 栏左对齐与 `760 × 320` DIP 紧凑布局，ADR-0013、ADR-0015；主窗口极简视觉与极致精简内容，ADR-0014、ADR-0015；客户区收窄为 `520 × 300` DIP、卡片采用左右行式紧凑布局、快捷键页三热键字段并跟随系统浅/深色主题，ADR-0016、ADR-0017、ADR-0018；含独立快捷键页、热键录制和开机自启）、启动错误托盘通知以及选区 PNG 保存（`Ctrl+S`、系统另存对话框、异步写入）也已接入。截图会话还会在抓屏时快照顶层窗口几何，供悬停自动识别和点击选中；选区确认后会显示独立工具栏，已接入矩形/椭圆/直线/箭头/画笔/荧光笔/马赛克、颜色/线宽切换、撤销/重做、复制、贴图、保存和取消，并把已提交标注渲染进最终复制/保存/贴图图片。贴图已按 ADR-0019 接入截图 `Ctrl+T`/编辑态贴图热键/工具栏贴图、空闲全局热键、托盘菜单与 `--pin-clipboard`，支持剪贴板 PNG/DIBV5/DIB 图片读取、分层窗口/阴影、拖动、左键双击/右键菜单/`Alt+F4` 关闭、`Ctrl`+滚轮缩放、复制、另存为、多贴图及显示器变化回落；编辑态贴图热键在创建贴图后会复用贴图复制任务把最终图片写入剪贴板，便于贴图关闭后继续贴出；同一图片同时只保留一个贴图，重复创建不新增窗口并给出提示。文本工具已接入透明原生 EDIT 输入（输入法候选面板、自动扩展、点击定位光标、右键拖动/取消）与原位重新编辑。
+上面的文件树是目标模块布局，不要求一个里程碑一次补齐所有文件；尚未实现的功能不要创建空文件占位。当前已实现的模块位于 `dimple-core::{annotation, error, geometry, image}`、`dimple-win::{os, monitor, capture_gdi, window, window_regions, controls, text_input, ime, filedialog, toolbar, app_ui, client, layered, gdi, paths, clipboard, hotkey, theme, pin, tray, single_instance, autostart}`、`dimple-render::{gpu, overlay, annotations, offscreen, text_raster, image_io}` 以及 `dimple-app::{app, cli, config, logging, paths, error, jobs}`（组合根内的功能切片为 `app::features::{capture, editor, history, pin, preferences, shell, update}`，界面外壳为 `app::ui::toolbar`）。已经跑通“控制窗口 → 托盘/截图热键 → 抓屏工作线程 → 单显示器框选 → 工作线程准备 DIBV5+PNG → UI 线程发布剪贴板”的最小路径；单实例互斥、显示窗口/`--capture`/`--settings`/`--pin-clipboard` 转发、按配置注册截图、贴图与历史热键、自绘客户区的单一主窗口（首页/快捷键/设置三页全局 Tab 及并列于 Tab 栏的头部窗口动作，ADR-0008、ADR-0009、ADR-0010、ADR-0011；全局头部品牌区与热键 chip 已移除、Logo 驱动 exe/窗口/托盘图标，ADR-0012；Tab 栏左对齐与 `760 × 320` DIP 紧凑布局，ADR-0013、ADR-0015；主窗口极简视觉与极致精简内容，ADR-0014、ADR-0015；客户区收窄为 `520 × 300` DIP、卡片采用左右行式紧凑布局、快捷键页三热键字段并跟随系统浅/深色主题，ADR-0016、ADR-0017、ADR-0018；含独立快捷键页、热键录制和开机自启）、启动错误托盘通知以及选区 PNG 保存（`Ctrl+S`、系统另存对话框、异步写入）也已接入。截图会话还会在抓屏时快照顶层窗口几何，供悬停自动识别和点击选中；选区确认后会显示独立工具栏，已接入矩形/椭圆/直线/箭头/画笔/荧光笔/马赛克、颜色/线宽切换、撤销/重做、复制、贴图、保存和取消，并把已提交标注渲染进最终复制/保存/贴图图片。贴图已按 ADR-0019 接入截图 `Ctrl+T`/编辑态贴图热键/工具栏贴图、空闲全局热键、托盘菜单与 `--pin-clipboard`，支持剪贴板 PNG/DIBV5/DIB 图片读取、分层窗口/阴影、拖动、左键双击/右键菜单/`Alt+F4` 关闭、`Ctrl`+滚轮缩放、复制、另存为、多贴图及显示器变化回落；编辑态贴图热键在创建贴图后会复用贴图复制任务把最终图片写入剪贴板，便于贴图关闭后继续贴出；同一图片同时只保留一个贴图，重复创建不新增窗口并给出提示。文本工具已接入透明原生 EDIT 输入（输入法候选面板、自动扩展、点击定位光标、右键拖动/取消）与原位重新编辑。
 
 ### 3.2 依赖与 FFI 规则
 

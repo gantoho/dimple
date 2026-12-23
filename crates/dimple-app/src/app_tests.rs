@@ -1,0 +1,2666 @@
+use std::cell::RefCell;
+use std::fs;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use dimple_core::{Annotation, AnnotationShape, Bitmap, PointI, RectI, SizeU};
+use dimple_render::{MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES};
+use dimple_win::app_ui::{HotkeyControl, MainTab, hotkey_layout, tab_bar_layout};
+use dimple_win::hotkey::HotkeyBinding;
+use dimple_win::monitor::MonitorInfo;
+use dimple_win::os::ComApartment;
+use dimple_win::toolbar::hsv_to_argb;
+use dimple_win::window::{KeyModifiers, WindowEvent, WindowEventKind};
+use dimple_win::window_regions::{WindowRegion, WindowRegionKind};
+
+use crate::AppContext;
+
+use super::features::capture::*;
+use super::features::editor::*;
+use super::features::history::*;
+use super::features::pin::*;
+use super::features::preferences::*;
+use super::features::shell::*;
+use super::ui::toolbar::*;
+use super::*;
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn test_dir(name: &str) -> PathBuf {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::var_os("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("target")
+                .join("test-tmp")
+        });
+    let path = root.join(format!(
+        "dimple-save-test-{}-{id}-{name}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).expect("create save test directory");
+    path
+}
+
+fn region(left: i32, top: i32, right: i32, bottom: i32) -> WindowRegion {
+    WindowRegion {
+        bounds: RectI::new(left, top, right, bottom),
+        kind: WindowRegionKind::Candidate,
+        window: 1,
+    }
+}
+
+fn blocker(left: i32, top: i32, right: i32, bottom: i32) -> WindowRegion {
+    WindowRegion {
+        bounds: RectI::new(left, top, right, bottom),
+        kind: WindowRegionKind::Blocker,
+        window: 0,
+    }
+}
+
+fn ignored(left: i32, top: i32, right: i32, bottom: i32) -> WindowRegion {
+    WindowRegion {
+        bounds: RectI::new(left, top, right, bottom),
+        kind: WindowRegionKind::Ignored,
+        window: 0,
+    }
+}
+
+fn preview_rect_at(regions: &[WindowRegion], monitor: RectI, pointer: PointI) -> Option<RectI> {
+    let window = window_region_at(regions, monitor, pointer)?;
+    refined_preview_rect(&window, None, monitor, pointer)
+}
+
+#[test]
+fn hover_region_picks_the_topmost_window_under_the_pointer() {
+    let monitor = RectI::new(0, 0, 100, 100);
+    let regions = [region(10, 10, 80, 80), region(20, 20, 60, 60)];
+
+    assert_eq!(
+        preview_rect_at(&regions, monitor, PointI::new(30, 30)),
+        Some(RectI::new(10, 10, 80, 80))
+    );
+    assert_eq!(
+        preview_rect_at(&regions, monitor, PointI::new(70, 70)),
+        Some(RectI::new(10, 10, 80, 80))
+    );
+    assert_eq!(
+        preview_rect_at(&regions, monitor, PointI::new(90, 90)),
+        None
+    );
+}
+
+#[test]
+fn hover_region_skips_ignored_surfaces_but_respects_blockers() {
+    let monitor = RectI::new(0, 0, 100, 100);
+    let ignored_overlay = ignored(0, 0, 100, 100);
+    let candidate = region(10, 10, 50, 50);
+    let blocker = blocker(0, 0, 100, 100);
+
+    assert_eq!(
+        preview_rect_at(&[ignored_overlay, candidate], monitor, PointI::new(20, 20)),
+        Some(RectI::new(10, 10, 50, 50))
+    );
+    assert_eq!(
+        preview_rect_at(&[blocker, candidate], monitor, PointI::new(20, 20)),
+        None
+    );
+    assert_eq!(
+        preview_rect_at(
+            &[ignored_overlay, candidate, blocker],
+            monitor,
+            PointI::new(20, 20)
+        ),
+        Some(RectI::new(10, 10, 50, 50))
+    );
+}
+
+#[test]
+fn hover_region_clips_to_the_monitor_and_converts_to_local_pixels() {
+    let monitor = RectI::new(100, 200, 300, 400);
+    let regions = [region(80, 180, 350, 450)];
+
+    assert_eq!(
+        preview_rect_at(&regions, monitor, PointI::new(150, 250)),
+        Some(RectI::new(0, 0, 200, 200))
+    );
+}
+
+#[test]
+fn hover_region_handles_negative_monitor_origins_and_outside_points() {
+    let monitor = RectI::new(-1920, 0, 0, 1080);
+    let regions = [region(-1900, 100, -100, 500)];
+
+    assert_eq!(
+        preview_rect_at(&regions, monitor, PointI::new(-1800, 200)),
+        Some(RectI::new(20, 100, 1820, 500))
+    );
+    assert_eq!(
+        preview_rect_at(&regions, monitor, PointI::new(10, 200)),
+        None
+    );
+}
+
+#[test]
+fn refined_preview_selects_the_smallest_subregion_under_the_pointer() {
+    let monitor = RectI::new(0, 0, 1000, 800);
+    let window = region(100, 100, 900, 700);
+    let refinement = WindowRefinement::Ready(vec![
+        RectI::new(100, 100, 400, 700),
+        RectI::new(400, 100, 900, 500),
+        RectI::new(420, 120, 600, 300),
+    ]);
+
+    // Sidebar region.
+    assert_eq!(
+        refined_preview_rect(&window, Some(&refinement), monitor, PointI::new(200, 400)),
+        Some(RectI::new(100, 100, 400, 700))
+    );
+    // Editor region outside the inner group.
+    assert_eq!(
+        refined_preview_rect(&window, Some(&refinement), monitor, PointI::new(700, 400)),
+        Some(RectI::new(400, 100, 900, 500))
+    );
+    // Nested group wins over the larger editor region.
+    assert_eq!(
+        refined_preview_rect(&window, Some(&refinement), monitor, PointI::new(500, 200)),
+        Some(RectI::new(420, 120, 600, 300))
+    );
+    // Gaps inside the window fall back to the whole window.
+    assert_eq!(
+        refined_preview_rect(&window, Some(&refinement), monitor, PointI::new(700, 600)),
+        Some(RectI::new(100, 100, 900, 700))
+    );
+}
+
+#[test]
+fn refined_preview_falls_back_while_pending_unavailable_or_without_hit() {
+    let monitor = RectI::new(0, 0, 1000, 800);
+    let window = region(100, 100, 900, 700);
+    let pointer = PointI::new(200, 200);
+
+    assert_eq!(
+        refined_preview_rect(&window, Some(&WindowRefinement::Pending), monitor, pointer),
+        Some(RectI::new(100, 100, 900, 700))
+    );
+    assert_eq!(
+        refined_preview_rect(
+            &window,
+            Some(&WindowRefinement::Unavailable),
+            monitor,
+            pointer
+        ),
+        Some(RectI::new(100, 100, 900, 700))
+    );
+    let empty = WindowRefinement::Ready(Vec::new());
+    assert_eq!(
+        refined_preview_rect(&window, Some(&empty), monitor, pointer),
+        Some(RectI::new(100, 100, 900, 700))
+    );
+}
+
+#[test]
+fn refined_preview_clips_subregions_to_the_monitor_and_window() {
+    let monitor = RectI::new(100, 200, 300, 400);
+    let window = region(80, 180, 350, 450);
+    // A stale/oversized subregion is clipped to both the window and monitor.
+    let refinement = WindowRefinement::Ready(vec![RectI::new(0, 0, 400, 500)]);
+
+    assert_eq!(
+        refined_preview_rect(&window, Some(&refinement), monitor, PointI::new(150, 250)),
+        Some(RectI::new(0, 0, 200, 200))
+    );
+    // A subregion outside the monitor never becomes a preview.
+    let off_monitor = WindowRefinement::Ready(vec![RectI::new(250, 300, 340, 440)]);
+    assert_eq!(
+        refined_preview_rect(&window, Some(&off_monitor), monitor, PointI::new(150, 250)),
+        Some(RectI::new(0, 0, 200, 200))
+    );
+}
+
+#[test]
+fn drag_threshold_requires_movement_in_either_axis() {
+    let threshold = PointI::new(4, 4);
+    let anchor = PointI::new(10, 10);
+
+    assert!(!drag_threshold_crossed(
+        anchor,
+        PointI::new(13, 13),
+        threshold
+    ));
+    assert!(drag_threshold_crossed(
+        anchor,
+        PointI::new(14, 10),
+        threshold
+    ));
+    assert!(drag_threshold_crossed(
+        anchor,
+        PointI::new(10, 14),
+        threshold
+    ));
+    assert!(drag_threshold_crossed(
+        anchor,
+        PointI::new(5, 10),
+        threshold
+    ));
+}
+
+#[test]
+fn selection_hint_shows_dimensions_and_save_action() {
+    assert_eq!(selection_hint(None), DEFAULT_OVERLAY_HINT);
+    assert_eq!(
+        selection_hint(Some(RectI::new(10, 20, 110, 70))),
+        "100×50 · 拖动调整选区，工具栏选择工具标注 · Enter/Ctrl+C 复制 · Ctrl+S 保存 · Esc 取消"
+    );
+}
+
+#[test]
+fn selection_handles_are_hit_by_the_nearest_center() {
+    let selection = RectI::new(10, 10, 50, 40);
+
+    assert_eq!(
+        hit_test_selection_handle(selection, PointI::new(49, 39), 6),
+        Some(SelectionHandle::BottomRight)
+    );
+    assert_eq!(
+        hit_test_selection_handle(selection, PointI::new(52, 42), 6),
+        Some(SelectionHandle::BottomRight)
+    );
+    assert_eq!(
+        hit_test_selection_handle(selection, PointI::new(29, 8), 6),
+        Some(SelectionHandle::Top)
+    );
+    // A corner point near both the corner and the top edge picks the
+    // nearer center (and corners win ties).
+    assert_eq!(
+        hit_test_selection_handle(selection, PointI::new(13, 10), 6),
+        Some(SelectionHandle::TopLeft)
+    );
+    assert_eq!(
+        hit_test_selection_handle(selection, PointI::new(30, 25), 6),
+        None
+    );
+    assert_eq!(
+        hit_test_selection_handle(selection, PointI::new(49, 39), 2),
+        Some(SelectionHandle::BottomRight)
+    );
+    assert_eq!(
+        hit_test_selection_handle(selection, PointI::new(45, 35), 2),
+        None
+    );
+
+    // Degenerate selections resolve overlapping centers to a corner.
+    let tiny = RectI::new(0, 0, 2, 2);
+    assert_eq!(
+        hit_test_selection_handle(tiny, PointI::new(0, 0), 8),
+        Some(SelectionHandle::TopLeft)
+    );
+}
+
+#[test]
+fn adjust_selection_rect_moves_within_the_canvas() {
+    let canvas = RectI::new(0, 0, 100, 80);
+    let start = RectI::new(10, 10, 50, 40);
+
+    assert_eq!(
+        adjust_selection_rect(start, AdjustKind::Move, PointI::new(5, -3), canvas),
+        RectI::new(15, 7, 55, 37)
+    );
+    assert_eq!(
+        adjust_selection_rect(start, AdjustKind::Move, PointI::new(-100, -100), canvas),
+        RectI::new(0, 0, 40, 30)
+    );
+    assert_eq!(
+        adjust_selection_rect(start, AdjustKind::Move, PointI::new(100, 100), canvas),
+        RectI::new(60, 50, 100, 80)
+    );
+}
+
+#[test]
+fn selection_resize_endpoint_locks_corners_and_follows_dragged_edges() {
+    // Half-open selection [20, 120) x [40, 100): the last included pixel
+    // is (119, 99).
+    let selection = RectI::new(20, 40, 120, 100);
+
+    // Corner handles ignore the grab offset inside the handle.
+    assert_eq!(
+        selection_resize_endpoint(selection, SelectionHandle::TopLeft, PointI::new(26, 46)),
+        PointI::new(20, 40)
+    );
+    assert_eq!(
+        selection_resize_endpoint(selection, SelectionHandle::TopRight, PointI::new(113, 44)),
+        PointI::new(119, 40)
+    );
+    assert_eq!(
+        selection_resize_endpoint(
+            selection,
+            SelectionHandle::BottomRight,
+            PointI::new(113, 95)
+        ),
+        PointI::new(119, 99)
+    );
+    assert_eq!(
+        selection_resize_endpoint(selection, SelectionHandle::BottomLeft, PointI::new(24, 95)),
+        PointI::new(20, 99)
+    );
+
+    // Edge handles slide along the dragged axis and clamp to the range.
+    assert_eq!(
+        selection_resize_endpoint(selection, SelectionHandle::Top, PointI::new(77, 44)),
+        PointI::new(77, 40)
+    );
+    assert_eq!(
+        selection_resize_endpoint(selection, SelectionHandle::Top, PointI::new(150, 44)),
+        PointI::new(119, 40)
+    );
+    assert_eq!(
+        selection_resize_endpoint(selection, SelectionHandle::Bottom, PointI::new(77, 96)),
+        PointI::new(77, 99)
+    );
+    assert_eq!(
+        selection_resize_endpoint(selection, SelectionHandle::Left, PointI::new(24, 70)),
+        PointI::new(20, 70)
+    );
+    assert_eq!(
+        selection_resize_endpoint(selection, SelectionHandle::Left, PointI::new(24, 120)),
+        PointI::new(20, 99)
+    );
+    assert_eq!(
+        selection_resize_endpoint(selection, SelectionHandle::Right, PointI::new(113, 70)),
+        PointI::new(119, 70)
+    );
+
+    assert_eq!(
+        selection_resize_endpoint(
+            RectI::new(0, 0, 0, 0),
+            SelectionHandle::BottomRight,
+            PointI::new(5, 6)
+        ),
+        PointI::new(5, 6)
+    );
+}
+
+#[test]
+fn pointer_assist_locks_onto_the_resize_endpoint_only_on_its_monitor() {
+    let selection = RectI::new(100, 200, 300, 260);
+    let cursor = PointI::new(106, 206);
+
+    // Selecting: follows the raw cursor on its own monitor.
+    assert_eq!(
+        pointer_assist_position(Phase::Selecting, Some(1), Some(cursor), None, None, 1),
+        Some(cursor)
+    );
+    assert_eq!(
+        pointer_assist_position(Phase::Selecting, Some(1), Some(cursor), None, None, 0),
+        None
+    );
+
+    // Editing with a resize gesture: locks onto the handle's endpoint
+    // even though the cursor sits inside the handle.
+    assert_eq!(
+        pointer_assist_position(
+            Phase::Editing,
+            Some(0),
+            Some(cursor),
+            Some(SelectionHandle::TopLeft),
+            Some(selection),
+            0
+        ),
+        Some(PointI::new(100, 200))
+    );
+    assert_eq!(
+        pointer_assist_position(
+            Phase::Editing,
+            Some(0),
+            Some(cursor),
+            Some(SelectionHandle::BottomRight),
+            Some(selection),
+            0
+        ),
+        Some(PointI::new(299, 259))
+    );
+
+    // Editing without resizing the selection (move gesture / no gesture)
+    // hides the magnifier.
+    assert_eq!(
+        pointer_assist_position(
+            Phase::Editing,
+            Some(0),
+            Some(cursor),
+            None,
+            Some(selection),
+            0
+        ),
+        None
+    );
+
+    // Other phases never show it.
+    assert_eq!(
+        pointer_assist_position(
+            Phase::Copying,
+            Some(0),
+            Some(cursor),
+            Some(SelectionHandle::TopLeft),
+            Some(selection),
+            0
+        ),
+        None
+    );
+}
+
+#[test]
+fn adjust_selection_rect_resizes_each_edge_with_a_minimum_size() {
+    let canvas = RectI::new(0, 0, 100, 80);
+    let start = RectI::new(20, 20, 60, 50);
+
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::TopLeft),
+            PointI::new(10, 5),
+            canvas
+        ),
+        RectI::new(30, 25, 60, 50)
+    );
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::BottomRight),
+            PointI::new(100, 100),
+            canvas
+        ),
+        RectI::new(20, 20, 100, 80)
+    );
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::Left),
+            PointI::new(-100, 0),
+            canvas
+        ),
+        RectI::new(0, 20, 60, 50)
+    );
+    // Dragging past the opposite edge clamps to 1×1 instead of inverting.
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::Right),
+            PointI::new(-1000, 0),
+            canvas
+        ),
+        RectI::new(20, 20, 21, 50)
+    );
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::Top),
+            PointI::new(0, -1000),
+            canvas
+        ),
+        RectI::new(20, 0, 60, 50)
+    );
+    // The gesture is recomputed from the snapshot, so it recovers after
+    // overshooting.
+    assert_eq!(
+        adjust_selection_rect(
+            start,
+            AdjustKind::Resize(SelectionHandle::Right),
+            PointI::new(5, 0),
+            canvas
+        ),
+        RectI::new(20, 20, 65, 50)
+    );
+}
+
+#[test]
+fn tool_toggle_returns_to_adjust_mode() {
+    assert_eq!(
+        next_annotation_tool(None, AnnotationTool::Rectangle),
+        Some(AnnotationTool::Rectangle)
+    );
+    assert_eq!(
+        next_annotation_tool(Some(AnnotationTool::Rectangle), AnnotationTool::Rectangle),
+        None
+    );
+    assert_eq!(
+        next_annotation_tool(Some(AnnotationTool::Rectangle), AnnotationTool::Ellipse),
+        Some(AnnotationTool::Ellipse)
+    );
+}
+
+#[test]
+fn save_destination_requires_a_png_extension() {
+    let dir = PathBuf::from(r"C:\screenshots");
+
+    assert_eq!(
+        normalize_png_destination(dir.join("shot.png")).expect("png path"),
+        dir.join("shot.png")
+    );
+    assert_eq!(
+        normalize_png_destination(dir.join("shot.PNG")).expect("uppercase png path"),
+        dir.join("shot.PNG")
+    );
+    assert_eq!(
+        normalize_png_destination(dir.join("shot")).expect("extensionless path"),
+        dir.join("shot.png")
+    );
+    assert!(normalize_png_destination(dir.join("shot.jpg")).is_err());
+    assert!(normalize_png_destination(PathBuf::from(r"C:\")).is_err());
+}
+
+#[test]
+fn save_worker_writes_a_png_temporary_file() {
+    let dir = test_dir("worker-success");
+    let destination = dir.join("shot.png");
+    let image = Bitmap::from_bgra8(2, 2, vec![255; 16]).expect("test image");
+
+    let temporary = save_image_to_temp(&image, &destination).expect("write temporary png");
+    assert_eq!(temporary, temp_save_path(&destination));
+    let bytes = fs::read(&temporary).expect("read temporary png");
+    assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+    assert!(!destination.exists());
+    fs::remove_dir_all(dir).expect("remove save test directory");
+}
+
+#[test]
+fn toolbar_layout_lists_all_actions_and_tracks_history_enablement() {
+    let (buttons, width, height) = toolbar_buttons(false, false, false, 96);
+    assert_eq!(buttons.len(), 18);
+    assert_eq!(width, 742);
+    assert_eq!(height, 44);
+    assert_eq!(
+        buttons.first().map(|button| button.command),
+        Some(ToolbarCommand::Selection)
+    );
+    assert_eq!(
+        buttons.last().map(|button| button.command),
+        Some(ToolbarCommand::Cancel)
+    );
+    assert!(
+        buttons
+            .iter()
+            .any(|button| button.command == ToolbarCommand::Tool(AnnotationTool::Text))
+    );
+    assert!(
+        buttons
+            .iter()
+            .any(|button| button.command == ToolbarCommand::Tool(AnnotationTool::Highlighter))
+    );
+    assert!(
+        buttons
+            .iter()
+            .any(|button| button.command == ToolbarCommand::Tool(AnnotationTool::Mosaic))
+    );
+    assert!(buttons.iter().any(
+        |button| button.command == ToolbarCommand::ToggleStylePanel(StylePanelKind::Color)
+    ));
+    assert!(buttons.iter().any(|button| {
+        button.command == ToolbarCommand::ToggleStylePanel(StylePanelKind::StrokeWidth)
+    }));
+    let delete = buttons
+        .iter()
+        .find(|button| button.command == ToolbarCommand::Delete)
+        .expect("delete button");
+    assert_eq!(delete.label, "删除");
+    assert!(!delete.enabled);
+    assert!(!delete.starts_group);
+    let copy = buttons
+        .iter()
+        .find(|button| button.command == ToolbarCommand::Copy)
+        .expect("copy button");
+    assert!(copy.primary);
+    assert!(copy.show_label);
+    assert_eq!(copy.label, "复制");
+    assert_eq!(
+        buttons.iter().filter(|button| button.starts_group).count(),
+        4
+    );
+    assert_eq!(buttons[0].bounds, RectI::new(6, 6, 38, 38));
+    assert_eq!(buttons[8].bounds, RectI::new(286, 6, 318, 38));
+    assert_eq!(buttons[13].bounds, RectI::new(480, 6, 512, 38));
+    assert_eq!(buttons[14].bounds, RectI::new(522, 6, 594, 38));
+    assert_eq!(buttons[15].bounds, RectI::new(596, 6, 668, 38));
+    assert_eq!(buttons[16].bounds, RectI::new(670, 6, 702, 38));
+    assert_eq!(buttons[17].bounds, RectI::new(704, 6, 736, 38));
+    let pin = buttons
+        .iter()
+        .find(|button| button.command == ToolbarCommand::Pin)
+        .expect("pin button");
+    assert!(pin.primary);
+    assert!(pin.show_label);
+    assert_eq!(pin.label, "贴图");
+
+    let undo = buttons
+        .iter()
+        .find(|button| button.command == ToolbarCommand::Undo)
+        .expect("undo button");
+    let redo = buttons
+        .iter()
+        .find(|button| button.command == ToolbarCommand::Redo)
+        .expect("redo button");
+    assert!(!undo.enabled);
+    assert!(!redo.enabled);
+
+    let (buttons, width, height) = toolbar_buttons(true, true, true, 192);
+    assert_eq!(width, 1484);
+    assert_eq!(height, 88);
+    assert!(
+        buttons
+            .iter()
+            .find(|button| button.command == ToolbarCommand::Undo)
+            .is_some_and(|button| button.enabled)
+    );
+    assert!(
+        buttons
+            .iter()
+            .find(|button| button.command == ToolbarCommand::Redo)
+            .is_some_and(|button| button.enabled)
+    );
+    assert!(
+        buttons
+            .iter()
+            .find(|button| button.command == ToolbarCommand::Delete)
+            .is_some_and(|button| button.enabled)
+    );
+    assert!(buttons.iter().all(|button| !button.bounds.is_empty()));
+}
+
+#[test]
+fn style_panel_layout_lists_presets_picker_and_stroke_options() {
+    let color_panel = build_panel_layout(StylePanelKind::Color, 96);
+    assert_eq!(color_panel.title, "颜色");
+    assert_eq!(color_panel.width, 300);
+    assert_eq!(color_panel.height, 214);
+    assert_eq!(color_panel.items.len(), 5);
+    assert!(color_panel.slider.is_none());
+    assert_eq!(color_panel.items.len(), ANNOTATION_PRESET_COLORS.len());
+    for (index, item) in color_panel.items.iter().enumerate() {
+        let color = ANNOTATION_PRESET_COLORS[index];
+        assert_eq!(item.command, ToolbarCommand::SelectColor(color));
+        assert_eq!(item.entry, ToolbarPanelEntryLayout::Swatch(color));
+        let left = 10 + index as i32 * 32;
+        assert_eq!(item.bounds, RectI::new(left, 28, left + 26, 54));
+    }
+    let picker = color_panel.color_picker.expect("color picker");
+    assert_eq!(picker.area, RectI::new(10, 64, 290, 184));
+    assert_eq!(picker.hue, RectI::new(10, 192, 290, 206));
+    assert_eq!(picker.hue_hit, RectI::new(10, 185, 290, 213));
+
+    let stroke_panel = build_panel_layout(StylePanelKind::StrokeWidth, 96);
+    assert_eq!(stroke_panel.title, "线条粗细");
+    assert_eq!(stroke_panel.width, 300);
+    assert_eq!(stroke_panel.height, 104);
+    assert!(stroke_panel.color_picker.is_none());
+    assert_eq!(
+        stroke_panel.items.len(),
+        ANNOTATION_STROKE_WIDTH_PRESETS_DIP.len()
+    );
+    for (index, item) in stroke_panel.items.iter().enumerate() {
+        let width_dip = ANNOTATION_STROKE_WIDTH_PRESETS_DIP[index];
+        assert_eq!(item.command, ToolbarCommand::SelectStrokeWidth(width_dip));
+        assert_eq!(item.entry, ToolbarPanelEntryLayout::Stroke(width_dip));
+        let left = 10 + index as i32 * 72;
+        assert_eq!(item.bounds, RectI::new(left, 28, left + 64, 56));
+    }
+    let slider = stroke_panel.slider.expect("stroke slider");
+    assert_eq!(slider.track, RectI::new(19, 68, 281, 96));
+    assert_eq!(slider.min_dip, 1);
+    assert_eq!(slider.max_dip, 24);
+}
+
+#[test]
+fn hsv_conversion_and_picker_mapping_stay_clamped() {
+    let (hue, saturation, value) = argb_to_hsv(DEFAULT_ANNOTATION_COLOR);
+    assert!((hue - 3.188).abs() < 0.01, "hue = {hue}");
+    assert!((saturation - 207.0 / 255.0).abs() < 0.001);
+    assert!((value - 1.0).abs() < 0.001);
+    assert_eq!(
+        hsv_to_argb(hue, saturation, value),
+        DEFAULT_ANNOTATION_COLOR
+    );
+    assert_eq!(argb_to_hsv(0xFFFF0000), (0.0, 1.0, 1.0));
+    assert_eq!(argb_to_hsv(0xFF00FF00), (120.0, 1.0, 1.0));
+    assert_eq!(argb_to_hsv(0xFF0000FF), (240.0, 1.0, 1.0));
+    let (gray_hue, gray_saturation, gray_value) = argb_to_hsv(0xFF808080);
+    assert_eq!(gray_hue, 0.0);
+    assert_eq!(gray_saturation, 0.0);
+    assert!((gray_value - 128.0 / 255.0).abs() < 0.001);
+    assert_eq!(argb_to_hsv(0xFF000000), (0.0, 0.0, 0.0));
+
+    let panel = build_panel_layout(StylePanelKind::Color, 96);
+    let picker = panel.color_picker.expect("color picker");
+    assert_eq!(
+        color_picker_sv(picker.area, PointI::new(picker.area.left, picker.area.top)),
+        (0.0, 1.0)
+    );
+    assert_eq!(
+        color_picker_sv(
+            picker.area,
+            PointI::new(picker.area.right, picker.area.bottom)
+        ),
+        (1.0, 0.0)
+    );
+    assert_eq!(
+        color_picker_sv(
+            picker.area,
+            PointI::new(picker.area.left - 50, picker.area.top - 50)
+        ),
+        (0.0, 1.0)
+    );
+    assert_eq!(
+        color_picker_sv(
+            picker.area,
+            PointI::new(picker.area.right + 50, picker.area.bottom + 50)
+        ),
+        (1.0, 0.0)
+    );
+    let center = PointI::new(
+        picker.area.left + picker.area.width() / 2,
+        picker.area.top + picker.area.height() / 2,
+    );
+    let (mid_saturation, mid_value) = color_picker_sv(picker.area, center);
+    assert!((mid_saturation - 0.5).abs() < 0.001);
+    assert!((mid_value - 0.5).abs() < 0.001);
+
+    assert_eq!(
+        color_picker_hue(picker.hue, PointI::new(picker.hue.left, 0)),
+        0.0
+    );
+    assert_eq!(
+        color_picker_hue(picker.hue, PointI::new(picker.hue.right, 0)),
+        360.0
+    );
+    let hue_mid = picker.hue.left + picker.hue.width() / 2;
+    assert!((color_picker_hue(picker.hue, PointI::new(hue_mid, 0)) - 180.0).abs() < 0.001);
+    assert_eq!(
+        color_picker_hue(picker.hue, PointI::new(picker.hue.left - 50, 0)),
+        0.0
+    );
+    assert_eq!(
+        color_picker_hue(picker.hue, PointI::new(picker.hue.right + 50, 0)),
+        360.0
+    );
+}
+
+#[test]
+fn stroke_slider_maps_pointer_x_to_a_clamped_width() {
+    let panel = build_panel_layout(StylePanelKind::StrokeWidth, 96);
+    let slider = panel.slider.expect("stroke slider");
+    let y = slider.track.top + 2;
+    assert_eq!(
+        stroke_slider_width(&slider, PointI::new(slider.track.left, y)),
+        1
+    );
+    assert_eq!(
+        stroke_slider_width(&slider, PointI::new(slider.track.right, y)),
+        24
+    );
+    assert_eq!(
+        stroke_slider_width(&slider, PointI::new(slider.track.left - 40, y)),
+        1
+    );
+    assert_eq!(
+        stroke_slider_width(&slider, PointI::new(slider.track.right + 40, y)),
+        24
+    );
+    let midpoint = slider.track.left + (slider.track.right - slider.track.left) / 2;
+    let mid_width = stroke_slider_width(&slider, PointI::new(midpoint, y));
+    assert!((12..=13).contains(&mid_width), "mid width = {mid_width}");
+    assert_eq!(stroke_slider_fraction(&slider, 1), 0.0);
+    assert_eq!(stroke_slider_fraction(&slider, 24), 1.0);
+    assert!((stroke_slider_fraction(&slider, 12) - 11.0 / 23.0).abs() < 0.001);
+}
+
+#[test]
+fn toolbar_layout_expands_style_panels_within_the_work_area() {
+    let work = RectI::new(0, 0, 1000, 800);
+    let selection = RectI::new(100, 100, 300, 200);
+
+    let without_panel = build_toolbar_layout(false, false, false, None, selection, work, 96);
+    assert!(without_panel.panel.is_none());
+    assert_eq!(without_panel.width, 742);
+    assert_eq!(without_panel.height, 44);
+    assert_eq!(without_panel.bounds, RectI::new(100, 208, 842, 252));
+    assert_eq!(without_panel.row_bounds, RectI::new(0, 0, 742, 44));
+    assert_eq!(without_panel.buttons[0].bounds, RectI::new(6, 6, 38, 38));
+
+    let with_panel = build_toolbar_layout(
+        false,
+        false,
+        false,
+        Some(StylePanelKind::Color),
+        selection,
+        work,
+        96,
+    );
+    let panel = with_panel.panel.as_ref().expect("color panel");
+    assert_eq!(with_panel.width, 742);
+    assert_eq!(with_panel.height, 264);
+    assert_eq!(with_panel.bounds, RectI::new(100, 208, 842, 472));
+    assert_eq!(with_panel.row_bounds, RectI::new(0, 0, 742, 44));
+    assert_eq!(panel.kind, StylePanelKind::Color);
+    assert_eq!(panel.title, "颜色");
+    assert_eq!(panel.bounds, RectI::new(195, 50, 495, 264));
+    assert_eq!(panel.items[0].bounds, RectI::new(205, 78, 231, 104));
+    let picker = panel.color_picker.as_ref().expect("color picker");
+    assert_eq!(picker.area, RectI::new(205, 114, 485, 234));
+    assert_eq!(picker.hue, RectI::new(205, 242, 485, 256));
+    assert_eq!(picker.hue_hit, RectI::new(205, 235, 485, 263));
+    assert_eq!(with_panel.buttons[0].bounds, RectI::new(6, 6, 38, 38));
+
+    let low_selection = RectI::new(100, 740, 300, 790);
+    let above = build_toolbar_layout(
+        false,
+        false,
+        false,
+        Some(StylePanelKind::StrokeWidth),
+        low_selection,
+        work,
+        96,
+    );
+    let panel = above.panel.as_ref().expect("stroke panel");
+    assert_eq!(above.height, 154);
+    assert_eq!(above.bounds, RectI::new(100, 578, 842, 732));
+    assert_eq!(above.row_bounds, RectI::new(0, 110, 742, 154));
+    assert_eq!(above.buttons[0].bounds, RectI::new(6, 116, 38, 148));
+    assert_eq!(panel.bounds, RectI::new(233, 0, 533, 104));
+    assert_eq!(
+        panel.slider.as_ref().expect("slider").track,
+        RectI::new(252, 68, 514, 96)
+    );
+}
+
+#[test]
+fn toolbar_hit_testing_respects_enablement_and_panel_bounds() {
+    let (buttons, _, _) = toolbar_buttons(false, false, false, 96);
+    assert_eq!(
+        hit_test_toolbar_controls(&buttons, None, PointI::new(6, 6)),
+        Some(ToolbarHit::Main(0))
+    );
+    // A point past the last button hits nothing, and a disabled button is
+    // never actionable (layout-independent checks).
+    let past_end = buttons
+        .last()
+        .map(|button| button.bounds.right + 5)
+        .unwrap_or(0);
+    assert_eq!(
+        hit_test_toolbar_controls(&buttons, None, PointI::new(past_end, 10)),
+        None
+    );
+    let disabled = buttons
+        .iter()
+        .position(|button| !button.enabled)
+        .expect("a disabled button");
+    let bounds = buttons[disabled].bounds;
+    assert_eq!(
+        hit_test_toolbar_controls(&buttons, None, PointI::new(bounds.left + 2, bounds.top + 2)),
+        None
+    );
+
+    let work = RectI::new(0, 0, 1000, 800);
+    let selection = RectI::new(100, 100, 300, 200);
+    let layout = build_toolbar_layout(
+        false,
+        false,
+        false,
+        Some(StylePanelKind::Color),
+        selection,
+        work,
+        96,
+    );
+    let panel = layout.panel.as_ref().expect("panel");
+    let item_point = PointI::new(
+        panel.items[2].bounds.left + 1,
+        panel.items[2].bounds.top + 1,
+    );
+    assert_eq!(
+        hit_test_toolbar_controls(&layout.buttons, layout.panel.as_ref(), item_point),
+        Some(ToolbarHit::Panel(2))
+    );
+    let picker = panel.color_picker.as_ref().expect("color picker");
+    assert_eq!(
+        hit_test_toolbar_controls(
+            &layout.buttons,
+            layout.panel.as_ref(),
+            PointI::new(picker.area.left + 5, picker.area.top + 5)
+        ),
+        Some(ToolbarHit::ColorArea)
+    );
+    assert_eq!(
+        hit_test_toolbar_controls(
+            &layout.buttons,
+            layout.panel.as_ref(),
+            PointI::new(picker.hue.left + 5, picker.hue.top + 2)
+        ),
+        Some(ToolbarHit::HueBar)
+    );
+    assert_eq!(
+        hit_test_toolbar_controls(
+            &layout.buttons,
+            layout.panel.as_ref(),
+            PointI::new(picker.hue.left + 5, picker.hue.top - 3)
+        ),
+        Some(ToolbarHit::HueBar)
+    );
+    assert_eq!(
+        hit_test_toolbar_controls(
+            &layout.buttons,
+            layout.panel.as_ref(),
+            PointI::new(panel.bounds.left + 1, panel.bounds.top + 1)
+        ),
+        None
+    );
+    assert_eq!(
+        hit_test_toolbar_controls(&layout.buttons, layout.panel.as_ref(), PointI::new(7, 7)),
+        Some(ToolbarHit::Main(0))
+    );
+    assert_eq!(
+        hit_test_toolbar_controls(&layout.buttons, layout.panel.as_ref(), PointI::new(300, 47)),
+        None
+    );
+
+    let stroke = build_toolbar_layout(
+        false,
+        false,
+        false,
+        Some(StylePanelKind::StrokeWidth),
+        selection,
+        work,
+        96,
+    );
+    let stroke_panel = stroke.panel.as_ref().expect("stroke panel");
+    let option_point = PointI::new(
+        stroke_panel.items[0].bounds.left + 2,
+        stroke_panel.items[0].bounds.top + 2,
+    );
+    assert_eq!(
+        hit_test_toolbar_controls(&stroke.buttons, stroke.panel.as_ref(), option_point),
+        Some(ToolbarHit::Panel(0))
+    );
+    let track = stroke_panel.slider.as_ref().expect("slider").track;
+    assert_eq!(
+        hit_test_toolbar_controls(
+            &stroke.buttons,
+            stroke.panel.as_ref(),
+            PointI::new(track.left + 10, track.top + 2)
+        ),
+        Some(ToolbarHit::Slider)
+    );
+    assert_eq!(
+        hit_test_toolbar_controls(
+            &stroke.buttons,
+            stroke.panel.as_ref(),
+            PointI::new(track.left - 2, track.top + 2)
+        ),
+        Some(ToolbarHit::Slider)
+    );
+    assert_eq!(
+        hit_test_toolbar_controls(
+            &stroke.buttons,
+            stroke.panel.as_ref(),
+            PointI::new(stroke_panel.bounds.left + 1, stroke_panel.bounds.top + 1)
+        ),
+        None
+    );
+}
+
+#[test]
+fn toolbar_prefers_below_then_above_and_stays_in_the_work_area() {
+    let work = RectI::new(0, 0, 1000, 800);
+    let selection = RectI::new(100, 100, 300, 200);
+    assert_eq!(
+        toolbar_position(selection, work, 200, 40, 96),
+        RectI::new(100, 208, 300, 248)
+    );
+
+    let low_selection = RectI::new(100, 740, 300, 790);
+    assert_eq!(
+        toolbar_position(low_selection, work, 200, 40, 96),
+        RectI::new(100, 692, 300, 732)
+    );
+
+    let full_selection = RectI::new(0, 0, 1000, 800);
+    assert_eq!(
+        toolbar_position(full_selection, work, 200, 40, 96),
+        RectI::new(8, 752, 208, 792)
+    );
+}
+
+#[test]
+fn annotation_style_scales_stroke_and_drafts_clamp_to_the_selection() {
+    let red = DEFAULT_ANNOTATION_COLOR;
+    assert_eq!(
+        annotation_style(AnnotationTool::Rectangle, red, 3, 96).stroke_width,
+        3
+    );
+    assert_eq!(
+        annotation_style(AnnotationTool::Rectangle, red, 3, 192).stroke_width,
+        6
+    );
+    let highlight = annotation_style(AnnotationTool::Highlighter, red, 3, 96);
+    assert_eq!(highlight.stroke_width, 12);
+    assert_eq!(highlight.color, 0x66FF3B30);
+    assert_eq!(mosaic_block_size(96), 12);
+    assert_eq!(mosaic_block_size(192), 24);
+
+    let selection = RectI::new(0, 0, 50, 40);
+    assert_eq!(
+        clamp_point(PointI::new(-5, 100), selection),
+        PointI::new(0, 39)
+    );
+
+    let mut draft = Annotation::rectangle(
+        RectI::new(0, 0, 0, 0),
+        annotation_style(AnnotationTool::Rectangle, red, 3, 96),
+    );
+    update_draft_shape(
+        &mut draft,
+        PointI::new(5, 5),
+        PointI::new(60, 60),
+        selection,
+        None,
+        false,
+        &mut None,
+    );
+    assert_eq!(
+        draft.shape,
+        AnnotationShape::Rectangle {
+            bounds: RectI::new(5, 5, 50, 40)
+        }
+    );
+
+    let source = Bitmap::from_bgra8(4, 4, vec![255; 64]).expect("mosaic source");
+    let mut mosaic = Annotation::mosaic(RectI::new(0, 0, 2, 2), 2, vec![0xFF000000]);
+    update_draft_shape(
+        &mut mosaic,
+        PointI::new(1, 1),
+        PointI::new(3, 3),
+        selection,
+        Some(&source),
+        false,
+        &mut None,
+    );
+    assert_eq!(
+        mosaic.shape,
+        AnnotationShape::Mosaic {
+            bounds: RectI::new(1, 1, 4, 4),
+            block_size: 2,
+            blocks: vec![0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF],
+        }
+    );
+}
+
+#[test]
+fn shift_constrains_selection_drag_to_a_square() {
+    let canvas = RectI::new(0, 0, 100, 80);
+
+    let square = selection_endpoint(PointI::new(10, 10), PointI::new(40, 25), canvas, true);
+    assert_eq!(square, PointI::new(40, 40));
+    assert_eq!(
+        RectI::from_inclusive_points(PointI::new(10, 10), square, canvas),
+        Some(RectI::new(10, 10, 41, 41))
+    );
+
+    let clamped = selection_endpoint(PointI::new(70, 10), PointI::new(90, 60), canvas, true);
+    assert_eq!(clamped, PointI::new(99, 39));
+    assert_eq!(
+        RectI::from_inclusive_points(PointI::new(70, 10), clamped, canvas),
+        Some(RectI::new(70, 10, 100, 40))
+    );
+
+    let free = selection_endpoint(PointI::new(10, 10), PointI::new(40, 25), canvas, false);
+    assert_eq!(free, PointI::new(40, 25));
+}
+
+#[test]
+fn shift_constrains_rectangles_and_ellipses_to_squares() {
+    let style = annotation_style(AnnotationTool::Rectangle, DEFAULT_ANNOTATION_COLOR, 3, 96);
+    let bounds = RectI::new(0, 0, 100, 80);
+
+    let mut rectangle = Annotation::rectangle(RectI::new(10, 10, 10, 10), style);
+    update_draft_shape(
+        &mut rectangle,
+        PointI::new(10, 10),
+        PointI::new(40, 25),
+        bounds,
+        None,
+        true,
+        &mut None,
+    );
+    assert_eq!(
+        rectangle.shape,
+        AnnotationShape::Rectangle {
+            bounds: RectI::new(10, 10, 41, 41)
+        }
+    );
+
+    let mut ellipse = Annotation::ellipse(RectI::new(10, 10, 10, 10), style);
+    update_draft_shape(
+        &mut ellipse,
+        PointI::new(80, 60),
+        PointI::new(30, 45),
+        bounds,
+        None,
+        true,
+        &mut None,
+    );
+    assert_eq!(
+        ellipse.shape,
+        AnnotationShape::Ellipse {
+            bounds: RectI::new(30, 10, 81, 61)
+        }
+    );
+
+    let mut clamped = Annotation::rectangle(RectI::new(5, 5, 5, 5), style);
+    update_draft_shape(
+        &mut clamped,
+        PointI::new(5, 5),
+        PointI::new(45, 35),
+        RectI::new(0, 0, 50, 40),
+        None,
+        true,
+        &mut None,
+    );
+    assert_eq!(
+        clamped.shape,
+        AnnotationShape::Rectangle {
+            bounds: RectI::new(5, 5, 40, 40)
+        }
+    );
+}
+
+#[test]
+fn shift_locks_the_current_line_angle_instead_of_snapping() {
+    let style = annotation_style(AnnotationTool::Line, DEFAULT_ANNOTATION_COLOR, 3, 96);
+    let bounds = RectI::new(0, 0, 200, 200);
+    let anchor = PointI::new(50, 40);
+
+    let mut lock = None;
+    let mut line = Annotation::line(anchor, anchor, style);
+    update_draft_shape(
+        &mut line,
+        anchor,
+        PointI::new(62, 56),
+        bounds,
+        None,
+        false,
+        &mut lock,
+    );
+    assert_eq!(
+        line.shape,
+        AnnotationShape::Line {
+            start: anchor,
+            end: PointI::new(62, 56)
+        }
+    );
+    assert!(lock.is_none());
+
+    update_draft_shape(
+        &mut line,
+        anchor,
+        PointI::new(90, 80),
+        bounds,
+        None,
+        true,
+        &mut lock,
+    );
+    assert_eq!(
+        line.shape,
+        AnnotationShape::Line {
+            start: anchor,
+            end: PointI::new(84, 85)
+        }
+    );
+
+    update_draft_shape(
+        &mut line,
+        anchor,
+        PointI::new(60, 90),
+        bounds,
+        None,
+        true,
+        &mut lock,
+    );
+    assert_eq!(
+        line.shape,
+        AnnotationShape::Line {
+            start: anchor,
+            end: PointI::new(78, 77)
+        }
+    );
+
+    update_draft_shape(
+        &mut line,
+        anchor,
+        PointI::new(70, 50),
+        bounds,
+        None,
+        false,
+        &mut lock,
+    );
+    assert!(lock.is_none());
+    assert_eq!(
+        line.shape,
+        AnnotationShape::Line {
+            start: anchor,
+            end: PointI::new(70, 50)
+        }
+    );
+
+    let mut arrow = Annotation::arrow(anchor, anchor, style);
+    let mut arrow_lock = None;
+    update_draft_shape(
+        &mut arrow,
+        anchor,
+        PointI::new(62, 56),
+        bounds,
+        None,
+        false,
+        &mut arrow_lock,
+    );
+    update_draft_shape(
+        &mut arrow,
+        anchor,
+        PointI::new(90, 80),
+        bounds,
+        None,
+        true,
+        &mut arrow_lock,
+    );
+    assert_eq!(
+        arrow.shape,
+        AnnotationShape::Arrow {
+            start: anchor,
+            end: PointI::new(84, 85)
+        }
+    );
+
+    let clamp_bounds = RectI::new(0, 0, 100, 80);
+    let mut clamped = Annotation::arrow(anchor, anchor, style);
+    let mut clamped_lock = None;
+    update_draft_shape(
+        &mut clamped,
+        anchor,
+        PointI::new(62, 56),
+        clamp_bounds,
+        None,
+        false,
+        &mut clamped_lock,
+    );
+    update_draft_shape(
+        &mut clamped,
+        anchor,
+        PointI::new(99, 79),
+        clamp_bounds,
+        None,
+        true,
+        &mut clamped_lock,
+    );
+    assert_eq!(
+        clamped.shape,
+        AnnotationShape::Arrow {
+            start: anchor,
+            end: PointI::new(79, 79)
+        }
+    );
+
+    let mut fresh = Annotation::line(anchor, anchor, style);
+    let mut fresh_lock = None;
+    update_draft_shape(
+        &mut fresh,
+        anchor,
+        PointI::new(80, 80),
+        bounds,
+        None,
+        true,
+        &mut fresh_lock,
+    );
+    assert_eq!(
+        fresh.shape,
+        AnnotationShape::Line {
+            start: anchor,
+            end: PointI::new(80, 80)
+        }
+    );
+    update_draft_shape(
+        &mut fresh,
+        anchor,
+        PointI::new(50, 79),
+        bounds,
+        None,
+        true,
+        &mut fresh_lock,
+    );
+    assert_eq!(
+        fresh.shape,
+        AnnotationShape::Line {
+            start: anchor,
+            end: PointI::new(69, 65)
+        }
+    );
+}
+
+#[test]
+fn shift_turns_pen_and_highlighter_strokes_into_straight_lines() {
+    let style = annotation_style(AnnotationTool::Pen, DEFAULT_ANNOTATION_COLOR, 3, 96);
+    let bounds = RectI::new(0, 0, 100, 80);
+    let anchor = PointI::new(10, 10);
+
+    let mut pen = Annotation::pen(vec![anchor], style);
+    let mut lock = None;
+    update_draft_shape(
+        &mut pen,
+        anchor,
+        PointI::new(20, 15),
+        bounds,
+        None,
+        false,
+        &mut lock,
+    );
+    update_draft_shape(
+        &mut pen,
+        anchor,
+        PointI::new(30, 18),
+        bounds,
+        None,
+        false,
+        &mut lock,
+    );
+    assert_eq!(
+        pen.shape,
+        AnnotationShape::Pen {
+            points: vec![anchor, PointI::new(20, 15), PointI::new(30, 18)]
+        }
+    );
+
+    update_draft_shape(
+        &mut pen,
+        anchor,
+        PointI::new(60, 40),
+        bounds,
+        None,
+        true,
+        &mut lock,
+    );
+    assert_eq!(
+        pen.shape,
+        AnnotationShape::Pen {
+            points: vec![anchor, PointI::new(60, 40)]
+        }
+    );
+
+    update_draft_shape(
+        &mut pen,
+        anchor,
+        PointI::new(70, 45),
+        bounds,
+        None,
+        true,
+        &mut lock,
+    );
+    assert_eq!(
+        pen.shape,
+        AnnotationShape::Pen {
+            points: vec![anchor, PointI::new(70, 45)]
+        }
+    );
+
+    let mut highlight = Annotation::highlight(vec![anchor, PointI::new(15, 12)], style);
+    update_draft_shape(
+        &mut highlight,
+        anchor,
+        PointI::new(50, 30),
+        bounds,
+        None,
+        true,
+        &mut lock,
+    );
+    assert_eq!(
+        highlight.shape,
+        AnnotationShape::Highlight {
+            points: vec![anchor, PointI::new(50, 30)]
+        }
+    );
+}
+
+#[test]
+fn save_worker_failure_leaves_no_temporary_file() {
+    let dir = test_dir("worker-failure");
+    let destination = dir.join("missing").join("shot.png");
+    let image = Bitmap::from_bgra8(1, 1, vec![255; 4]).expect("test image");
+
+    let failure = save_image_to_temp(&image, &destination).expect_err("write should fail");
+    assert_eq!(failure.summary, "目标文件夹不存在");
+    assert!(!temp_save_path(&destination).exists());
+    fs::remove_dir_all(dir).expect("remove save test directory");
+}
+
+#[test]
+fn annotation_handles_and_hit_testing_follow_z_order_and_line_endpoints() {
+    let style = annotation_style(AnnotationTool::Rectangle, DEFAULT_ANNOTATION_COLOR, 3, 96);
+    let rect = Annotation::rectangle(RectI::new(10, 10, 30, 30), style);
+    let handles = annotation_handle_rects(&rect, 8);
+    assert_eq!(handles.len(), 8);
+    assert_eq!(handles[0], point_handle_rect(PointI::new(10, 10), 8));
+    assert_eq!(
+        hit_test_annotation_handle(&rect, PointI::new(10, 10), 8),
+        Some(AnnotationHandle::Box(SelectionHandle::TopLeft))
+    );
+    assert_eq!(
+        hit_test_annotation_handle(&rect, PointI::new(30, 30), 8),
+        Some(AnnotationHandle::Box(SelectionHandle::BottomRight))
+    );
+    assert_eq!(
+        hit_test_annotation_handle(&rect, PointI::new(20, 20), 8),
+        None
+    );
+
+    let line = Annotation::line(PointI::new(1, 2), PointI::new(20, 30), style);
+    assert_eq!(
+        annotation_handle_rects(&line, 8),
+        vec![
+            point_handle_rect(PointI::new(1, 2), 8),
+            point_handle_rect(PointI::new(20, 30), 8)
+        ]
+    );
+    assert_eq!(
+        hit_test_annotation_handle(&line, PointI::new(2, 1), 8),
+        Some(AnnotationHandle::LineStart)
+    );
+    assert_eq!(
+        hit_test_annotation_handle(&line, PointI::new(21, 29), 8),
+        Some(AnnotationHandle::LineEnd)
+    );
+    assert_eq!(
+        hit_test_annotation_handle(&line, PointI::new(10, 16), 8),
+        None
+    );
+
+    assert_eq!(
+        annotation_tool_for_shape(&line.shape),
+        Some(AnnotationTool::Line)
+    );
+    assert_eq!(
+        annotation_tool_for_shape(&rect.shape),
+        Some(AnnotationTool::Rectangle)
+    );
+
+    let lower = Annotation::rectangle(RectI::new(0, 0, 8, 8), style);
+    let upper = Annotation::rectangle(RectI::new(10, 10, 30, 45), style);
+    let overlay_line = Annotation::line(PointI::new(15, 15), PointI::new(35, 15), style);
+    let annotations = vec![lower, upper, overlay_line];
+    assert_eq!(
+        hit_test_annotation(&annotations, PointI::new(4, 4), 96),
+        Some(0)
+    );
+    // Hollow rectangle interiors do not block shapes above or below them.
+    assert_eq!(
+        hit_test_annotation(&annotations, PointI::new(20, 35), 96),
+        None
+    );
+    assert_eq!(
+        hit_test_annotation(&annotations, PointI::new(20, 15), 96),
+        Some(2)
+    );
+    assert_eq!(
+        hit_test_annotation(&annotations, PointI::new(10, 30), 96),
+        Some(1)
+    );
+    assert_eq!(
+        hit_test_annotation(&annotations, PointI::new(60, 60), 96),
+        None
+    );
+
+    let nested = vec![
+        Annotation::rectangle(RectI::new(10, 10, 60, 60), style),
+        Annotation::text(
+            PointI::new(20, 20),
+            "inside".to_owned(),
+            18,
+            dimple_core::TextExtent::new(50, 20),
+            style,
+        ),
+    ];
+    assert_eq!(
+        hit_test_annotation(&nested, PointI::new(30, 30), 96),
+        Some(1)
+    );
+    assert_eq!(hit_test_annotation(&nested, PointI::new(50, 50), 96), None);
+
+    let far_line = vec![Annotation::line(
+        PointI::new(15, 60),
+        PointI::new(35, 60),
+        style,
+    )];
+    assert_eq!(
+        hit_test_annotation(&far_line, PointI::new(20, 64), 96),
+        Some(0)
+    );
+    assert_eq!(
+        hit_test_annotation(&far_line, PointI::new(20, 67), 96),
+        None
+    );
+}
+
+#[test]
+fn annotation_adjust_clamps_moves_resizes_shapes_and_mosaics() {
+    let style = annotation_style(AnnotationTool::Rectangle, DEFAULT_ANNOTATION_COLOR, 3, 96);
+    let canvas = RectI::new(0, 0, 100, 80);
+    let rect = Annotation::rectangle(RectI::new(10, 10, 30, 30), style);
+
+    let moved = adjust_annotation(
+        &rect,
+        AnnotationAdjustKind::Move,
+        PointI::new(200, 200),
+        canvas,
+        None,
+    );
+    assert_eq!(
+        moved.shape,
+        AnnotationShape::Rectangle {
+            bounds: RectI::new(80, 60, 100, 80)
+        }
+    );
+    let moved_back = adjust_annotation(
+        &moved,
+        AnnotationAdjustKind::Move,
+        PointI::new(-500, 0),
+        canvas,
+        None,
+    );
+    assert_eq!(
+        moved_back.shape,
+        AnnotationShape::Rectangle {
+            bounds: RectI::new(0, 60, 20, 80)
+        }
+    );
+
+    let oversized = Annotation::rectangle(RectI::new(0, 0, 120, 100), style);
+    assert_eq!(
+        adjust_annotation(
+            &oversized,
+            AnnotationAdjustKind::Move,
+            PointI::new(30, 30),
+            canvas,
+            None
+        ),
+        oversized
+    );
+
+    let expanded = adjust_annotation(
+        &rect,
+        AnnotationAdjustKind::Resize(AnnotationHandle::Box(SelectionHandle::BottomRight)),
+        PointI::new(200, 200),
+        canvas,
+        None,
+    );
+    assert_eq!(
+        expanded.shape,
+        AnnotationShape::Rectangle {
+            bounds: RectI::new(10, 10, 100, 80)
+        }
+    );
+    let collapsed = adjust_annotation(
+        &rect,
+        AnnotationAdjustKind::Resize(AnnotationHandle::Box(SelectionHandle::Left)),
+        PointI::new(50, 0),
+        canvas,
+        None,
+    );
+    assert_eq!(
+        collapsed.shape,
+        AnnotationShape::Rectangle {
+            bounds: RectI::new(29, 10, 30, 30)
+        }
+    );
+
+    let ellipse = Annotation::ellipse(RectI::new(10, 10, 30, 30), style);
+    let clipped_ellipse = adjust_annotation(
+        &ellipse,
+        AnnotationAdjustKind::Resize(AnnotationHandle::Box(SelectionHandle::Top)),
+        PointI::new(0, 25),
+        canvas,
+        None,
+    );
+    assert_eq!(
+        clipped_ellipse.shape,
+        AnnotationShape::Ellipse {
+            bounds: RectI::new(10, 29, 30, 30)
+        }
+    );
+
+    let line = Annotation::line(PointI::new(5, 5), PointI::new(40, 40), style);
+    let moved_line = adjust_annotation(
+        &line,
+        AnnotationAdjustKind::Move,
+        PointI::new(-20, 30),
+        canvas,
+        None,
+    );
+    assert_eq!(
+        moved_line.shape,
+        AnnotationShape::Line {
+            start: PointI::new(0, 35),
+            end: PointI::new(35, 70)
+        }
+    );
+    let start_line = adjust_annotation(
+        &line,
+        AnnotationAdjustKind::Resize(AnnotationHandle::LineStart),
+        PointI::new(-100, -100),
+        canvas,
+        None,
+    );
+    assert_eq!(
+        start_line.shape,
+        AnnotationShape::Line {
+            start: PointI::new(0, 0),
+            end: PointI::new(40, 40)
+        }
+    );
+    let arrow = Annotation::arrow(PointI::new(5, 5), PointI::new(40, 40), style);
+    let end_arrow = adjust_annotation(
+        &arrow,
+        AnnotationAdjustKind::Resize(AnnotationHandle::LineEnd),
+        PointI::new(100, 100),
+        canvas,
+        None,
+    );
+    assert_eq!(
+        end_arrow.shape,
+        AnnotationShape::Arrow {
+            start: PointI::new(5, 5),
+            end: PointI::new(99, 79)
+        }
+    );
+
+    let pen = Annotation::pen(
+        vec![
+            PointI::new(10, 10),
+            PointI::new(20, 10),
+            PointI::new(30, 30),
+        ],
+        style,
+    );
+    let scaled_pen = adjust_annotation(
+        &pen,
+        AnnotationAdjustKind::Resize(AnnotationHandle::Box(SelectionHandle::BottomRight)),
+        PointI::new(21, 21),
+        canvas,
+        None,
+    );
+    assert_eq!(
+        scaled_pen.shape,
+        AnnotationShape::Pen {
+            points: vec![
+                PointI::new(10, 10),
+                PointI::new(31, 10),
+                PointI::new(51, 51)
+            ]
+        }
+    );
+
+    let vertical = Annotation::pen(vec![PointI::new(10, 10), PointI::new(10, 30)], style);
+    let translated_vertical = adjust_annotation(
+        &vertical,
+        AnnotationAdjustKind::Resize(AnnotationHandle::Box(SelectionHandle::TopLeft)),
+        PointI::new(-5, -5),
+        canvas,
+        None,
+    );
+    assert_eq!(
+        translated_vertical.shape,
+        AnnotationShape::Pen {
+            points: vec![PointI::new(5, 5), PointI::new(5, 30)]
+        }
+    );
+
+    let mut source = Bitmap::new(4, 4).expect("mosaic source");
+    for (index, pixel) in source.data_mut().chunks_exact_mut(4).enumerate() {
+        let x = index % 4;
+        if x < 2 {
+            pixel.copy_from_slice(&[0, 0, 200, 255]);
+        } else {
+            pixel.copy_from_slice(&[200, 0, 0, 255]);
+        }
+    }
+    let mosaic_canvas = RectI::new(0, 0, 4, 4);
+    let mosaic = Annotation::mosaic(RectI::new(0, 0, 2, 2), 2, vec![0xFF000000]);
+    let moved_mosaic = adjust_annotation(
+        &mosaic,
+        AnnotationAdjustKind::Move,
+        PointI::new(3, 0),
+        mosaic_canvas,
+        Some(&source),
+    );
+    assert_eq!(
+        moved_mosaic.shape,
+        AnnotationShape::Mosaic {
+            bounds: RectI::new(2, 0, 4, 2),
+            block_size: 2,
+            blocks: vec![0xFF0000C8]
+        }
+    );
+    let resized_mosaic = adjust_annotation(
+        &mosaic,
+        AnnotationAdjustKind::Resize(AnnotationHandle::Box(SelectionHandle::BottomRight)),
+        PointI::new(2, 2),
+        mosaic_canvas,
+        Some(&source),
+    );
+    assert_eq!(
+        resized_mosaic.shape,
+        AnnotationShape::Mosaic {
+            bounds: RectI::new(0, 0, 4, 4),
+            block_size: 2,
+            blocks: vec![0xFFC80000, 0xFF0000C8, 0xFFC80000, 0xFF0000C8]
+        }
+    );
+    let moved_without_source = adjust_annotation(
+        &mosaic,
+        AnnotationAdjustKind::Move,
+        PointI::new(2, 0),
+        mosaic_canvas,
+        None,
+    );
+    assert_eq!(
+        moved_without_source.shape,
+        AnnotationShape::Mosaic {
+            bounds: RectI::new(2, 0, 4, 2),
+            block_size: 2,
+            blocks: vec![0xFF000000]
+        }
+    );
+}
+
+#[test]
+fn style_reedit_helpers_preserve_highlight_and_merge_continuous_edits() {
+    let base = DEFAULT_ANNOTATION_COLOR;
+    let highlight = annotation_style(AnnotationTool::Highlighter, base, 4, 96);
+    assert_eq!(
+        highlight.color,
+        (HIGHLIGHTER_ALPHA << 24) | (base & 0x00FF_FFFF)
+    );
+    assert_eq!(highlight.stroke_width, 16);
+    assert_eq!(opaque_annotation_color(highlight.color), base);
+    assert_eq!(
+        style_width_dip_from_stroke(AnnotationTool::Highlighter, 16, 96),
+        4
+    );
+    assert_eq!(
+        style_width_dip_from_stroke(AnnotationTool::Highlighter, 32, 192),
+        4
+    );
+    assert_eq!(
+        style_width_dip_from_stroke(AnnotationTool::Rectangle, 6, 192),
+        3
+    );
+    assert_eq!(
+        style_width_dip_from_stroke(AnnotationTool::Rectangle, 100, 96),
+        ANNOTATION_STROKE_WIDTH_MAX_DIP
+    );
+    let updated_highlight = annotation_style(AnnotationTool::Highlighter, 0xFF00FF00, 5, 96);
+    assert_eq!(updated_highlight.color, 0x6600FF00);
+    assert_eq!(updated_highlight.stroke_width, 20);
+
+    let before = Annotation::rectangle(
+        RectI::new(0, 0, 10, 10),
+        annotation_style(AnnotationTool::Rectangle, base, 3, 96),
+    );
+    let mut annotations = vec![before.clone()];
+    let origin = StyleEditOrigin {
+        index: 0,
+        before: before.clone(),
+    };
+    annotations[0].style = annotation_style(AnnotationTool::Rectangle, 0xFF00FF00, 3, 96);
+    annotations[0].style = annotation_style(AnnotationTool::Rectangle, 0xFF00FF00, 5, 96);
+    let edit = style_edit_from_origin(origin, &annotations).expect("style replace");
+    assert_eq!(edit, (0, before, annotations[0].clone()));
+
+    let unchanged_origin = StyleEditOrigin {
+        index: 0,
+        before: annotations[0].clone(),
+    };
+    assert_eq!(style_edit_from_origin(unchanged_origin, &annotations), None);
+    let stale_origin = StyleEditOrigin {
+        index: 9,
+        before: annotations[0].clone(),
+    };
+    assert_eq!(style_edit_from_origin(stale_origin, &annotations), None);
+}
+
+#[test]
+fn editing_hint_reflects_annotation_selection() {
+    let selection = Some(RectI::new(0, 0, 20, 10));
+    assert_eq!(editing_hint(selection, false), selection_hint(selection));
+    let selected = editing_hint(selection, true);
+    assert!(selected.contains("Delete"));
+    assert!(selected.contains("取消选中"));
+    assert_eq!(editing_hint(None, true), DEFAULT_OVERLAY_HINT);
+}
+
+#[test]
+fn pin_helpers_clamp_dimensions_fit_and_requested_zoom() {
+    let source = Bitmap::from_bgra8(200, 100, vec![0; 200 * 100 * 4]).expect("bitmap");
+    assert_eq!(
+        pin_display_dimensions(&source, 100).expect("100%"),
+        (200, 100)
+    );
+    assert_eq!(
+        pin_display_dimensions(&source, 150).expect("150%"),
+        (300, 150)
+    );
+    assert_eq!(
+        pin_display_dimensions(&source, PIN_ZOOM_MIN).expect("minimum zoom"),
+        (50, 25)
+    );
+    assert_eq!(
+        pin_display_dimensions(&source, PIN_ZOOM_MAX).expect("800%"),
+        (1600, 800)
+    );
+    // Shrunk pins keep a visible floor; at 100% the mapping stays 1:1.
+    let tiny = Bitmap::from_bgra8(4, 4, vec![0; 64]).expect("tiny");
+    assert_eq!(pin_display_dimensions(&tiny, PIN_ZOOM_MIN).unwrap(), (8, 8));
+    assert_eq!(pin_display_dimensions(&tiny, 100).unwrap(), (4, 4));
+    let huge = Bitmap::from_bgra8(4096, 4096, vec![0; 4096 * 4096 * 4]).expect("huge");
+    assert!(pin_display_dimensions(&huge, PIN_ZOOM_MAX).is_err());
+
+    let work = RectI::new(0, 0, 1200, 800);
+    assert_eq!(pin_auto_fit_zoom(&source, work), 100);
+    let large = Bitmap::from_bgra8(2400, 1600, vec![0; 2400 * 1600 * 4]).expect("large");
+    assert_eq!(pin_auto_fit_zoom(&large, work), 50);
+    let tall = Bitmap::from_bgra8(100, 3200, vec![0; 100 * 3200 * 4]).expect("tall");
+    assert_eq!(pin_auto_fit_zoom(&tall, work), 25);
+}
+
+#[test]
+fn anchored_zoom_keeps_the_cursor_point_fixed_and_off_screen_parts_out() {
+    // The pin was moved so its left half sits off-screen (negative x).
+    let position = PointI::new(-300, 100);
+    let cursor = PointI::new(50, 200); // over the visible right half
+    let rel = PointI::new(cursor.x - position.x, cursor.y - position.y); // (350, 100)
+
+    // Zoom in: the image point under the cursor must not move.
+    let zoomed = anchored_zoom_position(position, cursor, 100, 200);
+    assert_eq!(
+        PointI::new(zoomed.x + rel.x * 2, zoomed.y + rel.y * 2),
+        cursor,
+        "anchor point drifted"
+    );
+    // Off-screen content stays off-screen instead of snapping back.
+    assert!(zoomed.x < 0);
+
+    // Zoom out keeps the anchor too, and never flips the sign toward
+    // pulling the pin fully on-screen.
+    let shrunk = anchored_zoom_position(position, cursor, 100, 50);
+    assert_eq!(
+        PointI::new(shrunk.x + rel.x / 2, shrunk.y + rel.y / 2),
+        cursor,
+        "anchor point drifted on zoom out"
+    );
+    assert!(shrunk.x < 0);
+
+    // On-screen pin stays on-screen when anchored (cursor on-screen).
+    let inside = anchored_zoom_position(PointI::new(100, 100), PointI::new(150, 150), 100, 300);
+    assert!(inside.x <= 150 && inside.y <= 150);
+}
+
+#[test]
+fn pin_wheel_steps_stay_within_bounds() {
+    // Zoom: 25%–800%, one notch is 10 points; both directions clamp.
+    assert_eq!(
+        stepped_pin_value(100, 1, PIN_ZOOM_STEP, PIN_ZOOM_MIN, PIN_ZOOM_MAX),
+        110
+    );
+    assert_eq!(
+        stepped_pin_value(100, -1, PIN_ZOOM_STEP, PIN_ZOOM_MIN, PIN_ZOOM_MAX),
+        90
+    );
+    assert_eq!(
+        stepped_pin_value(30, -1, PIN_ZOOM_STEP, PIN_ZOOM_MIN, PIN_ZOOM_MAX),
+        PIN_ZOOM_MIN
+    );
+    assert_eq!(
+        stepped_pin_value(795, 1, PIN_ZOOM_STEP, PIN_ZOOM_MIN, PIN_ZOOM_MAX),
+        PIN_ZOOM_MAX
+    );
+    // Opacity: 20%–100%; the pin can never become invisible.
+    assert_eq!(
+        stepped_pin_value(100, -1, PIN_OPACITY_STEP, PIN_OPACITY_MIN, PIN_OPACITY_MAX),
+        90
+    );
+    assert_eq!(
+        stepped_pin_value(25, -3, PIN_OPACITY_STEP, PIN_OPACITY_MIN, PIN_OPACITY_MAX),
+        PIN_OPACITY_MIN
+    );
+    assert_eq!(
+        stepped_pin_value(95, 5, PIN_OPACITY_STEP, PIN_OPACITY_MIN, PIN_OPACITY_MAX),
+        PIN_OPACITY_MAX
+    );
+    // Constant alpha mirrors the percentage onto 0–255.
+    assert_eq!(pin_constant_alpha(PIN_OPACITY_DEFAULT), 255);
+    assert_eq!(pin_constant_alpha(PIN_OPACITY_MIN), 51);
+    assert_eq!(pin_constant_alpha(50), 128);
+}
+
+#[test]
+fn pin_source_deduplication_matches_identical_pixels() {
+    let source = Arc::new(Bitmap::from_bgra8(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).expect("bitmap"));
+    let same = Arc::new((*source).clone());
+    let different =
+        Arc::new(Bitmap::from_bgra8(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 9]).expect("bitmap"));
+    let pins = [(7, &source)];
+    let existing = || pins.iter().map(|(id, source)| (*id, *source));
+    assert_eq!(find_pin_with_source(existing(), &same), Some(7));
+    assert_eq!(find_pin_with_source(existing(), &different), None);
+}
+
+fn history_image(first: u64, bytes: usize) -> CopyHistoryEntry {
+    CopyHistoryEntry::Image {
+        png: Arc::new(vec![0u8; bytes]),
+        fingerprint: ImageFingerprint {
+            width: 2,
+            height: 2,
+            first,
+            second: 0,
+        },
+    }
+}
+
+fn history_text(text: &str) -> CopyHistoryEntry {
+    CopyHistoryEntry::Text(Arc::new(text.to_owned()))
+}
+
+#[test]
+fn bitmap_fingerprint_tracks_dimensions_and_pixels() {
+    let image = Bitmap::from_bgra8(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).expect("valid bitmap");
+    let same = image.clone();
+    let changed = Bitmap::from_bgra8(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 9]).expect("valid bitmap");
+    let resized = Bitmap::from_bgra8(1, 2, vec![1, 2, 3, 4, 5, 6, 7, 8]).expect("valid bitmap");
+    assert_eq!(bitmap_fingerprint(&image), bitmap_fingerprint(&same));
+    assert_ne!(bitmap_fingerprint(&image), bitmap_fingerprint(&changed));
+    assert_ne!(bitmap_fingerprint(&image), bitmap_fingerprint(&resized));
+}
+
+#[test]
+fn copy_history_deduplicates_moves_to_front_and_keeps_types_apart() {
+    let mut history = CopyHistory::default();
+    history.record(history_image(1, 10));
+    history.record(history_text("hello"));
+    history.record(history_image(2, 20));
+    assert_eq!(history.entries.len(), 3);
+
+    // Re-copying existing content refreshes it to the front without
+    // duplicating and releases the old payload size.
+    history.record(history_image(1, 30));
+    assert_eq!(history.entries.len(), 3);
+    assert!(
+        history.entries[0].matches_key(&HistoryKey::Image(ImageFingerprint {
+            width: 2,
+            height: 2,
+            first: 1,
+            second: 0,
+        }))
+    );
+    assert_eq!(history.bytes, 30 + "hello".len() + 20);
+
+    history.record(history_text("hello"));
+    assert_eq!(history.entries.len(), 3);
+    assert_eq!(history.bytes, 30 + "hello".len() + 20);
+    assert!(matches!(history.entries[0], CopyHistoryEntry::Text(_)));
+    // Text and image fingerprints never collide in the same namespace.
+    assert!(
+        history
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry, CopyHistoryEntry::Image { .. }))
+            .count()
+            == 2
+    );
+}
+
+#[test]
+fn copy_history_evicts_old_entries_and_skips_oversized_payloads() {
+    let mut history = CopyHistory::default();
+    for index in 0..(COPY_HISTORY_MAX_ENTRIES + 4) {
+        history.record(history_image(index as u64, 8));
+    }
+    assert_eq!(history.entries.len(), COPY_HISTORY_MAX_ENTRIES);
+    assert!(
+        history.entries[0].matches_key(&HistoryKey::Image(ImageFingerprint {
+            width: 2,
+            height: 2,
+            first: (COPY_HISTORY_MAX_ENTRIES + 3) as u64,
+            second: 0,
+        }))
+    );
+
+    // Oldest entries are dropped once the compressed byte budget is hit.
+    let mut size_history = CopyHistory::default();
+    let half = COPY_HISTORY_MAX_BYTES / 2 + 1024;
+    size_history.record(history_image(1, half));
+    size_history.record(history_image(2, half));
+    assert_eq!(size_history.entries.len(), 1);
+    assert!(
+        size_history.entries[0].matches_key(&HistoryKey::Image(ImageFingerprint {
+            width: 2,
+            height: 2,
+            first: 2,
+            second: 0,
+        }))
+    );
+
+    // A single payload beyond the total budget is not cached at all;
+    // pinning still works through the current clipboard.
+    let mut oversized = CopyHistory::default();
+    oversized.record(history_image(3, COPY_HISTORY_MAX_BYTES + 1));
+    assert!(oversized.is_empty());
+    assert_eq!(oversized.bytes, 0);
+}
+
+#[test]
+fn copy_history_next_unpinned_skips_tried_and_pinned_entries() {
+    let mut history = CopyHistory::default();
+    history.record(history_image(1, 4));
+    history.record(history_image(2, 4));
+    history.record(history_image(3, 4));
+    // Newest first: 3, 2, 1.
+    let key2 = HistoryKey::Image(ImageFingerprint {
+        width: 2,
+        height: 2,
+        first: 2,
+        second: 0,
+    });
+    let key1 = HistoryKey::Image(ImageFingerprint {
+        width: 2,
+        height: 2,
+        first: 1,
+        second: 0,
+    });
+    let next = history
+        .next_unpinned(
+            &[HistoryKey::Image(ImageFingerprint {
+                width: 2,
+                height: 2,
+                first: 3,
+                second: 0,
+            })],
+            |entry| entry.matches_key(&key2),
+        )
+        .expect("older unpinned entry");
+    assert!(next.matches_key(&key1));
+    assert!(history.has_entry_other_than(&key2));
+    assert!(
+        history
+            .next_unpinned(&[], |entry| entry.matches_key(&key1)
+                || entry.matches_key(&key2)
+                || entry.matches_key(&HistoryKey::Image(ImageFingerprint {
+                    width: 2,
+                    height: 2,
+                    first: 3,
+                    second: 0,
+                })))
+            .is_none()
+    );
+    let single = HistoryKey::Text("x".to_owned());
+    history.clear();
+    history.record(history_text("x"));
+    assert!(!history.has_entry_other_than(&single));
+}
+
+#[test]
+fn copy_history_remove_updates_bytes_and_index_lookup() {
+    let mut history = CopyHistory::default();
+    history.record(history_image(1, 10));
+    history.record(history_text("hello"));
+    history.record(history_image(2, 20));
+    assert_eq!(history.len(), 3);
+    assert_eq!(history.get(1).map(CopyHistoryEntry::key), history.key_at(1));
+    let text_key = history.key_at(1).expect("text key");
+    assert_eq!(history.index_of(&text_key), Some(1));
+    let bytes_before = history.bytes;
+    let removed = history.remove(1).expect("removed entry");
+    assert!(matches!(removed, CopyHistoryEntry::Text(_)));
+    assert_eq!(history.len(), 2);
+    assert_eq!(history.bytes, bytes_before - "hello".len());
+    assert_eq!(history.index_of(&text_key), None);
+    assert_eq!(
+        history.key_at(1),
+        Some(HistoryKey::Image(ImageFingerprint {
+            width: 2,
+            height: 2,
+            first: 1,
+            second: 0,
+        }))
+    );
+    assert!(history.remove(9).is_none());
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        history.remove(0).map(|entry| entry.key()),
+        Some(HistoryKey::Image(ImageFingerprint {
+            width: 2,
+            height: 2,
+            first: 2,
+            second: 0,
+        }))
+    );
+    history.clear();
+    assert!(history.is_empty());
+    assert_eq!(history.len(), 0);
+    assert_eq!(history.bytes, 0);
+    assert_eq!(history.key_at(0), None);
+}
+
+#[test]
+fn history_text_helpers_summarize_and_truncate() {
+    assert_eq!(format_history_bytes(512), "512 B");
+    assert_eq!(format_history_bytes(1536), "1.5 KB");
+    assert_eq!(format_history_bytes(2 * 1024 * 1024), "2.0 MB");
+    assert_eq!(history_text_meta(""), "0 字 · 1 行");
+    assert_eq!(history_text_meta("abc"), "3 字 · 1 行");
+    assert_eq!(history_text_meta("a\nb\nc"), "5 字 · 3 行");
+    assert_eq!(history_text_summary("  hello \n world ", 80), "hello world");
+    assert_eq!(history_text_summary(" \t\n ", 80), "（空白文字）");
+    assert_eq!(history_text_summary("abcdef", 4), "abcd…");
+    assert_eq!(history_text_summary("ab cd", 3), "ab…");
+    let long = "字".repeat(HISTORY_PREVIEW_TEXT_MAX_CHARS + 10);
+    let preview = history_preview_text(&long);
+    assert_eq!(preview.chars().count(), HISTORY_PREVIEW_TEXT_MAX_CHARS + 1);
+    assert!(preview.ends_with('…'));
+    let short = "短文字";
+    assert_eq!(history_preview_text(short), short);
+}
+
+#[test]
+fn history_selection_and_stale_preview_results_are_bounded() {
+    assert_eq!(history_next_selection(2, 0), None);
+    assert_eq!(history_next_selection(0, 2), Some(0));
+    assert_eq!(history_next_selection(2, 2), Some(1));
+    assert_eq!(history_next_selection(9, 3), Some(2));
+
+    let selected = HistoryKey::Text("selected".to_owned());
+    let stale = HistoryKey::Text("stale".to_owned());
+    assert!(history_preview_result_applies(
+        true,
+        Some(&selected),
+        Some(&selected),
+        &selected
+    ));
+    assert!(!history_preview_result_applies(
+        false,
+        Some(&selected),
+        Some(&selected),
+        &selected
+    ));
+    assert!(!history_preview_result_applies(
+        true,
+        Some(&selected),
+        Some(&selected),
+        &stale
+    ));
+    assert!(!history_preview_result_applies(
+        true,
+        Some(&stale),
+        Some(&selected),
+        &selected
+    ));
+    assert!(!history_preview_result_applies(
+        true,
+        None,
+        Some(&selected),
+        &selected
+    ));
+}
+
+#[test]
+fn stale_history_thumbnail_results_are_filtered() {
+    let key = ImageFingerprint {
+        width: 2,
+        height: 2,
+        first: 1,
+        second: 2,
+    };
+    let other = ImageFingerprint {
+        width: 2,
+        height: 2,
+        first: 3,
+        second: 4,
+    };
+    let mut history = CopyHistory::default();
+    history.record(CopyHistoryEntry::Image {
+        png: Arc::new(vec![1]),
+        fingerprint: key,
+    });
+    assert!(history_thumbnail_result_applies(true, &history, &key));
+    assert!(!history_thumbnail_result_applies(false, &history, &key));
+    assert!(!history_thumbnail_result_applies(true, &history, &other));
+    history.clear();
+    assert!(!history_thumbnail_result_applies(true, &history, &key));
+}
+
+#[test]
+fn pin_hotkey_pins_selection_while_editing_and_clipboard_when_idle() {
+    assert_eq!(
+        pin_hotkey_action(Phase::Idle, false),
+        PinHotkeyAction::PinClipboard
+    );
+    assert_eq!(
+        pin_hotkey_action(Phase::Editing, false),
+        PinHotkeyAction::PinCapture
+    );
+    assert_eq!(
+        pin_hotkey_action(Phase::Editing, true),
+        PinHotkeyAction::Ignore
+    );
+    assert_eq!(
+        pin_hotkey_action(Phase::Capturing, false),
+        PinHotkeyAction::Ignore
+    );
+    assert_eq!(
+        pin_hotkey_action(Phase::Selecting, false),
+        PinHotkeyAction::Ignore
+    );
+    assert_eq!(
+        pin_hotkey_action(Phase::Selecting, true),
+        PinHotkeyAction::PinLiveSelection
+    );
+    assert_eq!(
+        pin_hotkey_action(Phase::Copying, false),
+        PinHotkeyAction::Ignore
+    );
+    assert_eq!(
+        pin_hotkey_action(Phase::Saving, false),
+        PinHotkeyAction::Ignore
+    );
+}
+
+#[test]
+fn pin_edit_canvas_fits_without_upscaling() {
+    assert_eq!(fit_pin_edit_dimensions(800, 600, 1920, 1080), (800, 600));
+    assert_eq!(
+        fit_pin_edit_dimensions(3840, 2160, 1920, 1080),
+        (1920, 1080)
+    );
+    let (width, height) = fit_pin_edit_dimensions(4000, 2000, 1920, 1080);
+    assert_eq!(width, 1920);
+    assert_eq!(height, 960);
+    assert_eq!(fit_pin_edit_dimensions(1, 1, 0, 0), (1, 1));
+}
+
+#[test]
+fn pin_edge_hit_test_prioritizes_corners_and_clamps_small_bands() {
+    let rect = RectI::new(100, 100, 300, 220);
+    assert_eq!(
+        hit_test_pin_resize(rect, PointI::new(102, 110), 6),
+        Some(SelectionHandle::Left)
+    );
+    assert_eq!(
+        hit_test_pin_resize(rect, PointI::new(102, 102), 6),
+        Some(SelectionHandle::TopLeft)
+    );
+    assert_eq!(
+        hit_test_pin_resize(rect, PointI::new(298, 218), 6),
+        Some(SelectionHandle::BottomRight)
+    );
+    assert_eq!(
+        hit_test_pin_resize(rect, PointI::new(200, 103), 6),
+        Some(SelectionHandle::Top)
+    );
+    assert_eq!(hit_test_pin_resize(rect, PointI::new(200, 160), 6), None);
+    assert_eq!(pin_resize_band(96, RectI::new(0, 0, 8, 8)), 2);
+    assert_eq!(hit_test_pin_resize(rect, PointI::new(99, 100), 6), None);
+}
+
+#[test]
+fn pin_edge_resize_preserves_aspect_anchor_and_bounds() {
+    let rect = RectI::new(100, 100, 300, 200);
+    let resize = |handle| PinResize {
+        handle,
+        anchor: pin_resize_anchor(rect, handle),
+        start_zoom: 100,
+        start_rect: rect,
+    };
+    assert_eq!(
+        pin_resize_target_zoom(resize(SelectionHandle::BottomRight), PointI::new(400, 300)),
+        200
+    );
+    assert_eq!(
+        pin_resize_target_zoom(resize(SelectionHandle::BottomRight), PointI::new(400, 250)),
+        150
+    );
+    assert_eq!(
+        pin_resize_target_zoom(resize(SelectionHandle::Left), PointI::new(50, 160)),
+        125
+    );
+    assert_eq!(
+        pin_resize_target_zoom(
+            resize(SelectionHandle::BottomRight),
+            PointI::new(1000, 1000)
+        ),
+        PIN_ZOOM_MAX
+    );
+    assert_eq!(
+        pin_resize_target_zoom(resize(SelectionHandle::BottomRight), PointI::new(100, 100)),
+        PIN_ZOOM_MIN
+    );
+    assert_eq!(
+        pin_resize_anchor(rect, SelectionHandle::TopLeft),
+        PointI::new(300, 200)
+    );
+    assert_eq!(
+        pin_resize_anchor(rect, SelectionHandle::Right),
+        PointI::new(100, 150)
+    );
+}
+
+#[test]
+fn pin_positions_clamp_frame_bounds_and_work_area_selection() {
+    let work = RectI::new(100, 50, 900, 650);
+    let size = SizeU::new(300, 200);
+    assert_eq!(
+        clamp_pin_position(PointI::new(0, 0), size, work),
+        PointI::new(100, 50)
+    );
+    assert_eq!(
+        clamp_pin_position(PointI::new(1000, 1000), size, work),
+        PointI::new(600, 450)
+    );
+    assert_eq!(
+        clamp_pin_position(PointI::new(400, 300), size, work),
+        PointI::new(400, 300)
+    );
+    assert_eq!(
+        pin_frame_bounds(PointI::new(400, 300), size, 12),
+        RectI::new(388, 288, 712, 512)
+    );
+    assert_eq!(pin_shadow_padding(96), 12);
+    assert_eq!(pin_shadow_padding(144), 18);
+
+    let monitors = vec![
+        MonitorInfo {
+            device_name: "A".to_owned(),
+            bounds: RectI::new(0, 0, 1920, 1080),
+            work_area: RectI::new(0, 0, 1920, 1040),
+            dpi: 96,
+            is_primary: true,
+        },
+        MonitorInfo {
+            device_name: "B".to_owned(),
+            bounds: RectI::new(1920, 0, 3840, 1080),
+            work_area: RectI::new(1920, 0, 3840, 1040),
+            dpi: 144,
+            is_primary: false,
+        },
+    ];
+    assert_eq!(
+        nearest_pin_work_area(PointI::new(1950, 100), size, &monitors),
+        Some(RectI::new(1920, 0, 3840, 1040))
+    );
+    assert_eq!(
+        nearest_pin_work_area(PointI::new(100, 100000), size, &monitors),
+        Some(RectI::new(0, 0, 1920, 1040))
+    );
+    assert_eq!(
+        pin_monitor_at(PointI::new(2000, 100), &monitors).map(|monitor| monitor.dpi),
+        Some(144)
+    );
+}
+
+#[test]
+fn text_pin_limits_reject_only_overlong_content() {
+    assert!(text_pin_limit_error(&"x".repeat(MAX_TEXT_PIN_CHARS)).is_none());
+    assert!(text_pin_limit_error(&"x".repeat(MAX_TEXT_PIN_CHARS + 1)).is_some());
+    assert!(text_pin_limit_error(&"x\n".repeat(MAX_TEXT_PIN_LINES)).is_none());
+    assert!(text_pin_limit_error(&"x\n".repeat(MAX_TEXT_PIN_LINES + 1)).is_some());
+    // A tab expands to four display characters, so limits use the same
+    // normalized text that the renderer sees.
+    assert!(text_pin_limit_error(&"\t".repeat(MAX_TEXT_PIN_CHARS / 4)).is_none());
+    assert!(text_pin_limit_error(&"\t".repeat(MAX_TEXT_PIN_CHARS / 4 + 1)).is_some());
+}
+
+#[test]
+fn tray_tooltip_mentions_pin_hotkey_only_when_configured() {
+    assert_eq!(tray_tooltip("Alt+D", None), "Dimple ·Alt+D 截图");
+    assert_eq!(
+        tray_tooltip("Alt+D", Some("Alt+P")),
+        "Dimple ·Alt+D 截图，Alt+P 贴图"
+    );
+}
+
+#[test]
+fn pending_hotkey_conflicts_allow_swapping_before_save() {
+    let capture = HotkeyBinding::parse("Alt+D").expect("capture hotkey");
+    let pin = HotkeyBinding::parse("Alt+P").expect("pin hotkey");
+    let history = HotkeyBinding::parse("Alt+H").expect("history hotkey");
+    let mut pending_capture = capture;
+    let mut pending_pin = Some(pin);
+    let mut pending_history = Some(history);
+
+    assert!(pending_hotkey_conflict(
+        HotkeyField::Capture,
+        pin,
+        pending_capture,
+        pending_pin,
+        pending_history
+    ));
+    assert!(pending_hotkey_conflict(
+        HotkeyField::Capture,
+        history,
+        pending_capture,
+        pending_pin,
+        pending_history
+    ));
+    assert!(pending_hotkey_conflict(
+        HotkeyField::Pin,
+        history,
+        pending_capture,
+        pending_pin,
+        pending_history
+    ));
+    pending_capture = pin;
+    assert!(!pending_hotkey_conflict(
+        HotkeyField::Pin,
+        capture,
+        pending_capture,
+        pending_pin,
+        pending_history
+    ));
+    pending_pin = Some(capture);
+
+    assert_eq!(pending_capture, pin);
+    assert_eq!(pending_pin, Some(capture));
+    assert!(!pending_hotkey_conflict(
+        HotkeyField::Capture,
+        pending_capture,
+        pending_capture,
+        pending_pin,
+        pending_history
+    ));
+    assert!(!pending_hotkey_conflict(
+        HotkeyField::Pin,
+        capture,
+        pending_capture,
+        pending_pin,
+        pending_history
+    ));
+    assert!(pending_hotkey_conflict(
+        HotkeyField::Pin,
+        pin,
+        pending_capture,
+        pending_pin,
+        pending_history
+    ));
+
+    // Rotating all three hotkeys must be accepted in any order.
+    assert!(pending_hotkey_conflict(
+        HotkeyField::History,
+        capture,
+        pending_capture,
+        pending_pin,
+        pending_history
+    ));
+    pending_capture = history;
+    assert!(!pending_hotkey_conflict(
+        HotkeyField::History,
+        pin,
+        pending_capture,
+        pending_pin,
+        pending_history
+    ));
+    pending_history = Some(pin);
+    assert_eq!(pending_capture, history);
+    assert_eq!(pending_pin, Some(capture));
+    assert_eq!(pending_history, Some(pin));
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session"]
+fn hotkey_swap_through_ui_controls_rebinds_all_actions() {
+    let dir = test_dir("hotkey-swap-ui");
+    let mut config = crate::AppConfig::default();
+    config.hotkeys.capture = "Ctrl+Alt+Shift+F9".to_owned();
+    config.hotkeys.pin_clipboard = Some("Ctrl+Alt+Shift+F10".to_owned());
+    config.hotkeys.history = Some("Ctrl+Alt+Shift+F11".to_owned());
+    config.check_updates_on_start = false;
+    let paths = crate::AppPaths {
+        data_dir: dir.clone(),
+        settings_file: dir.join("settings.json"),
+        logs_dir: dir.join("logs"),
+        log_file: dir.join("logs").join("dimple.log"),
+    };
+    let context = AppContext {
+        paths,
+        config,
+        config_source: crate::ConfigSource::Defaults,
+        logging_error: None,
+        _com: ComApartment::initialize().expect("initialize COM"),
+    };
+    let app = Rc::new(RefCell::new(App::new(context).expect("create app")));
+    {
+        let mut state = app.borrow_mut();
+        state.this = Rc::downgrade(&app);
+    }
+    app.borrow_mut().create_ui(false).expect("create ui");
+    let handle = app.borrow().main_handle.expect("main handle");
+    let size = handle.client_size().expect("client size");
+    let dpi = handle.dpi();
+    let old_capture = app.borrow().capture_hotkey;
+    let old_pin = app.borrow().pin_hotkey.expect("initial pin hotkey");
+    let old_history = app.borrow().history_hotkey.expect("initial history hotkey");
+    let old_capture_id = app.borrow().capture_hotkey_id.expect("capture registered");
+    let old_pin_id = app.borrow().pin_hotkey_id.expect("pin registered");
+    let old_history_id = app.borrow().history_hotkey_id.expect("history registered");
+
+    let click = |rect: RectI| {
+        let x = rect.left + rect.width() / 2;
+        let y = rect.top + rect.height() / 2;
+        let mut state = app.borrow_mut();
+        for kind in [
+            WindowEventKind::MouseDown {
+                x,
+                y,
+                modifiers: KeyModifiers::default(),
+            },
+            WindowEventKind::MouseUp {
+                x,
+                y,
+                modifiers: KeyModifiers::default(),
+            },
+        ] {
+            state.on_main_event(WindowEvent { handle, kind });
+        }
+    };
+    let press_hotkey = |binding: HotkeyBinding| {
+        let modifiers = KeyModifiers {
+            control: binding.modifiers() & 0x0002 != 0,
+            alt: binding.modifiers() & 0x0001 != 0,
+            shift: binding.modifiers() & 0x0004 != 0,
+            win: binding.modifiers() & 0x0008 != 0,
+        };
+        app.borrow_mut().on_main_event(WindowEvent {
+            handle,
+            kind: WindowEventKind::KeyDown {
+                virtual_key: binding.virtual_key(),
+                modifiers,
+            },
+        });
+    };
+
+    click(tab_bar_layout(size.width, dpi).hotkey);
+    assert_eq!(app.borrow().active_tab, MainTab::Hotkey);
+    let layout = hotkey_layout(size.width, size.height, dpi);
+    click(layout.hotkey);
+    assert!(app.borrow().settings.as_ref().is_some_and(|s| s.recording));
+    press_hotkey(old_pin);
+    {
+        let state = app.borrow();
+        let settings = state.settings.as_ref().expect("settings");
+        assert!(!settings.recording, "first swap candidate must be accepted");
+        assert_eq!(settings.pending_capture, old_pin);
+        assert_eq!(settings.pending_pin, Some(old_pin));
+        assert!(settings.status.contains("相同"));
+    }
+
+    click(layout.pin_hotkey);
+    assert!(app.borrow().settings.as_ref().is_some_and(|s| s.recording));
+    press_hotkey(old_history);
+    {
+        let state = app.borrow();
+        let settings = state.settings.as_ref().expect("settings");
+        assert!(
+            !settings.recording,
+            "pin rotation candidate must be accepted"
+        );
+        assert_eq!(settings.pending_pin, Some(old_history));
+        assert!(settings.status.contains("相同"));
+    }
+
+    click(layout.history_hotkey);
+    assert!(app.borrow().settings.as_ref().is_some_and(|s| s.recording));
+    press_hotkey(old_capture);
+    {
+        let state = app.borrow();
+        let settings = state.settings.as_ref().expect("settings");
+        assert!(
+            !settings.recording,
+            "history rotation candidate must be accepted"
+        );
+        assert_eq!(settings.pending_history, Some(old_capture));
+        assert!(!settings.status.contains("相同"));
+    }
+
+    click(layout.rect(HotkeyControl::Save));
+    {
+        let state = app.borrow();
+        assert_eq!(state.active_tab, MainTab::Home);
+        assert!(state.settings.is_none());
+        assert_eq!(state.capture_hotkey, old_pin);
+        assert_eq!(state.pin_hotkey, Some(old_history));
+        assert_eq!(state.history_hotkey, Some(old_capture));
+        assert_ne!(state.capture_hotkey_id, Some(old_capture_id));
+        assert_ne!(state.pin_hotkey_id, Some(old_pin_id));
+        assert_ne!(state.history_hotkey_id, Some(old_history_id));
+        assert!(state.capture_hotkey_id.is_some());
+        assert!(state.pin_hotkey_id.is_some());
+        assert!(state.history_hotkey_id.is_some());
+        assert!(state.main_status.contains("设置已保存"));
+    }
+    let loaded = crate::AppConfig::load(&dir.join("settings.json")).expect("load saved config");
+    assert_eq!(loaded.config.hotkeys.capture, "Ctrl+Alt+Shift+F10");
+    assert_eq!(
+        loaded.config.hotkeys.pin_clipboard.as_deref(),
+        Some("Ctrl+Alt+Shift+F11")
+    );
+    assert_eq!(
+        loaded.config.hotkeys.history.as_deref(),
+        Some("Ctrl+Alt+Shift+F9")
+    );
+    app.borrow_mut().shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
