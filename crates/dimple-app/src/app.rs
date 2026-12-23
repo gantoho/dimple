@@ -17,9 +17,7 @@ use dimple_render::{
     GpuContext, LoupeColorFormat, MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES, OverlayRenderer,
     OverlayScene, PointerAssist, RenderError, clear_text_raster_cache, decode_dib,
     decode_png_scaled, encode_png, measure_text,
-    overlay::{
-        LOUPE_OFFSET_DEFAULT, normalize_loupe_zoom, stepped_loupe_offset, stepped_loupe_zoom,
-    },
+    overlay::{clamp_loupe_offset, normalize_loupe_zoom, stepped_loupe_offset, stepped_loupe_zoom},
     rasterize_annotations, render_text_pin, scale_bitmap,
 };
 use dimple_win::app_ui::{
@@ -758,9 +756,9 @@ struct CaptureState {
     loupe_color_format: LoupeColorFormat,
     loupe_shift_down: bool,
     loupe_shift_used: bool,
-    /// Session-only magnifier zoom and placement offset (ADR-0032).
+    /// Session-only magnifier content zoom and pan offset (ADR-0032).
     loupe_zoom: i32,
-    loupe_offset: i32,
+    loupe_offset: PointI,
     hint: String,
     document: Document,
     mosaics_revision: u64,
@@ -2056,7 +2054,7 @@ impl App {
             loupe_shift_down: false,
             loupe_shift_used: false,
             loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom),
-            loupe_offset: LOUPE_OFFSET_DEFAULT,
+            loupe_offset: PointI::new(0, 0),
             drag_threshold: mouse_drag_threshold(),
             hint: DEFAULT_OVERLAY_HINT.to_owned(),
             document: Document::default(),
@@ -2746,7 +2744,7 @@ impl App {
         if self.exiting || self.text_edit.is_some() || delta == 0 {
             return;
         }
-        if modifiers.alt || modifiers.shift || modifiers.win {
+        if modifiers.alt || modifiers.win {
             return;
         }
         let steps = delta / 120;
@@ -2756,8 +2754,22 @@ impl App {
         let Some(capture) = self.capture.as_mut() else {
             return;
         };
+        if modifiers.shift {
+            capture.loupe_shift_used = true;
+        }
         let changed = if modifiers.control {
-            let next = stepped_loupe_offset(capture.loupe_offset, steps);
+            // Ctrl + wheel pans the sampled content vertically; wheel down
+            // reveals content further down (standard scrolling direction).
+            let next = stepped_loupe_offset(capture.loupe_offset, 0, -steps, capture.loupe_zoom);
+            if next != capture.loupe_offset {
+                capture.loupe_offset = next;
+                true
+            } else {
+                false
+            }
+        } else if modifiers.shift {
+            // Shift + wheel pans horizontally (standard horizontal scroll).
+            let next = stepped_loupe_offset(capture.loupe_offset, -steps, 0, capture.loupe_zoom);
             if next != capture.loupe_offset {
                 capture.loupe_offset = next;
                 true
@@ -2768,6 +2780,7 @@ impl App {
             let next = stepped_loupe_zoom(capture.loupe_zoom, steps);
             if next != capture.loupe_zoom {
                 capture.loupe_zoom = next;
+                capture.loupe_offset = clamp_loupe_offset(capture.loupe_offset, next);
                 true
             } else {
                 false
@@ -7552,7 +7565,7 @@ impl App {
             loupe_shift_down: false,
             loupe_shift_used: false,
             loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom),
-            loupe_offset: LOUPE_OFFSET_DEFAULT,
+            loupe_offset: PointI::new(0, 0),
             hint: selection_hint(Some(selection)),
             document: Document::default(),
             mosaics_revision: 0,

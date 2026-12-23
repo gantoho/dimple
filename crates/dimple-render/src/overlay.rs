@@ -9,10 +9,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_UNIT_MODE_PIXELS, ID2D1Bitmap, ID2D1Bitmap1,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_UNIT_MODE_PIXELS,
+    ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
@@ -79,15 +80,13 @@ const SWAP_CHAIN_BUFFER_COUNT: u32 = 2;
 const BORDER_WIDTH: i32 = 2;
 
 // Pointer assist (magnifier + crosshair) geometry, ADR-0020 / ADR-0032.
-/// Selectable magnifier levels. Each level is an integer so the nearest-neighbor
-/// sample stays crisp and the 25-pixel source window still centers the target.
+/// Selectable magnifier levels for the content inside the fixed viewport.
 pub const LOUPE_ZOOM_LEVELS: [i32; 5] = [6, 8, 10, 12, 16];
 pub const LOUPE_DEFAULT_ZOOM: i32 = 8;
-pub const LOUPE_OFFSET_DEFAULT: i32 = 20;
-pub const LOUPE_OFFSET_MIN: i32 = 4;
-pub const LOUPE_OFFSET_MAX: i32 = 120;
-pub const LOUPE_OFFSET_STEP: i32 = 4;
+/// Base sample span at the default 8× zoom; the box itself never resizes.
 const LOUPE_SPAN: i32 = 25;
+const LOUPE_CONTENT_SIZE: i32 = LOUPE_SPAN * LOUPE_DEFAULT_ZOOM;
+const LOUPE_PLACEMENT_OFFSET: i32 = 20;
 const LOUPE_OUTLINE_WIDTH: i32 = 1;
 const LOUPE_BORDER_WIDTH: i32 = 2;
 const LOUPE_FRAME_WIDTH: i32 = LOUPE_OUTLINE_WIDTH + LOUPE_BORDER_WIDTH;
@@ -113,12 +112,25 @@ pub fn stepped_loupe_zoom(current: i32, steps: i32) -> i32 {
     LOUPE_ZOOM_LEVELS[next as usize]
 }
 
-/// Steps the magnifier offset distance, clamping to the supported range.
-pub fn stepped_loupe_offset(current: i32, steps: i32) -> i32 {
-    let current = current.clamp(LOUPE_OFFSET_MIN, LOUPE_OFFSET_MAX);
-    current
-        .saturating_add(steps.saturating_mul(LOUPE_OFFSET_STEP))
-        .clamp(LOUPE_OFFSET_MIN, LOUPE_OFFSET_MAX)
+/// Largest source-pixel pan offset that keeps the target cell fully inside
+/// the fixed magnifier viewport with a one-pixel margin.
+pub fn loupe_offset_limit(zoom: i32) -> i32 {
+    let zoom = normalize_loupe_zoom(zoom);
+    ((LOUPE_CONTENT_SIZE / 2 - 1 - zoom / 2) / zoom).max(0)
+}
+
+/// Clamps a content pan offset to the range that keeps the target visible.
+pub fn clamp_loupe_offset(offset: PointI, zoom: i32) -> PointI {
+    let limit = loupe_offset_limit(zoom);
+    PointI::new(offset.x.clamp(-limit, limit), offset.y.clamp(-limit, limit))
+}
+
+/// Pans the magnifier content by source pixels, clamping to the visible range.
+pub fn stepped_loupe_offset(current: PointI, dx: i32, dy: i32, zoom: i32) -> PointI {
+    clamp_loupe_offset(
+        PointI::new(current.x.saturating_add(dx), current.y.saturating_add(dy)),
+        zoom,
+    )
 }
 const LOUPE_PANEL_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 0.118,
@@ -181,10 +193,10 @@ pub struct PointerAssist {
     /// Frozen-frame color at `position`.
     pub color: [u8; 3],
     pub color_format: LoupeColorFormat,
-    /// Current session zoom level (ADR-0032).
+    /// Current session magnification of the content inside the fixed viewport (ADR-0032).
     pub zoom: i32,
-    /// Current session distance from the target to the magnifier box.
-    pub offset: i32,
+    /// Source-pixel pan of the magnified content relative to the target pixel.
+    pub offset: PointI,
 }
 
 /// A per-window swap chain and Direct2D context for a frozen screenshot.
@@ -816,20 +828,24 @@ fn draw_border(context: &ID2D1DeviceContext, selection: RectI, brush: &ID2D1Soli
     }
 }
 
-fn loupe_content_size(zoom: i32) -> i32 {
-    LOUPE_SPAN * normalize_loupe_zoom(zoom)
+/// Odd source span that fills the fixed 200-pixel viewport at `zoom` with
+/// nearest-neighbor pixels while keeping the target pixel on a whole cell.
+fn loupe_sample_span(zoom: i32) -> i32 {
+    let zoom = normalize_loupe_zoom(zoom);
+    let needed = (LOUPE_CONTENT_SIZE + zoom - 1) / zoom;
+    if needed % 2 == 0 { needed + 1 } else { needed }
 }
 
-fn loupe_box_width(zoom: i32) -> i32 {
-    loupe_content_size(zoom) + 2 * LOUPE_FRAME_WIDTH
+fn loupe_box_width() -> i32 {
+    LOUPE_CONTENT_SIZE + 2 * LOUPE_FRAME_WIDTH
 }
 
-fn loupe_box_height(zoom: i32) -> i32 {
-    loupe_content_size(zoom) + 2 * LOUPE_FRAME_WIDTH + LOUPE_INFO_HEIGHT
+fn loupe_box_height() -> i32 {
+    LOUPE_CONTENT_SIZE + 2 * LOUPE_FRAME_WIDTH + LOUPE_INFO_HEIGHT
 }
 
-/// The rectangles making up the magnifier box: the framed viewport at the
-/// current zoom, the readout bar below it and the full outer box.
+/// The rectangles making up the magnifier box: the fixed framed viewport,
+/// the readout bar below it and the full outer box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LoupeRects {
     box_rect: RectI,
@@ -837,13 +853,12 @@ struct LoupeRects {
     info: RectI,
 }
 
-fn loupe_rects(box_rect: RectI, zoom: i32) -> LoupeRects {
-    let content_size = loupe_content_size(zoom);
+fn loupe_rects(box_rect: RectI) -> LoupeRects {
     let content = RectI::new(
         box_rect.left + LOUPE_FRAME_WIDTH,
         box_rect.top + LOUPE_FRAME_WIDTH,
-        box_rect.left + LOUPE_FRAME_WIDTH + content_size,
-        box_rect.top + LOUPE_FRAME_WIDTH + content_size,
+        box_rect.left + LOUPE_FRAME_WIDTH + LOUPE_CONTENT_SIZE,
+        box_rect.top + LOUPE_FRAME_WIDTH + LOUPE_CONTENT_SIZE,
     );
     let info = RectI::new(
         box_rect.left + LOUPE_OUTLINE_WIDTH,
@@ -860,11 +875,14 @@ fn loupe_rects(box_rect: RectI, zoom: i32) -> LoupeRects {
 
 /// Computes the magnifier source, destination and box rectangles.
 ///
-/// The `LOUPE_SPAN × LOUPE_SPAN` source window is centered on the targeted
-/// endpoint pixel, so that pixel sits in the exact center cell of the
-/// viewport at any zoom level. Near screen edges the source is clipped to
-/// `canvas` and the destination shifts by the same amount, keeping the
-/// endpoint pixel's true position visible.
+/// The magnifier box and its 200×200 content viewport stay fixed. The zoom
+/// changes the magnification inside that viewport: an odd source span around
+/// the viewport center is scaled and center-cropped to fill the viewport, so
+/// the targeted endpoint pixel always occupies a whole, centered cell when
+/// the content offset is zero. The content offset pans the sampled center in
+/// source pixels while keeping the target cell visible. Near screen edges the
+/// source is clipped to `canvas` and the destination shifts by the same
+/// amount, keeping the endpoint pixel's true position visible.
 ///
 /// The box is placed on the side of the pixel with the least overlap with the
 /// selection interior and the toolbar, so the magnifier never covers the
@@ -876,21 +894,13 @@ fn loupe_layout(
     selection: Option<RectI>,
     toolbar: Option<RectI>,
     zoom: i32,
-    offset: i32,
+    offset: PointI,
 ) -> (RectI, RectI, LoupeRects) {
     let zoom = normalize_loupe_zoom(zoom);
-    let offset = offset.clamp(LOUPE_OFFSET_MIN, LOUPE_OFFSET_MAX);
-    let box_width = loupe_box_width(zoom);
-    let box_height = loupe_box_height(zoom);
-    let half = LOUPE_SPAN / 2;
-    let raw = RectI::new(
-        cursor.x - half,
-        cursor.y - half,
-        cursor.x - half + LOUPE_SPAN,
-        cursor.y - half + LOUPE_SPAN,
-    );
-    let src = raw.intersect(&canvas).unwrap_or(raw);
-
+    let offset = clamp_loupe_offset(offset, zoom);
+    let box_width = loupe_box_width();
+    let box_height = loupe_box_height();
+    let placement = LOUPE_PLACEMENT_OFFSET;
     let clamp = |mut left: i32, mut top: i32| {
         left = left.clamp(canvas.left, (canvas.right - box_width).max(canvas.left));
         top = top.clamp(canvas.top, (canvas.bottom - box_height).max(canvas.top));
@@ -906,12 +916,12 @@ fn loupe_layout(
         area
     };
     let ideals = [
-        (cursor.x + offset, cursor.y + offset),
-        (cursor.x - offset - box_width, cursor.y + offset),
-        (cursor.x + offset, cursor.y - offset - box_height),
+        (cursor.x + placement, cursor.y + placement),
+        (cursor.x - placement - box_width, cursor.y + placement),
+        (cursor.x + placement, cursor.y - placement - box_height),
         (
-            cursor.x - offset - box_width,
-            cursor.y - offset - box_height,
+            cursor.x - placement - box_width,
+            cursor.y - placement - box_height,
         ),
     ];
     let placed: Vec<(RectI, i64)> = ideals
@@ -927,14 +937,29 @@ fn loupe_layout(
         .iter()
         .min_by_key(|(rect, drift)| (overlap(rect), *drift))
         .map(|(rect, _)| *rect)
-        .unwrap_or_else(|| clamp(cursor.x + offset, cursor.y + offset));
+        .unwrap_or_else(|| clamp(cursor.x + placement, cursor.y + placement));
 
-    let rects = loupe_rects(box_rect, zoom);
+    let rects = loupe_rects(box_rect);
+    let span = loupe_sample_span(zoom);
+    let half = span / 2;
+    let center = PointI::new(cursor.x + offset.x, cursor.y + offset.y);
+    let raw = RectI::new(
+        center.x - half,
+        center.y - half,
+        center.x - half + span,
+        center.y - half + span,
+    );
+    let src = raw.intersect(&canvas).unwrap_or(raw);
+    // Odd span × integer zoom can exceed the fixed viewport by an even
+    // number of pixels; center-crop it so the target cell stays centered.
+    let crop = (span * zoom - LOUPE_CONTENT_SIZE) / 2;
+    let full_left = rects.content.left - crop;
+    let full_top = rects.content.top - crop;
     let destination = RectI::new(
-        rects.content.left + (src.left - raw.left) * zoom,
-        rects.content.top + (src.top - raw.top) * zoom,
-        rects.content.left + (src.right - raw.left) * zoom,
-        rects.content.top + (src.bottom - raw.top) * zoom,
+        full_left + (src.left - raw.left) * zoom,
+        full_top + (src.top - raw.top) * zoom,
+        full_left + (src.right - raw.left) * zoom,
+        full_top + (src.bottom - raw.top) * zoom,
     );
     (src, destination, rects)
 }
@@ -948,6 +973,7 @@ fn loupe_selection_border_rects(
     destination: RectI,
     selection: Option<RectI>,
     zoom: i32,
+    content: RectI,
 ) -> Vec<RectI> {
     let zoom = normalize_loupe_zoom(zoom);
     let Some(selection) = selection else {
@@ -984,12 +1010,13 @@ fn loupe_selection_border_rects(
         .into_iter()
         .filter_map(|strip| {
             let clipped = strip.intersect(&src)?;
-            Some(RectI::new(
+            let mapped = RectI::new(
                 destination.left + (clipped.left - src.left) * zoom,
                 destination.top + (clipped.top - src.top) * zoom,
                 destination.left + (clipped.right - src.left) * zoom,
                 destination.top + (clipped.bottom - src.top) * zoom,
-            ))
+            );
+            mapped.intersect(&content)
         })
         .collect()
 }
@@ -1027,18 +1054,20 @@ fn draw_crosshair(
     }
 }
 
-/// The magnified cell of the targeted endpoint pixel at the viewport center.
-fn loupe_center_cell(content: RectI, zoom: i32) -> RectI {
+/// The magnified cell of the targeted endpoint pixel, shifted by the content
+/// pan offset while clamped to remain inside the fixed viewport.
+fn loupe_center_cell(content: RectI, zoom: i32, offset: PointI) -> RectI {
     let zoom = normalize_loupe_zoom(zoom);
-    let left = content.left + (LOUPE_SPAN / 2) * zoom;
-    let top = content.top + (LOUPE_SPAN / 2) * zoom;
+    let offset = clamp_loupe_offset(offset, zoom);
+    let left = content.left + (LOUPE_CONTENT_SIZE - zoom) / 2 - offset.x * zoom;
+    let top = content.top + (LOUPE_CONTENT_SIZE - zoom) / 2 - offset.y * zoom;
     RectI::new(left, top, left + zoom, top + zoom)
 }
 
 /// Four crosshair arms, each one magnified cell wide and hugging the outside
-/// of the center pixel cell (Snipaste-style), extending to the viewport edges.
-fn loupe_crosshair_rects(content: RectI, zoom: i32) -> [RectI; 4] {
-    let cell = loupe_center_cell(content, zoom);
+/// of the target pixel cell (Snipaste-style), extending to the viewport edges.
+fn loupe_crosshair_rects(content: RectI, zoom: i32, offset: PointI) -> [RectI; 4] {
+    let cell = loupe_center_cell(content, zoom, offset);
     [
         RectI::new(cell.left, content.top, cell.right, cell.top),
         RectI::new(cell.left, cell.bottom, cell.right, content.bottom),
@@ -1083,12 +1112,15 @@ impl OverlayRenderer {
         let destination_rect = selection_to_d2d(destination);
         let source_rect = selection_to_d2d(src);
         // SAFETY: Inside the outer BeginDraw/EndDraw block; the frame and
-        // brushes belong to this renderer and the context.
+        // brushes belong to this renderer and the context. The clip balances
+        // with PopAxisAlignedClip immediately after the bitmap draw.
         unsafe {
             self.context.FillRectangle(&outer, &self.loupe_panel_brush);
             self.context.FillRectangle(&frame_area, &self.border_brush);
             self.context
                 .FillRectangle(&content_rect, &self.loupe_panel_brush);
+            self.context
+                .PushAxisAlignedClip(&content_rect, D2D1_ANTIALIAS_MODE_ALIASED);
             self.context.DrawBitmap(
                 frame,
                 Some(&destination_rect),
@@ -1097,12 +1129,13 @@ impl OverlayRenderer {
                 Some(&source_rect),
                 None,
             );
+            self.context.PopAxisAlignedClip();
         }
 
         // The endpoint pixel cell stays fully visible: the translucent
         // crosshair arms are as wide as that cell and start just outside it,
         // while the opaque selection outline sits outside the selected pixels.
-        for strip in loupe_crosshair_rects(content, zoom) {
+        for strip in loupe_crosshair_rects(content, zoom, assist.offset) {
             let rect = selection_to_d2d(strip);
             // SAFETY: Same as above.
             unsafe {
@@ -1110,7 +1143,7 @@ impl OverlayRenderer {
                     .FillRectangle(&rect, &self.loupe_crosshair_brush);
             }
         }
-        for strip in loupe_selection_border_rects(src, destination, selection, zoom) {
+        for strip in loupe_selection_border_rects(src, destination, selection, zoom, content) {
             let rect = selection_to_d2d(strip);
             // SAFETY: Same as above.
             unsafe {
@@ -1258,26 +1291,154 @@ mod tests {
     }
 
     #[test]
-    fn loupe_offset_steps_and_clamps_to_range() {
-        assert_eq!(stepped_loupe_offset(20, 1), 24);
-        assert_eq!(stepped_loupe_offset(20, -1), 16);
-        assert_eq!(stepped_loupe_offset(20, -100), LOUPE_OFFSET_MIN);
-        assert_eq!(stepped_loupe_offset(20, 100), LOUPE_OFFSET_MAX);
-        assert_eq!(stepped_loupe_offset(LOUPE_OFFSET_MAX, -1), 116);
-        assert_eq!(stepped_loupe_offset(LOUPE_OFFSET_MIN, 1), 8);
+    fn loupe_zoom_changes_content_magnification_not_box_size() {
+        let canvas = RectI::new(0, 0, 1920, 1080);
+        let zero = PointI::new(0, 0);
+        let expected_spans = [(6, 35), (8, 25), (10, 21), (12, 17), (16, 13)];
+        for (zoom, span) in expected_spans {
+            assert_eq!(loupe_sample_span(zoom), span);
+            let (src, dest, rects) =
+                loupe_layout(PointI::new(800, 600), canvas, None, None, zoom, zero);
+            assert_eq!(rects.content.width(), LOUPE_CONTENT_SIZE);
+            assert_eq!(rects.content.height(), LOUPE_CONTENT_SIZE);
+            assert_eq!(rects.box_rect.width(), 206);
+            assert_eq!(rects.box_rect.height(), 250);
+            assert_eq!(rects.info.height(), LOUPE_INFO_HEIGHT);
+            assert_eq!(
+                src,
+                RectI::new(
+                    800 - span / 2,
+                    600 - span / 2,
+                    800 - span / 2 + span,
+                    600 - span / 2 + span
+                )
+            );
+            let crop = (span * zoom - LOUPE_CONTENT_SIZE) / 2;
+            assert_eq!(
+                dest,
+                RectI::new(
+                    rects.content.left - crop,
+                    rects.content.top - crop,
+                    rects.content.left - crop + span * zoom,
+                    rects.content.top - crop + span * zoom
+                )
+            );
+
+            let cell = loupe_center_cell(rects.content, zoom, zero);
+            assert_eq!(cell.width(), zoom);
+            assert_eq!(cell.height(), zoom);
+            let mapped_cell = RectI::new(
+                dest.left + (800 - src.left) * zoom,
+                dest.top + (600 - src.top) * zoom,
+                dest.left + (801 - src.left) * zoom,
+                dest.top + (601 - src.top) * zoom,
+            );
+            assert_eq!(cell, mapped_cell);
+            assert_eq!(
+                cell.left + cell.right,
+                2 * (rects.content.left + LOUPE_CONTENT_SIZE / 2)
+            );
+            assert_eq!(
+                cell.top + cell.bottom,
+                2 * (rects.content.top + LOUPE_CONTENT_SIZE / 2)
+            );
+            assert!(cell.left >= rects.content.left && cell.right <= rects.content.right);
+            assert!(cell.top >= rects.content.top && cell.bottom <= rects.content.bottom);
+            for arm in loupe_crosshair_rects(rects.content, zoom, zero) {
+                assert!(arm.intersect(&cell).is_none());
+                assert!(arm.intersect(&rects.content).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn loupe_offset_pans_content_and_clamps_to_keep_target_visible() {
+        assert_eq!(loupe_offset_limit(6), 16);
+        assert_eq!(loupe_offset_limit(8), 11);
+        assert_eq!(loupe_offset_limit(10), 9);
+        assert_eq!(loupe_offset_limit(12), 7);
+        assert_eq!(loupe_offset_limit(16), 5);
+
+        let zero = PointI::new(0, 0);
+        assert_eq!(stepped_loupe_offset(zero, 1, 0, 8), PointI::new(1, 0));
+        assert_eq!(stepped_loupe_offset(zero, 0, -1, 8), PointI::new(0, -1));
+        assert_eq!(
+            stepped_loupe_offset(PointI::new(11, 0), 1, 0, 8),
+            PointI::new(11, 0)
+        );
+        assert_eq!(
+            stepped_loupe_offset(PointI::new(-11, 0), -1, 0, 8),
+            PointI::new(-11, 0)
+        );
+        assert_eq!(
+            stepped_loupe_offset(PointI::new(11, -11), 50, -50, 8),
+            PointI::new(11, -11)
+        );
+        // Narrowing the visible range when zooming in clamps the offset.
+        assert_eq!(
+            stepped_loupe_offset(PointI::new(11, -11), 0, 0, 16),
+            PointI::new(5, -5)
+        );
+
+        let canvas = RectI::new(0, 0, 1920, 1080);
+        let cursor = PointI::new(600, 500);
+        let zoom = LOUPE_DEFAULT_ZOOM;
+        let (src_base, dest_base, rects_base) =
+            loupe_layout(cursor, canvas, None, None, zoom, zero);
+        let pan = PointI::new(3, -2);
+        let (src_pan, dest_pan, rects_pan) = loupe_layout(cursor, canvas, None, None, zoom, pan);
+
+        // The box and viewport stay put; only sampled content and markers move.
+        assert_eq!(rects_base.box_rect, rects_pan.box_rect);
+        assert_eq!(rects_base.content, rects_pan.content);
+        assert_eq!(dest_base, dest_pan);
+        assert_eq!(src_pan, src_base.offset(pan.x, pan.y));
+        let cell_base = loupe_center_cell(rects_base.content, zoom, zero);
+        let cell_pan = loupe_center_cell(rects_pan.content, zoom, pan);
+        assert_eq!(cell_pan.left - cell_base.left, -pan.x * zoom);
+        assert_eq!(cell_pan.top - cell_base.top, -pan.y * zoom);
+
+        // At every zoom each corner of the pan range keeps the target cell
+        // fully inside the fixed viewport with room for the crosshair arms.
+        for zoom in LOUPE_ZOOM_LEVELS {
+            let limit = loupe_offset_limit(zoom);
+            for offset in [
+                PointI::new(limit, limit),
+                PointI::new(-limit, -limit),
+                PointI::new(limit, -limit),
+                PointI::new(-limit, limit),
+            ] {
+                let (_, _, rects) = loupe_layout(cursor, canvas, None, None, zoom, offset);
+                let cell = loupe_center_cell(rects.content, zoom, offset);
+                assert!(
+                    cell.left > rects.content.left && cell.right < rects.content.right,
+                    "cell {cell:?} escaped viewport {:?} at zoom {zoom} offset {offset:?}",
+                    rects.content
+                );
+                assert!(
+                    cell.top > rects.content.top && cell.bottom < rects.content.bottom,
+                    "cell {cell:?} escaped viewport {:?} at zoom {zoom} offset {offset:?}",
+                    rects.content
+                );
+                for arm in loupe_crosshair_rects(rects.content, zoom, offset) {
+                    assert!(arm.intersect(&cell).is_none());
+                    assert!(arm.intersect(&rects.content).is_some());
+                }
+            }
+        }
     }
 
     #[test]
     fn loupe_centers_the_cursor_pixel_and_flips_near_edges() {
         let canvas = RectI::new(0, 0, 1920, 1080);
         let zoom = LOUPE_DEFAULT_ZOOM;
-        let offset = LOUPE_OFFSET_DEFAULT;
-        let box_width = loupe_box_width(zoom);
-        let box_height = loupe_box_height(zoom);
-        let content_size = loupe_content_size(zoom);
+        let offset = PointI::new(0, 0);
+        let placement = LOUPE_PLACEMENT_OFFSET;
+        let box_width = loupe_box_width();
+        let box_height = loupe_box_height();
 
-        // Middle of the screen: full LOUPE_SPAN source, box at cursor +
-        // offset, destination exactly fills the viewport (cursor cell centered).
+        // Middle of the screen: full 25x25 source window, box at cursor +
+        // placement offset, destination exactly fills the viewport.
         let (src, dest, rects) =
             loupe_layout(PointI::new(500, 500), canvas, None, None, zoom, offset);
         assert_eq!(src, RectI::new(488, 488, 513, 513));
@@ -1290,8 +1451,8 @@ mod tests {
             RectI::new(
                 520 + LOUPE_FRAME_WIDTH,
                 520 + LOUPE_FRAME_WIDTH,
-                520 + LOUPE_FRAME_WIDTH + content_size,
-                520 + LOUPE_FRAME_WIDTH + content_size
+                520 + LOUPE_FRAME_WIDTH + LOUPE_CONTENT_SIZE,
+                520 + LOUPE_FRAME_WIDTH + LOUPE_CONTENT_SIZE
             )
         );
         assert_eq!(dest, rects.content);
@@ -1305,10 +1466,10 @@ mod tests {
         assert_eq!(
             rects.box_rect,
             RectI::new(
-                1910 - offset - box_width,
-                1070 - offset - box_height,
-                1910 - offset,
-                1070 - offset
+                1910 - placement - box_width,
+                1070 - placement - box_height,
+                1910 - placement,
+                1070 - placement
             )
         );
 
@@ -1322,71 +1483,10 @@ mod tests {
     }
 
     #[test]
-    fn loupe_geometry_scales_with_each_zoom_level() {
-        let canvas = RectI::new(0, 0, 1920, 1080);
-        for zoom in LOUPE_ZOOM_LEVELS {
-            let (src, dest, rects) = loupe_layout(
-                PointI::new(800, 600),
-                canvas,
-                None,
-                None,
-                zoom,
-                LOUPE_OFFSET_DEFAULT,
-            );
-            assert_eq!(loupe_content_size(zoom), LOUPE_SPAN * zoom);
-            assert_eq!(rects.content.width(), LOUPE_SPAN * zoom);
-            assert_eq!(rects.content.height(), LOUPE_SPAN * zoom);
-            assert_eq!(
-                rects.box_rect.width(),
-                LOUPE_SPAN * zoom + 2 * LOUPE_FRAME_WIDTH
-            );
-            assert_eq!(
-                rects.box_rect.height(),
-                LOUPE_SPAN * zoom + 2 * LOUPE_FRAME_WIDTH + LOUPE_INFO_HEIGHT
-            );
-            assert_eq!(rects.info.height(), LOUPE_INFO_HEIGHT);
-            assert_eq!(src, RectI::new(788, 588, 813, 613));
-            assert_eq!(dest, rects.content);
-
-            let cell = loupe_center_cell(rects.content, zoom);
-            let source_cell = RectI::new(
-                src.left + (cell.left - dest.left) / zoom,
-                src.top + (cell.top - dest.top) / zoom,
-                src.left + (cell.right - dest.left) / zoom,
-                src.top + (cell.bottom - dest.top) / zoom,
-            );
-            assert_eq!(source_cell, RectI::new(800, 600, 801, 601));
-            for arm in loupe_crosshair_rects(rects.content, zoom) {
-                assert!(arm.intersect(&cell).is_none());
-            }
-        }
-    }
-
-    #[test]
-    fn loupe_offset_moves_the_box_without_changing_the_sample() {
-        let canvas = RectI::new(0, 0, 1920, 1080);
-        let cursor = PointI::new(600, 500);
-        let (src_small, _, rects_small) = loupe_layout(
-            cursor,
-            canvas,
-            None,
-            None,
-            LOUPE_DEFAULT_ZOOM,
-            LOUPE_OFFSET_DEFAULT,
-        );
-        let (src_large, _, rects_large) =
-            loupe_layout(cursor, canvas, None, None, LOUPE_DEFAULT_ZOOM, 60);
-        assert_eq!(src_small, src_large);
-        assert_eq!(rects_small.box_rect.width(), rects_large.box_rect.width());
-        assert_eq!(rects_small.box_rect.height(), rects_large.box_rect.height());
-        assert_eq!(rects_large.box_rect.left - rects_small.box_rect.left, 40);
-        assert_eq!(rects_large.box_rect.top - rects_small.box_rect.top, 40);
-    }
-
-    #[test]
     fn loupe_moves_outside_the_selection_for_top_left_anchors() {
         let canvas = RectI::new(0, 0, 1920, 1080);
         let selection = RectI::new(300, 300, 900, 900);
+        let zero = PointI::new(0, 0);
 
         // Anchors on the top-left corner, the top edge and the left edge all
         // place the loupe outside the selection instead of covering it.
@@ -1401,7 +1501,7 @@ mod tests {
                 Some(selection),
                 None,
                 LOUPE_DEFAULT_ZOOM,
-                LOUPE_OFFSET_DEFAULT,
+                zero,
             );
             assert!(
                 rects.box_rect.intersect(&selection).is_none(),
@@ -1422,7 +1522,7 @@ mod tests {
             None,
             Some(toolbar),
             LOUPE_DEFAULT_ZOOM,
-            LOUPE_OFFSET_DEFAULT,
+            PointI::new(0, 0),
         );
         assert!(rects.box_rect.intersect(&toolbar).is_none());
     }
@@ -1432,15 +1532,16 @@ mod tests {
         let canvas = RectI::new(0, 0, 1920, 1080);
         let selection = RectI::new(500, 480, 510, 600);
         let zoom = LOUPE_DEFAULT_ZOOM;
-        let (src, dest, _) = loupe_layout(
+        let (src, dest, rects) = loupe_layout(
             PointI::new(505, 500),
             canvas,
             Some(selection),
             None,
             zoom,
-            LOUPE_OFFSET_DEFAULT,
+            PointI::new(0, 0),
         );
-        let strips = loupe_selection_border_rects(src, dest, Some(selection), zoom);
+        let content = rects.content;
+        let strips = loupe_selection_border_rects(src, dest, Some(selection), zoom, content);
 
         // Both vertical selection edges fall inside the source window, so
         // the left and right strips are drawn; the horizontal edges are
@@ -1465,14 +1566,14 @@ mod tests {
             )
         );
 
-        assert!(loupe_selection_border_rects(src, dest, None, zoom).is_empty());
+        assert!(loupe_selection_border_rects(src, dest, None, zoom, content).is_empty());
         let covering = RectI::new(0, 0, 1920, 1080);
-        assert!(loupe_selection_border_rects(src, dest, Some(covering), zoom).is_empty());
+        assert!(loupe_selection_border_rects(src, dest, Some(covering), zoom, content).is_empty());
 
         // A small selection inside the sample window shows all four edges,
         // each immediately outside the selected pixel cells.
         let small = RectI::new(504, 499, 507, 502);
-        let strips = loupe_selection_border_rects(src, dest, Some(small), zoom);
+        let strips = loupe_selection_border_rects(src, dest, Some(small), zoom, content);
         assert_eq!(strips.len(), 4);
         let selected_dest = RectI::new(
             dest.left + (small.left - src.left) * zoom,
@@ -1486,14 +1587,36 @@ mod tests {
                 "selection border covers selected pixels: {strip:?}"
             );
         }
+
+        // Panning the content clips the magnified selection strips to the
+        // fixed viewport instead of spilling over the loupe border.
+        let pan = PointI::new(loupe_offset_limit(zoom), loupe_offset_limit(zoom));
+        let (src, dest, rects) = loupe_layout(
+            PointI::new(505, 500),
+            canvas,
+            Some(selection),
+            None,
+            zoom,
+            pan,
+        );
+        for strip in loupe_selection_border_rects(src, dest, Some(selection), zoom, rects.content) {
+            assert!(strip.intersect(&rects.content).is_some());
+            assert!(
+                strip.left >= rects.content.left
+                    && strip.right <= rects.content.right
+                    && strip.top >= rects.content.top
+                    && strip.bottom <= rects.content.bottom
+            );
+        }
     }
 
     #[test]
     fn loupe_crosshair_arms_hug_the_outside_of_the_center_cell() {
         let content = RectI::new(523, 523, 723, 723);
         let zoom = LOUPE_DEFAULT_ZOOM;
-        let cell = loupe_center_cell(content, zoom);
-        let arms = loupe_crosshair_rects(content, zoom);
+        let offset = PointI::new(0, 0);
+        let cell = loupe_center_cell(content, zoom, offset);
+        let arms = loupe_crosshair_rects(content, zoom, offset);
 
         assert_eq!(cell, RectI::new(619, 619, 627, 627));
 
@@ -1517,18 +1640,13 @@ mod tests {
         let anchor = PointI::new(600, 400);
         let current = PointI::new(800, 600);
         let selection = RectI::from_inclusive_points(anchor, current, canvas).unwrap();
+        let zero = PointI::new(0, 0);
 
         for zoom in LOUPE_ZOOM_LEVELS {
             for endpoint in [anchor, current] {
-                let (src, dest, rects) = loupe_layout(
-                    endpoint,
-                    canvas,
-                    Some(selection),
-                    None,
-                    zoom,
-                    LOUPE_OFFSET_DEFAULT,
-                );
-                let cell = loupe_center_cell(rects.content, zoom);
+                let (src, dest, rects) =
+                    loupe_layout(endpoint, canvas, Some(selection), None, zoom, zero);
+                let cell = loupe_center_cell(rects.content, zoom, zero);
                 let cursor_cell = RectI::new(
                     dest.left + (endpoint.x - src.left) * zoom,
                     dest.top + (endpoint.y - src.top) * zoom,
@@ -1538,13 +1656,15 @@ mod tests {
 
                 assert_eq!(cell, cursor_cell, "cell shifted from endpoint {endpoint:?}");
                 assert!(selection.contains_point(endpoint));
-                for strip in loupe_selection_border_rects(src, dest, Some(selection), zoom) {
+                for strip in
+                    loupe_selection_border_rects(src, dest, Some(selection), zoom, rects.content)
+                {
                     assert!(
                         strip.intersect(&cell).is_none(),
                         "selection border covers the endpoint cell: {strip:?}"
                     );
                 }
-                for arm in loupe_crosshair_rects(rects.content, zoom) {
+                for arm in loupe_crosshair_rects(rects.content, zoom, zero) {
                     assert!(arm.intersect(&cell).is_none());
                 }
             }
@@ -1556,9 +1676,8 @@ mod tests {
                 PointI::new(3, 500),
                 PointI::new(1919, 1079),
             ] {
-                let (src, dest, rects) =
-                    loupe_layout(cursor, canvas, None, None, zoom, LOUPE_OFFSET_DEFAULT);
-                let cell = loupe_center_cell(rects.content, zoom);
+                let (src, dest, rects) = loupe_layout(cursor, canvas, None, None, zoom, zero);
+                let cell = loupe_center_cell(rects.content, zoom, zero);
                 assert!(cell.left >= dest.left && cell.right <= dest.right);
                 assert!(cell.top >= dest.top && cell.bottom <= dest.bottom);
                 let source_cell = RectI::new(
