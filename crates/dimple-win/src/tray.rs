@@ -103,6 +103,7 @@ pub enum TrayMenuChoice {
     ShowWindow,
     Capture,
     PinClipboard,
+    History,
     Settings,
     Exit,
 }
@@ -112,6 +113,7 @@ const MENU_CAPTURE: u32 = 102;
 const MENU_EXIT: u32 = 103;
 const MENU_SETTINGS: u32 = 104;
 const MENU_PIN_CLIPBOARD: u32 = 105;
+const MENU_HISTORY: u32 = 106;
 
 /// Displays the tray context menu and returns the chosen action.
 ///
@@ -125,6 +127,7 @@ pub fn show_menu(
     anchor: Option<(i32, i32)>,
     capture_hotkey: &str,
     pin_hotkey: Option<&str>,
+    history_hotkey: Option<&str>,
 ) -> Result<Option<TrayMenuChoice>, WinError> {
     // SAFETY: The popup menu is created and destroyed by this function.
     let menu: HMENU = unsafe { CreatePopupMenu() }.context("CreatePopupMenu")?;
@@ -135,6 +138,13 @@ pub fn show_menu(
     let pin_label: Vec<u16> = match pin_hotkey.filter(|text| !text.is_empty()) {
         Some(hotkey) => format!("将剪贴板内容贴图	{hotkey}"),
         None => "将剪贴板内容贴图".to_owned(),
+    }
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
+    let history_label: Vec<u16> = match history_hotkey.filter(|text| !text.is_empty()) {
+        Some(hotkey) => format!("复制历史	{hotkey}"),
+        None => "复制历史".to_owned(),
     }
     .encode_utf16()
     .chain(std::iter::once(0))
@@ -164,6 +174,16 @@ pub fn show_menu(
             )
         }
         .context("AppendMenuW(pin clipboard)")?;
+        // SAFETY: Same lifetime argument as above.
+        unsafe {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_HISTORY as usize,
+                PCWSTR(history_label.as_ptr()),
+            )
+        }
+        .context("AppendMenuW(history)")?;
         // SAFETY: Same lifetime argument as above.
         unsafe { AppendMenuW(menu, MF_STRING, MENU_SETTINGS as usize, w!("设置…")) }
             .context("AppendMenuW(settings)")?;
@@ -251,6 +271,7 @@ pub fn show_menu(
             MENU_SHOW => Some(TrayMenuChoice::ShowWindow),
             MENU_CAPTURE => Some(TrayMenuChoice::Capture),
             MENU_PIN_CLIPBOARD => Some(TrayMenuChoice::PinClipboard),
+            MENU_HISTORY => Some(TrayMenuChoice::History),
             MENU_SETTINGS => Some(TrayMenuChoice::Settings),
             MENU_EXIT => Some(TrayMenuChoice::Exit),
             _ => None,

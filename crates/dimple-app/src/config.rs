@@ -18,6 +18,8 @@ use thiserror::Error;
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 /// Default clipboard-pin hotkey; an empty (`null`) configuration disables it.
 pub const DEFAULT_PIN_CLIPBOARD_HOTKEY: &str = "Alt+P";
+/// Default copy-history panel hotkey; an empty (`null`) configuration disables it.
+pub const DEFAULT_HISTORY_HOTKEY: &str = "Alt+H";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -84,6 +86,7 @@ impl Default for AppConfig {
 pub struct HotkeyConfig {
     pub capture: String,
     pub pin_clipboard: Option<String>,
+    pub history: Option<String>,
 }
 
 impl Default for HotkeyConfig {
@@ -91,6 +94,7 @@ impl Default for HotkeyConfig {
         Self {
             capture: DEFAULT_CAPTURE_HOTKEY.to_owned(),
             pin_clipboard: Some(DEFAULT_PIN_CLIPBOARD_HOTKEY.to_owned()),
+            history: Some(DEFAULT_HISTORY_HOTKEY.to_owned()),
         }
     }
 }
@@ -264,6 +268,7 @@ mod tests {
         assert_eq!(config.schema_version, CONFIG_SCHEMA_VERSION);
         assert_eq!(config.hotkeys.capture, "Alt+D");
         assert_eq!(config.hotkeys.pin_clipboard.as_deref(), Some("Alt+P"));
+        assert_eq!(config.hotkeys.history.as_deref(), Some("Alt+H"));
         assert!(!config.autostart);
         assert!(config.hide_ui_on_capture);
     }
@@ -276,6 +281,7 @@ mod tests {
         let mut config = AppConfig::default();
         config.hotkeys.capture = "Ctrl+Alt+A".to_owned();
         config.hotkeys.pin_clipboard = None;
+        config.hotkeys.history = Some("Ctrl+Alt+H".to_owned());
         config.autostart = true;
         config.hide_ui_on_capture = false;
         config.save(&path).expect("save config");
@@ -317,6 +323,29 @@ mod tests {
         config.save(&path).expect("save config");
         let loaded = AppConfig::load(&path).expect("load saved config");
         assert_eq!(loaded.config, config);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_history_hotkey_defaults_to_alt_h() {
+        let dir = test_dir("history-default");
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            br#"{
+                "schema_version": 1,
+                "hotkeys": { "capture": "Alt+D", "pin_clipboard": "Alt+P" }
+            }"#,
+        )
+        .expect("write config without history hotkey");
+
+        let loaded = AppConfig::load(&path).expect("load config");
+        assert_eq!(loaded.source, ConfigSource::Loaded);
+        assert_eq!(
+            loaded.config.hotkeys.history.as_deref(),
+            Some(DEFAULT_HISTORY_HOTKEY)
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

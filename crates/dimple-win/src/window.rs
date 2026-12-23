@@ -73,6 +73,9 @@ pub enum WindowKind {
     /// Fixed-size ordinary window with a system caption and a self-drawn client
     /// area (main control and settings windows, ADR-0008).
     Canvas,
+    /// Frameless topmost side panel with a self-drawn client area (copy
+    /// history, ADR-0033); no taskbar or Alt-Tab entry.
+    HistoryPanel,
 }
 
 /// Computes the outer window size that yields the requested client size at
@@ -511,6 +514,7 @@ enum StoredWindowKind {
     Toolbar = 4,
     TrayMenuHost = 5,
     Canvas = 6,
+    HistoryPanel = 7,
 }
 
 impl From<WindowKind> for StoredWindowKind {
@@ -522,6 +526,7 @@ impl From<WindowKind> for StoredWindowKind {
             WindowKind::TrayMenuHost => Self::TrayMenuHost,
             WindowKind::Standard => Self::Standard,
             WindowKind::Canvas => Self::Canvas,
+            WindowKind::HistoryPanel => Self::HistoryPanel,
         }
     }
 }
@@ -537,6 +542,7 @@ fn stored_window_kind(hwnd: HWND) -> Option<StoredWindowKind> {
         4 => Some(StoredWindowKind::Toolbar),
         5 => Some(StoredWindowKind::TrayMenuHost),
         6 => Some(StoredWindowKind::Canvas),
+        7 => Some(StoredWindowKind::HistoryPanel),
         _ => None,
     }
 }
@@ -623,7 +629,7 @@ impl Window {
         // Win11 rounds frameless corners (ADR-0026); the attribute does not
         // exist on Windows 10, where the call fails harmlessly and the window
         // stays square — capability probing, not a hard requirement.
-        if config.kind == WindowKind::Canvas {
+        if matches!(config.kind, WindowKind::Canvas) {
             let preference: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
             // SAFETY: The window is valid; the attribute takes a plain value.
             let _ = unsafe {
@@ -889,6 +895,7 @@ fn styles_for(kind: WindowKind) -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
         // buttons, no title-bar drag; window actions live in the self-drawn
         // header. The window text still names the app for taskbar/Alt-Tab.
         WindowKind::Canvas => (WS_POPUP, WINDOW_EX_STYLE(0)),
+        WindowKind::HistoryPanel => (WS_POPUP, WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
     }
 }
 
@@ -1121,7 +1128,10 @@ unsafe extern "system" fn window_proc(
                 }));
                 return LRESULT(0);
             }
-            if kind == Some(StoredWindowKind::Canvas) {
+            if matches!(
+                kind,
+                Some(StoredWindowKind::Canvas | StoredWindowKind::HistoryPanel)
+            ) {
                 // A self-drawn top-level window has no child controls to take
                 // focus, so give it focus explicitly before queueing the click.
                 // SAFETY: SetFocus receives the current message's live HWND.
@@ -1167,7 +1177,12 @@ unsafe extern "system" fn window_proc(
         WM_MOUSEMOVE => {
             if matches!(
                 stored_window_kind(hwnd),
-                Some(StoredWindowKind::Toolbar | StoredWindowKind::Canvas | StoredWindowKind::Pin)
+                Some(
+                    StoredWindowKind::Toolbar
+                        | StoredWindowKind::Canvas
+                        | StoredWindowKind::HistoryPanel
+                        | StoredWindowKind::Pin
+                )
             ) {
                 let mut tracking = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1234,6 +1249,7 @@ unsafe extern "system" fn window_proc(
                         | StoredWindowKind::Overlay
                         | StoredWindowKind::Toolbar
                         | StoredWindowKind::Canvas
+                        | StoredWindowKind::HistoryPanel
                 )
             ) =>
         {

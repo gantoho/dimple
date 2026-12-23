@@ -17,6 +17,9 @@ pub const DEFAULT_CAPTURE_HOTKEY: &str = "Alt+D";
 /// Default clipboard-pin hotkey; the binding itself remains optional.
 pub const DEFAULT_PIN_HOTKEY: &str = "Alt+P";
 
+/// Default copy-history panel hotkey; the binding itself remains optional.
+pub const DEFAULT_HISTORY_HOTKEY: &str = "Alt+H";
+
 const MOD_ALT_CODE: u32 = MOD_ALT.0;
 const MOD_CONTROL_CODE: u32 = MOD_CONTROL.0;
 const MOD_SHIFT_CODE: u32 = MOD_SHIFT.0;
@@ -304,6 +307,12 @@ mod tests {
         let default = HotkeyBinding::default();
         assert_eq!(default.to_string(), DEFAULT_CAPTURE_HOTKEY);
         assert_eq!(default.to_string(), "Alt+D");
+    }
+
+    #[test]
+    fn history_default_is_an_alt_h_chord() {
+        let binding = HotkeyBinding::parse(DEFAULT_HISTORY_HOTKEY).expect("history hotkey");
+        assert_eq!(binding.to_string(), "Alt+H");
     }
 
     #[test]

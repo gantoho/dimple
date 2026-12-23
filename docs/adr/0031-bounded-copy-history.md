@@ -1,6 +1,6 @@
 # ADR-0031：有界复制内容历史与贴图热键轮换
 
-- **状态**：已接受
+- **状态**：已接受（“不提供历史列表界面”的决定已由 [ADR-0033](0033-history-side-panel.md) 修订，历史数据与轮换规则保持不变）
 - **日期**：2026-12-23
 - **决策者**：项目所有者提出，编码代理实施
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[Windows 兼容性](../WINDOWS_COMPATIBILITY.md)

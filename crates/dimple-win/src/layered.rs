@@ -21,7 +21,8 @@ use crate::window::WindowHandle;
 /// `constant_alpha` scales the whole surface's opacity (255 = fully opaque)
 /// without touching pixel data, so pin transparency costs no re-rasterization.
 /// The window must have been created with `WS_EX_LAYERED` (see
-/// `WindowKind::Pin`). This function is meant for the UI thread.
+/// `WindowKind::Pin` and `WindowKind::HistoryPanel`). This function is meant
+/// for the UI thread.
 pub fn update_layered_window(
     window: WindowHandle,
     frame: &Bitmap,

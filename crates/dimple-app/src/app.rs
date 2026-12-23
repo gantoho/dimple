@@ -16,16 +16,18 @@ use dimple_core::{
 use dimple_render::{
     GpuContext, LoupeColorFormat, MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES, OverlayRenderer,
     OverlayScene, PointerAssist, RenderError, clear_text_raster_cache, decode_dib,
-    decode_png_scaled, encode_png, measure_text,
+    decode_png_scaled, encode_png, gaussian_blur_downsampled, measure_text,
     overlay::{clamp_loupe_offset, normalize_loupe_zoom, stepped_loupe_offset, stepped_loupe_zoom},
     rasterize_annotations, render_text_pin, scale_bitmap,
 };
 use dimple_win::app_ui::{
-    HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
+    HISTORY_THUMBNAIL_SLOT_DIP, HeaderSurface, HistoryAction, HistoryPanelRow, HistoryPanelSurface,
+    HistoryPreviewContent, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
     MAIN_CLIENT_WIDTH_DIP, MainAction, MainControl, MainTab, MainWindowSurface, SettingsControl,
-    SettingsStatusTone, SettingsWindowSurface, WindowAction, header_actions_layout, hotkey_layout,
-    main_layout, render_hotkey_window, render_main_window, render_settings_window, settings_layout,
-    status_tone_for_text, tab_bar_layout,
+    SettingsStatusTone, SettingsWindowSurface, WindowAction, header_actions_layout,
+    history_panel_layout, hotkey_layout, main_layout, render_history_panel, render_hotkey_window,
+    render_main_window, render_settings_window, settings_layout, status_tone_for_text,
+    tab_bar_layout,
 };
 use dimple_win::autostart;
 use dimple_win::capture_gdi::capture_monitor;
@@ -69,6 +71,8 @@ const HOTKEY_CAPTURE: i32 = 1;
 const HOTKEY_CAPTURE_ALT: i32 = 3;
 const HOTKEY_PIN: i32 = 2;
 const HOTKEY_PIN_ALT: i32 = 4;
+const HOTKEY_HISTORY: i32 = 5;
+const HOTKEY_HISTORY_ALT: i32 = 6;
 const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
 const VK_SHIFT: u32 = 0x10;
@@ -100,6 +104,12 @@ const MSG_PIN_CLIPBOARD_READY: u32 = APP_MESSAGE_BASE + 13;
 const MSG_PIN_COPY_READY: u32 = APP_MESSAGE_BASE + 14;
 const MSG_PIN_SAVE_READY: u32 = APP_MESSAGE_BASE + 15;
 const MSG_WINDOW_REFINED: u32 = APP_MESSAGE_BASE + 17;
+const MSG_HISTORY_PREVIEW_READY: u32 = APP_MESSAGE_BASE + 18;
+const MSG_HISTORY_THUMBNAIL_READY: u32 = APP_MESSAGE_BASE + 30;
+const MSG_HISTORY_BACKDROP_READY: u32 = APP_MESSAGE_BASE + 31;
+const HISTORY_OVERLAY_BLUR_SIGMA_DIP: f32 = 16.0;
+const HISTORY_OVERLAY_BLUR_MAX_DIMENSION: u32 = 512;
+const HISTORY_THUMBNAIL_MAX_DIMENSION: u32 = 512;
 
 const DEFAULT_OVERLAY_HINT: &str = "拖动框选 · 移动鼠标识别窗口与面板，点击选中 · Esc 取消";
 const TOOLBAR_TITLE: &str = "Dimple 工具栏";
@@ -164,6 +174,10 @@ const PIN_MAX_TOTAL_SOURCE_BYTES: usize = 256 * 1024 * 1024;
 /// ones are evicted, keeping idle retention bounded without decoded bitmaps.
 const COPY_HISTORY_MAX_ENTRIES: usize = 16;
 const COPY_HISTORY_MAX_BYTES: usize = 12 * 1024 * 1024;
+/// Maximum characters rendered in the history panel's text preview.
+const HISTORY_PREVIEW_TEXT_MAX_CHARS: usize = 4000;
+/// Maximum characters kept in one list-row summary before drawing.
+const HISTORY_ROW_SUMMARY_MAX_CHARS: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -533,8 +547,30 @@ struct CopyHistory {
 }
 
 impl CopyHistory {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    fn get(&self, index: usize) -> Option<&CopyHistoryEntry> {
+        self.entries.get(index)
+    }
+
+    fn key_at(&self, index: usize) -> Option<HistoryKey> {
+        self.entries.get(index).map(CopyHistoryEntry::key)
+    }
+
+    fn index_of(&self, key: &HistoryKey) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.matches_key(key))
+    }
+
+    fn remove(&mut self, index: usize) -> Option<CopyHistoryEntry> {
+        let entry = self.entries.remove(index)?;
+        self.bytes = self.bytes.saturating_sub(entry.stored_bytes());
+        Some(entry)
     }
 
     fn clear(&mut self) {
@@ -672,12 +708,59 @@ enum PinPrepareInput {
 enum PinRequestSource {
     Clipboard,
     History,
+    HistoryChoice,
 }
 
 struct PendingPinRequest {
     receiver: Receiver<Result<PreparedClipboardPin, String>>,
     source: PinRequestSource,
     tried: Vec<HistoryKey>,
+}
+
+enum HistoryPreviewStatus {
+    Loading,
+    Ready(Bitmap),
+    Failed,
+}
+
+/// Decoded image preview for the currently selected history entry. Dropped
+/// whenever the panel hides or selection changes (ADR-0033).
+struct HistoryPreviewState {
+    key: HistoryKey,
+    status: HistoryPreviewStatus,
+}
+
+struct PendingHistoryPreview {
+    receiver: Receiver<Result<Bitmap, String>>,
+    job: JobHandle,
+    key: HistoryKey,
+}
+
+struct HistoryBackdrop {
+    bitmap: Bitmap,
+    bounds: RectI,
+}
+
+struct PendingHistoryBackdrop {
+    receiver: Receiver<Result<HistoryBackdrop, String>>,
+    job: JobHandle,
+}
+
+enum HistoryThumbnailStatus {
+    Loading,
+    Ready(Bitmap),
+    Failed,
+}
+
+struct HistoryThumbnailEntry {
+    key: ImageFingerprint,
+    status: HistoryThumbnailStatus,
+}
+
+struct PendingHistoryThumbnail {
+    receiver: Receiver<Result<Bitmap, String>>,
+    job: JobHandle,
+    key: ImageFingerprint,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -704,6 +787,7 @@ struct PendingPinSave {
 enum HotkeyField {
     Capture,
     Pin,
+    History,
 }
 
 struct OverlaySlot {
@@ -787,8 +871,10 @@ struct SettingsUi {
     recording_target: Option<HotkeyField>,
     pending_capture: HotkeyBinding,
     pending_pin: Option<HotkeyBinding>,
+    pending_history: Option<HotkeyBinding>,
     recording_restore_capture: bool,
     recording_restore_pin: bool,
+    recording_restore_history: bool,
 }
 
 struct App {
@@ -817,6 +903,8 @@ struct App {
     capture_hotkey_id: Option<i32>,
     pin_hotkey: Option<HotkeyBinding>,
     pin_hotkey_id: Option<i32>,
+    history_hotkey: Option<HotkeyBinding>,
+    history_hotkey_id: Option<i32>,
     phase: Phase,
     /// Pin being edited by the current capture-style editor session. The pin
     /// window stays hidden until this session commits or is cancelled.
@@ -841,6 +929,22 @@ struct App {
     pending_pin_copy_job: Option<JobHandle>,
     pending_pin_save: Option<PendingPinSave>,
     copy_history: CopyHistory,
+    _history_window: Option<Window>,
+    history_handle: Option<WindowHandle>,
+    history_visible: bool,
+    history_selected: Option<HistoryKey>,
+    history_scroll: usize,
+    history_hovered: Option<HistoryAction>,
+    history_pressed: Option<HistoryAction>,
+    history_backdrop_pressed: bool,
+    history_clear_confirm: bool,
+    history_status: String,
+    history_preview: Option<HistoryPreviewState>,
+    pending_history_preview: Option<PendingHistoryPreview>,
+    history_backdrop: Option<HistoryBackdrop>,
+    pending_history_backdrop: Option<PendingHistoryBackdrop>,
+    history_thumbnails: Vec<HistoryThumbnailEntry>,
+    pending_history_thumbnails: Vec<PendingHistoryThumbnail>,
     pins: Vec<PinState>,
     next_pin_id: u64,
     copy_sequence: u32,
@@ -906,6 +1010,8 @@ impl App {
             capture_hotkey_id: None,
             pin_hotkey: None,
             pin_hotkey_id: None,
+            history_hotkey: None,
+            history_hotkey_id: None,
             phase: Phase::Idle,
             editing_pin_id: None,
             restore_main: false,
@@ -927,6 +1033,22 @@ impl App {
             pending_pin_copy_job: None,
             pending_pin_save: None,
             copy_history: CopyHistory::default(),
+            _history_window: None,
+            history_handle: None,
+            history_visible: false,
+            history_selected: None,
+            history_scroll: 0,
+            history_hovered: None,
+            history_pressed: None,
+            history_backdrop_pressed: false,
+            history_clear_confirm: false,
+            history_status: String::new(),
+            history_preview: None,
+            pending_history_preview: None,
+            history_backdrop: None,
+            pending_history_backdrop: None,
+            history_thumbnails: Vec::new(),
+            pending_history_thumbnails: Vec::new(),
             pins: Vec::new(),
             next_pin_id: 1,
             copy_sequence: 0,
@@ -987,6 +1109,28 @@ impl App {
         if pin_config_error.is_some() {
             self.context.config.hotkeys.pin_clipboard = pin_text.clone();
         }
+        let configured_history = self.context.config.hotkeys.history.clone();
+        let default_history = HotkeyBinding::parse(hotkey::DEFAULT_HISTORY_HOTKEY).ok();
+        let (history_hotkey, history_config_error) = match configured_history
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("") => (None, None),
+            Some(text) => match HotkeyBinding::parse(text) {
+                Ok(binding) => (Some(binding), None),
+                Err(error) => {
+                    log::warn!(
+                        "invalid configured history hotkey; falling back to {default_history:?}: {error}"
+                    );
+                    (default_history, Some(error))
+                }
+            },
+        };
+        self.history_hotkey = history_hotkey;
+        let history_text = history_hotkey.map(|binding| binding.to_string());
+        if history_config_error.is_some() {
+            self.context.config.hotkeys.history = history_text.clone();
+        }
 
         let bounds = main_window_bounds();
         let weak = self.this.clone();
@@ -1033,6 +1177,10 @@ impl App {
             let fallback = pin_text.as_deref().unwrap_or("未设置");
             setup_errors.push(format!("配置中的贴图热键无效，已回退到{fallback}：{error}"));
         }
+        if let Some(error) = history_config_error {
+            let fallback = history_text.as_deref().unwrap_or("未设置");
+            setup_errors.push(format!("配置中的历史热键无效，已回退到{fallback}：{error}"));
+        }
         match capture_hotkey.register(handle, HOTKEY_CAPTURE) {
             Ok(()) => {
                 self.capture_hotkey_id = Some(HOTKEY_CAPTURE);
@@ -1055,6 +1203,18 @@ impl App {
                 }
             }
         }
+        if let Some(binding) = history_hotkey {
+            match binding.register(handle, HOTKEY_HISTORY) {
+                Ok(()) => {
+                    self.history_hotkey_id = Some(HOTKEY_HISTORY);
+                    log::info!("registered history hotkey {binding}");
+                }
+                Err(error) => {
+                    log::warn!("failed to register history hotkey {binding}: {error}");
+                    setup_errors.push(format!("历史热键 {binding} 注册失败：{error}"));
+                }
+            }
+        }
 
         if self.context.config.autostart {
             match std::env::current_exe() {
@@ -1066,6 +1226,36 @@ impl App {
                 Err(error) => {
                     setup_errors.push(format!("无法读取程序路径以刷新开机自启：{error}"));
                 }
+            }
+        }
+
+        let weak = self.this.clone();
+        match Window::create(
+            &WindowConfig {
+                title: "Dimple 复制历史",
+                bounds: history_panel_bounds(),
+                kind: WindowKind::HistoryPanel,
+                visible: false,
+            },
+            move |event| {
+                if let Some(app) = weak.upgrade() {
+                    let effects = {
+                        let mut state = app.borrow_mut();
+                        state.on_history_event(event);
+                        state.take_effects()
+                    };
+                    for effect in effects {
+                        run_effect(&app, effect);
+                    }
+                }
+            },
+        ) {
+            Ok(window) => {
+                self.history_handle = Some(window.handle());
+                self._history_window = Some(window);
+            }
+            Err(error) => {
+                log::warn!("failed to create copy history panel window: {error}");
             }
         }
 
@@ -1146,6 +1336,8 @@ impl App {
                     self.start_capture();
                 } else if Some(id) == self.pin_hotkey_id {
                     self.on_pin_hotkey();
+                } else if Some(id) == self.history_hotkey_id {
+                    self.open_history_panel();
                 }
                 return;
             }
@@ -1312,6 +1504,7 @@ impl App {
             theme::apply_title_bar_theme(handle, next);
         }
         self.invalidate_main();
+        self.invalidate_history_panel();
         log::info!("system theme changed to {:?}", next);
     }
 
@@ -1330,26 +1523,42 @@ impl App {
         else {
             return;
         };
-        if target == HotkeyField::Pin && matches!(virtual_key, VK_BACK | VK_DELETE) {
+        if matches!(target, HotkeyField::Pin | HotkeyField::History)
+            && matches!(virtual_key, VK_BACK | VK_DELETE)
+        {
             let restore = {
                 let Some(settings) = self.settings.as_mut() else {
                     return;
                 };
                 settings.recording = false;
                 settings.recording_target = None;
-                settings.pending_pin = None;
-                settings.status = "贴图热键已清空；点击“保存”后生效。".to_owned();
+                let label = match target {
+                    HotkeyField::History => {
+                        settings.pending_history = None;
+                        "历史热键"
+                    }
+                    _ => {
+                        settings.pending_pin = None;
+                        "贴图热键"
+                    }
+                };
+                settings.status = format!("{label}已清空；点击“保存”后生效。");
                 settings.status_tone = SettingsStatusTone::Info;
                 (
                     settings.recording_restore_capture,
                     settings.recording_restore_pin,
+                    settings.recording_restore_history,
                 )
             };
             self.invalidate_main();
-            if let Err(error) = self.restore_active_hotkeys(restore.0, restore.1) {
-                self.set_settings_status(&format!("贴图热键已清空，但恢复原热键失败：{error}"));
+            if let Err(error) = self.restore_active_hotkeys(restore.0, restore.1, restore.2) {
+                let label = match target {
+                    HotkeyField::History => "历史热键",
+                    _ => "贴图热键",
+                };
+                self.set_settings_status(&format!("{label}已清空，但恢复原热键失败：{error}"));
             }
-            log::info!("recorded empty pin hotkey candidate");
+            log::info!("recorded empty {target:?} hotkey candidate");
             return;
         }
         let candidate = match HotkeyBinding::from_pressed(virtual_key, modifiers) {
@@ -1370,9 +1579,10 @@ impl App {
                 candidate,
                 settings.pending_capture,
                 settings.pending_pin,
+                settings.pending_history,
             )
         });
-        let (restore_capture, restore_pin) = {
+        let (restore_capture, restore_pin, restore_history) = {
             let Some(settings) = self.settings.as_mut() else {
                 return;
             };
@@ -1385,14 +1595,17 @@ impl App {
                 HotkeyField::Pin => {
                     settings.pending_pin = Some(candidate);
                 }
+                HotkeyField::History => {
+                    settings.pending_history = Some(candidate);
+                }
             }
             let recorded = match target {
                 HotkeyField::Capture => "新组合已记录",
                 HotkeyField::Pin => "新贴图热键已记录",
+                HotkeyField::History => "新历史热键已记录",
             };
             if duplicate {
-                settings.status =
-                    format!("{recorded}；与另一项待保存热键相同，请修改另一项后再保存。");
+                settings.status = format!("{recorded}；与其他待保存热键相同，请修改后再保存。");
                 settings.status_tone = SettingsStatusTone::Warning;
             } else {
                 settings.status = format!("{recorded}；点击“保存”后生效。");
@@ -1401,10 +1614,13 @@ impl App {
             (
                 settings.recording_restore_capture,
                 settings.recording_restore_pin,
+                settings.recording_restore_history,
             )
         };
         self.invalidate_main();
-        if let Err(error) = self.restore_active_hotkeys(restore_capture, restore_pin) {
+        if let Err(error) =
+            self.restore_active_hotkeys(restore_capture, restore_pin, restore_history)
+        {
             self.set_settings_status(&format!("新组合已记录，但恢复原热键失败：{error}"));
         }
         log::info!("recorded {target:?} hotkey candidate {candidate}");
@@ -1470,6 +1686,7 @@ impl App {
         settings.recording
             || settings.pending_capture != self.capture_hotkey
             || settings.pending_pin != self.pin_hotkey
+            || settings.pending_history != self.history_hotkey
             || settings.autostart != self.context.config.autostart
             || settings.hide_ui != self.context.config.hide_ui_on_capture
             || settings.disable_notifications != self.context.config.disable_notifications
@@ -1624,6 +1841,31 @@ impl App {
                             .unwrap_or_else(|| "未设置".to_owned()),
                     )
                 };
+                let history_recording =
+                    settings.recording && settings.recording_target == Some(HotkeyField::History);
+                let history_modified =
+                    !history_recording && settings.pending_history != self.history_hotkey;
+                let (history_caption, history_value) = if history_recording {
+                    (
+                        "正在录制".to_owned(),
+                        "请按下快捷键，Backspace/Delete 清空。".to_owned(),
+                    )
+                } else if history_modified {
+                    (
+                        "待保存的新热键".to_owned(),
+                        settings
+                            .pending_history
+                            .map(|binding| binding.to_string())
+                            .unwrap_or_else(|| "未设置".to_owned()),
+                    )
+                } else {
+                    (
+                        "当前热键".to_owned(),
+                        self.history_hotkey
+                            .map(|binding| binding.to_string())
+                            .unwrap_or_else(|| "未设置".to_owned()),
+                    )
+                };
                 let surface = HotkeyWindowSurface {
                     width: size.width,
                     height: size.height,
@@ -1638,6 +1880,10 @@ impl App {
                     pin_value: &pin_value,
                     pin_recording,
                     pin_modified,
+                    history_caption: &history_caption,
+                    history_value: &history_value,
+                    history_recording,
+                    history_modified,
                     status: &settings.status,
                     status_tone: settings.status_tone,
                     hovered: hotkey_control_of(self.main_hovered),
@@ -1730,6 +1976,30 @@ impl App {
                 return;
             }
             self.on_window_refined();
+            return;
+        }
+        if message == MSG_HISTORY_PREVIEW_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored history preview wake with an invalid token");
+                return;
+            }
+            self.on_history_preview_ready();
+            return;
+        }
+        if message == MSG_HISTORY_THUMBNAIL_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored history thumbnail wake with an invalid token");
+                return;
+            }
+            self.on_history_thumbnail_ready();
+            return;
+        }
+        if message == MSG_HISTORY_BACKDROP_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored history backdrop wake with an invalid token");
+                return;
+            }
+            self.on_history_backdrop_ready();
             return;
         }
         if message == text_input::MSG_TEXT_COMMIT {
@@ -1866,6 +2136,7 @@ impl App {
             TrayMenuChoice::ShowWindow => self.show_primary_window(),
             TrayMenuChoice::Capture => self.start_capture(),
             TrayMenuChoice::PinClipboard => self.try_pin_from_clipboard(),
+            TrayMenuChoice::History => self.open_history_panel(),
             TrayMenuChoice::Settings => self.open_settings(),
             TrayMenuChoice::Exit => self.request_exit(),
         }
@@ -1887,12 +2158,15 @@ impl App {
         if !main_handle.is_valid() {
             return;
         }
+        let history_was_visible = self.history_visible || self.pending_history_backdrop.is_some();
+        self.hide_history_panel();
 
         let hide_ui = self.context.config.hide_ui_on_capture;
         let restore_main = self.main_visible && hide_ui;
         if restore_main {
             self.hide_main();
         }
+        let wait_for_composition = restore_main || history_was_visible;
         self.restore_main = restore_main;
         self.phase = Phase::Capturing;
         let (sender, receiver) = mpsc::channel();
@@ -1902,9 +2176,9 @@ impl App {
 
         let message_token = self.message_token;
         let job = jobs::spawn_capture(move || {
-            if restore_main {
-                // Wait until the hidden main window has actually been composed
-                // out of the desktop before BitBlt reads it (ADR-0003).
+            if wait_for_composition {
+                // Wait until hidden Dimple windows have actually been composed
+                // out of the desktop before BitBlt reads it (ADR-0003/ADR-0033).
                 settle_desktop_composition();
             }
             let result = (|| -> Result<CapturePayload, String> {
@@ -2335,11 +2609,11 @@ impl App {
             WindowEventKind::MouseDown { x, y, .. } if self.phase == Phase::Selecting => {
                 self.on_pointer_down(index, PointI::new(x, y));
             }
-            WindowEventKind::MouseMove { x, y, .. } if self.phase == Phase::Selecting => {
-                self.on_pointer_move(index, PointI::new(x, y));
+            WindowEventKind::MouseMove { x, y, modifiers } if self.phase == Phase::Selecting => {
+                self.on_pointer_move(index, PointI::new(x, y), modifiers.shift);
             }
-            WindowEventKind::MouseUp { x, y, .. } if self.phase == Phase::Selecting => {
-                self.on_pointer_up(index, PointI::new(x, y));
+            WindowEventKind::MouseUp { x, y, modifiers } if self.phase == Phase::Selecting => {
+                self.on_pointer_up(index, PointI::new(x, y), modifiers.shift);
             }
             WindowEventKind::MouseDown { x, y, modifiers: _ } if self.phase == Phase::Editing => {
                 self.on_editing_pointer_down(index, PointI::new(x, y));
@@ -2421,7 +2695,7 @@ impl App {
         }
     }
 
-    fn on_pointer_move(&mut self, index: usize, current: PointI) {
+    fn on_pointer_move(&mut self, index: usize, current: PointI, constrain: bool) {
         set_cursor_shape(CursorShape::Default);
         let mut repaint = false;
         let cursor_moved;
@@ -2441,11 +2715,15 @@ impl App {
                 if capture.active_monitor != Some(index) {
                     return;
                 }
+                if constrain {
+                    capture.loupe_shift_used = true;
+                }
                 if capture.drag_started {
                     let Some(canvas) = overlay_canvas(capture, index) else {
                         return;
                     };
-                    capture.selection = RectI::from_inclusive_points(anchor, current, canvas);
+                    let endpoint = selection_endpoint(anchor, current, canvas, constrain);
+                    capture.selection = RectI::from_inclusive_points(anchor, endpoint, canvas);
                     repaint = true;
                 } else if drag_threshold_crossed(anchor, current, capture.drag_threshold) {
                     let Some(canvas) = overlay_canvas(capture, index) else {
@@ -2455,7 +2733,8 @@ impl App {
                     old_preview_monitor = capture.preview_monitor.take();
                     capture.preview = None;
                     capture.press_region = None;
-                    capture.selection = RectI::from_inclusive_points(anchor, current, canvas);
+                    let endpoint = selection_endpoint(anchor, current, canvas, constrain);
+                    capture.selection = RectI::from_inclusive_points(anchor, endpoint, canvas);
                     repaint = true;
                 }
             } else if capture.selection.is_none() && capture.slots.get(index).is_some() {
@@ -2598,7 +2877,7 @@ impl App {
         }
     }
 
-    fn on_pointer_up(&mut self, index: usize, point: PointI) {
+    fn on_pointer_up(&mut self, index: usize, point: PointI, constrain: bool) {
         let (old_preview_monitor, selection_committed) = {
             let Some(capture) = self.capture.as_mut() else {
                 return;
@@ -2616,9 +2895,13 @@ impl App {
             let Some(canvas) = overlay_canvas(capture, index) else {
                 return;
             };
+            if constrain && capture.drag_started {
+                capture.loupe_shift_used = true;
+            }
             capture.anchor = None;
             if capture.drag_started {
-                capture.selection = RectI::from_inclusive_points(anchor, point, canvas);
+                let endpoint = selection_endpoint(anchor, point, canvas, constrain);
+                capture.selection = RectI::from_inclusive_points(anchor, endpoint, canvas);
                 capture.drag_started = false;
                 capture.press_region = None;
             } else {
@@ -2812,7 +3095,11 @@ impl App {
                 capture.loupe_shift_down = true;
                 capture.loupe_shift_used = false;
             }
+            if capture.drag_started && capture.anchor.is_some() {
+                capture.loupe_shift_used = true;
+            }
         }
+        self.refresh_selection_constraint(true);
     }
 
     fn on_shift_key_up(&mut self) {
@@ -2825,10 +3112,48 @@ impl App {
             }
             None => false,
         };
+        self.refresh_selection_constraint(false);
         // A bare Shift tap toggles the color readout (Snipaste-style); Shift
         // used as a modifier (e.g. Shift+WASD) must not toggle it.
         if clean_tap && self.loupe_visible() {
             self.toggle_loupe_color_format();
+        }
+    }
+
+    /// Re-shapes an active selection drag when Shift is pressed or released
+    /// without waiting for the next mouse move.
+    fn refresh_selection_constraint(&mut self, constrain: bool) {
+        if self.phase != Phase::Selecting {
+            return;
+        }
+        let changed_monitor = {
+            let Some(capture) = self.capture.as_mut() else {
+                return;
+            };
+            let (Some(anchor), Some(current), Some(index)) =
+                (capture.anchor, capture.cursor, capture.active_monitor)
+            else {
+                return;
+            };
+            if !capture.drag_started {
+                return;
+            }
+            let Some(canvas) = overlay_canvas(capture, index) else {
+                return;
+            };
+            let endpoint = selection_endpoint(anchor, current, canvas, constrain);
+            let Some(selection) = RectI::from_inclusive_points(anchor, endpoint, canvas) else {
+                return;
+            };
+            if capture.selection == Some(selection) {
+                None
+            } else {
+                capture.selection = Some(selection);
+                Some(index)
+            }
+        };
+        if let Some(index) = changed_monitor {
+            self.invalidate_capture_monitor(index);
         }
     }
 
@@ -4892,7 +5217,7 @@ impl App {
         match clipboard::publish_image(main_handle, self.copy_sequence, &payload.dib, &payload.png)
         {
             Ok(()) => {
-                self.copy_history.record(CopyHistoryEntry::Image {
+                self.record_copy_history(CopyHistoryEntry::Image {
                     png: Arc::new(payload.png),
                     fingerprint: payload.fingerprint,
                 });
@@ -5280,6 +5605,9 @@ impl App {
         }
         self.pending_pin_copy = None;
         self.discard_pending_pin_save();
+        self.cancel_history_preview();
+        self.cancel_history_backdrop();
+        self.cancel_history_thumbnails();
     }
 
     /// Opens the native text input at `local` (selection-local anchor).
@@ -5617,10 +5945,998 @@ impl App {
         self.set_status(&message);
     }
 
+    fn open_history_panel(&mut self) {
+        if self.exiting || self.phase != Phase::Idle {
+            return;
+        }
+        let Some(handle) = self.history_handle else {
+            return;
+        };
+        if !handle.is_valid() {
+            return;
+        }
+        self.cancel_recording_if_active("已取消录制，仍使用当前生效的热键。");
+        let bounds = history_panel_bounds();
+        if self.history_visible {
+            self.history_backdrop_pressed = false;
+            let _ = handle.move_to(bounds);
+            if self
+                .history_backdrop
+                .as_ref()
+                .is_some_and(|backdrop| backdrop.bounds != bounds)
+            {
+                self.history_backdrop = None;
+            }
+            let _ = handle.activate();
+            let _ = handle.focus();
+            self.invalidate_history_panel();
+            return;
+        }
+        if self.pending_history_backdrop.is_some() {
+            return;
+        }
+        if self.main_visible {
+            self.hide_main();
+        }
+        let _ = handle.move_to(bounds);
+        self.history_hovered = None;
+        self.history_pressed = None;
+        self.history_backdrop_pressed = false;
+        self.history_clear_confirm = false;
+        self.history_status.clear();
+        self.start_history_backdrop(bounds);
+    }
+
+    fn start_history_backdrop(&mut self, bounds: RectI) {
+        self.cancel_history_backdrop();
+        let Some(main_handle) = self.main_handle else {
+            self.show_history_panel_after_backdrop(bounds);
+            return;
+        };
+        let message_token = self.message_token;
+        let (sender, receiver) = mpsc::channel();
+        let job = jobs::spawn_cpu(move |cancel| {
+            let result = (|| -> Result<HistoryBackdrop, String> {
+                // Let hidden Dimple windows leave the desktop before capturing.
+                settle_desktop_composition();
+                if cancel.is_cancelled() {
+                    return Err("背景快照准备已取消".to_owned());
+                }
+                let monitors = enumerate_monitors().map_err(|error| error.to_string())?;
+                let monitor = monitors
+                    .into_iter()
+                    .find(|monitor| monitor.is_primary)
+                    .ok_or_else(|| "未找到主显示器".to_owned())?;
+                if monitor.bounds != bounds {
+                    return Err("主显示器范围已变化".to_owned());
+                }
+                let frame = capture_monitor(&monitor)
+                    .map_err(|error| format!("{}: {error}", monitor.device_name))?;
+                if cancel.is_cancelled() {
+                    return Err("背景快照准备已取消".to_owned());
+                }
+                let sigma = HISTORY_OVERLAY_BLUR_SIGMA_DIP * monitor.dpi.max(96) as f32 / 96.0;
+                let bitmap =
+                    gaussian_blur_downsampled(&frame, sigma, HISTORY_OVERLAY_BLUR_MAX_DIMENSION)
+                        .map_err(|error| error.to_string())?;
+                Ok(HistoryBackdrop { bitmap, bounds })
+            })();
+            if sender.send(result).is_ok()
+                && let Err(error) =
+                    main_handle.post_app_message(MSG_HISTORY_BACKDROP_READY, message_token, 0)
+            {
+                log::warn!("failed to wake UI after history backdrop capture: {error}");
+            }
+        });
+        self.pending_history_backdrop = Some(PendingHistoryBackdrop { receiver, job });
+    }
+
+    fn on_history_backdrop_ready(&mut self) {
+        let Some(pending) = self.pending_history_backdrop.as_ref() else {
+            return;
+        };
+        let result = match pending.receiver.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.pending_history_backdrop.take();
+                Err("背景快照工作线程提前结束".to_owned())
+            }
+            Ok(result) => {
+                self.pending_history_backdrop.take();
+                result
+            }
+        };
+        if self.exiting || self.phase != Phase::Idle {
+            return;
+        }
+        let bounds = history_panel_bounds();
+        self.history_backdrop = match result {
+            Ok(backdrop) if backdrop.bounds == bounds => Some(backdrop),
+            Ok(_) => {
+                log::warn!("discarded history backdrop for stale monitor bounds");
+                None
+            }
+            Err(error) => {
+                log::warn!("failed to prepare history backdrop: {error}");
+                None
+            }
+        };
+        self.show_history_panel_after_backdrop(bounds);
+    }
+
+    fn show_history_panel_after_backdrop(&mut self, bounds: RectI) {
+        let Some(handle) = self.history_handle else {
+            return;
+        };
+        if !handle.is_valid() {
+            return;
+        }
+        let _ = handle.move_to(bounds);
+        self.history_visible = true;
+        self.history_hovered = None;
+        self.history_pressed = None;
+        self.history_backdrop_pressed = false;
+        self.history_clear_confirm = false;
+        self.history_status.clear();
+        self.reconcile_history_selection();
+        self.clamp_history_scroll();
+        self.start_history_preview();
+        self.sync_history_thumbnails();
+        self.paint_history_panel();
+        handle.show_restored();
+        if !handle.activate() {
+            if let Some(host) = self.tray_menu_host.as_ref().map(Window::handle) {
+                let _ = host.activate();
+                let _ = handle.activate();
+            }
+        }
+        let _ = handle.focus();
+        self.invalidate_history_panel();
+        log::info!("copy history panel opened");
+    }
+
+    fn cancel_history_backdrop(&mut self) {
+        if let Some(pending) = self.pending_history_backdrop.take() {
+            pending.job.cancel();
+        }
+        self.history_backdrop = None;
+    }
+
+    fn hide_history_panel(&mut self) {
+        if let Some(handle) = self.history_handle {
+            handle.hide();
+        }
+        self.history_visible = false;
+        self.history_hovered = None;
+        self.history_pressed = None;
+        self.history_backdrop_pressed = false;
+        self.history_clear_confirm = false;
+        self.history_status.clear();
+        self.cancel_history_preview();
+        self.cancel_history_backdrop();
+        self.cancel_history_thumbnails();
+    }
+
+    fn reposition_history_panel(&mut self) {
+        let bounds = history_panel_bounds();
+        if let Some(handle) = self.history_handle {
+            let _ = handle.move_to(bounds);
+        }
+        if self
+            .history_backdrop
+            .as_ref()
+            .is_some_and(|backdrop| backdrop.bounds != bounds)
+        {
+            self.history_backdrop = None;
+        }
+        self.history_pressed = None;
+        self.history_backdrop_pressed = false;
+        self.clamp_history_scroll();
+    }
+
+    fn invalidate_history_panel(&self) {
+        if let Some(handle) = self.history_handle {
+            if let Err(error) = handle.invalidate() {
+                log::warn!("failed to invalidate copy history panel: {error}");
+            }
+        }
+    }
+
+    fn history_layout(&self) -> Option<dimple_win::app_ui::HistoryPanelLayout> {
+        let handle = self.history_handle?;
+        let size = handle.client_size().ok()?;
+        Some(history_panel_layout(
+            size.width,
+            size.height,
+            handle.dpi(),
+            self.copy_history.len(),
+            self.history_scroll,
+        ))
+    }
+
+    fn history_hit_test(&self, x: i32, y: i32) -> Option<HistoryAction> {
+        let layout = self.history_layout()?;
+        match layout.hit_test(PointI::new(x, y))? {
+            HistoryAction::Select(index) if index >= self.copy_history.len() => None,
+            action => Some(action),
+        }
+    }
+
+    fn history_is_backdrop_point(&self, x: i32, y: i32) -> bool {
+        self.history_layout()
+            .is_some_and(|layout| layout.is_backdrop_point(PointI::new(x, y)))
+    }
+
+    fn history_selected_index(&self) -> Option<usize> {
+        self.history_selected
+            .as_ref()
+            .and_then(|key| self.copy_history.index_of(key))
+    }
+
+    fn history_choice_pending(&self) -> bool {
+        self.pending_pin_clipboard
+            .as_ref()
+            .is_some_and(|pending| pending.source == PinRequestSource::HistoryChoice)
+    }
+
+    fn reconcile_history_selection(&mut self) {
+        if self
+            .history_selected
+            .as_ref()
+            .is_some_and(|key| self.copy_history.index_of(key).is_some())
+        {
+            return;
+        }
+        self.history_selected = self.copy_history.key_at(0);
+    }
+
+    fn clamp_history_scroll(&mut self) {
+        let Some(layout) = self.history_layout() else {
+            return;
+        };
+        let visible = layout.visible_rows().max(1);
+        let max_scroll = self.copy_history.len().saturating_sub(visible);
+        if self.history_scroll > max_scroll {
+            self.history_scroll = max_scroll;
+        }
+    }
+
+    fn ensure_history_index_visible(&mut self, index: usize) {
+        let Some(layout) = self.history_layout() else {
+            return;
+        };
+        let visible = layout.visible_rows().max(1);
+        if index < self.history_scroll {
+            self.history_scroll = index;
+        } else if index >= self.history_scroll.saturating_add(visible) {
+            self.history_scroll = index.saturating_add(1).saturating_sub(visible);
+        }
+        self.clamp_history_scroll();
+    }
+
+    fn select_history_entry(&mut self, index: usize) {
+        let Some(key) = self.copy_history.key_at(index) else {
+            return;
+        };
+        let changed = self.history_selected.as_ref() != Some(&key);
+        self.history_clear_confirm = false;
+        self.history_status.clear();
+        if changed {
+            self.history_selected = Some(key);
+            self.start_history_preview();
+        }
+        self.invalidate_history_panel();
+    }
+
+    fn history_scroll_by(&mut self, delta_rows: i32) {
+        let Some(layout) = self.history_layout() else {
+            return;
+        };
+        let visible = layout.visible_rows().max(1);
+        let max_scroll = self.copy_history.len().saturating_sub(visible);
+        let next = (self.history_scroll as i64 + i64::from(delta_rows)).clamp(0, max_scroll as i64)
+            as usize;
+        if next != self.history_scroll {
+            self.history_scroll = next;
+            self.history_hovered = None;
+            self.history_pressed = None;
+            self.history_backdrop_pressed = false;
+            self.invalidate_history_panel();
+        }
+    }
+
+    fn invoke_history_action(&mut self, action: HistoryAction) {
+        match action {
+            HistoryAction::Close => self.hide_history_panel(),
+            HistoryAction::Clear => self.on_history_clear_action(),
+            HistoryAction::Select(index) => {
+                if index < self.copy_history.len() {
+                    self.select_history_entry(index);
+                }
+            }
+            HistoryAction::Delete => self.delete_history_selected(),
+            HistoryAction::Pin => self.try_pin_history_selected(),
+        }
+    }
+
+    fn on_history_clear_action(&mut self) {
+        if self.history_choice_pending() || self.copy_history.is_empty() {
+            return;
+        }
+        if !self.history_clear_confirm {
+            self.history_clear_confirm = true;
+            self.invalidate_history_panel();
+            return;
+        }
+        self.history_clear_confirm = false;
+        self.copy_history.clear();
+        self.history_selected = None;
+        self.history_scroll = 0;
+        self.history_status.clear();
+        self.cancel_history_preview();
+        self.cancel_history_thumbnails();
+        self.invalidate_history_panel();
+        log::info!("copy history cleared");
+    }
+
+    fn delete_history_selected(&mut self) {
+        if self.history_choice_pending() {
+            return;
+        }
+        let Some(index) = self.history_selected_index() else {
+            return;
+        };
+        if self.copy_history.remove(index).is_none() {
+            return;
+        }
+        self.history_clear_confirm = false;
+        self.history_status.clear();
+        let remaining = self.copy_history.len();
+        match history_next_selection(index, remaining) {
+            None => {
+                self.history_selected = None;
+                self.history_scroll = 0;
+                self.cancel_history_preview();
+            }
+            Some(next_index) => {
+                self.history_selected = self.copy_history.key_at(next_index);
+                self.ensure_history_index_visible(next_index);
+                self.start_history_preview();
+            }
+        }
+        self.sync_history_thumbnails();
+        self.invalidate_history_panel();
+        log::info!("copy history entry deleted; remaining {remaining}");
+    }
+
+    fn history_preview_max_dimension(&self) -> u32 {
+        let Some(layout) = self.history_layout() else {
+            return 0;
+        };
+        let rect = layout.preview_image_rect;
+        let side = rect.width().max(rect.height()).clamp(1, 8192);
+        u32::try_from(side).unwrap_or(4096)
+    }
+
+    fn cancel_history_preview(&mut self) {
+        if let Some(pending) = self.pending_history_preview.take() {
+            pending.job.cancel();
+        }
+        self.history_preview = None;
+    }
+
+    fn start_history_preview(&mut self) {
+        self.cancel_history_preview();
+        if !self.history_visible {
+            return;
+        }
+        let Some(key) = self.history_selected.clone() else {
+            return;
+        };
+        let Some(index) = self.copy_history.index_of(&key) else {
+            return;
+        };
+        let Some(CopyHistoryEntry::Image { png, .. }) = self.copy_history.get(index).cloned()
+        else {
+            return;
+        };
+        let Some(main_handle) = self.main_handle else {
+            return;
+        };
+        let max_dimension = self.history_preview_max_dimension();
+        let message_token = self.message_token;
+        let (sender, receiver) = mpsc::channel();
+        let job = jobs::spawn_cpu(move |cancel| {
+            let result = (|| -> Result<Bitmap, String> {
+                let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+                if cancel.is_cancelled() {
+                    return Err("预览解码已取消".to_owned());
+                }
+                decode_png_scaled(&png, max_dimension).map_err(|error| error.to_string())
+            })();
+            if sender.send(result).is_ok()
+                && let Err(error) =
+                    main_handle.post_app_message(MSG_HISTORY_PREVIEW_READY, message_token, 0)
+            {
+                log::warn!("failed to wake UI after history preview decode: {error}");
+            }
+        });
+        self.history_preview = Some(HistoryPreviewState {
+            key: key.clone(),
+            status: HistoryPreviewStatus::Loading,
+        });
+        self.pending_history_preview = Some(PendingHistoryPreview { receiver, job, key });
+    }
+
+    fn refresh_history_preview_for_geometry(&mut self) {
+        if self.history_visible && self.history_selected_index().is_some() {
+            self.start_history_preview();
+        }
+    }
+
+    fn history_thumbnail_max_dimension(&self) -> u32 {
+        let dpi = self
+            .history_handle
+            .map(|handle| handle.dpi())
+            .unwrap_or(96)
+            .max(96);
+        let slot = scale_dip(HISTORY_THUMBNAIL_SLOT_DIP, dpi).max(1);
+        let doubled = i64::from(slot) * 2;
+        u32::try_from(doubled)
+            .unwrap_or(HISTORY_THUMBNAIL_MAX_DIMENSION)
+            .clamp(1, HISTORY_THUMBNAIL_MAX_DIMENSION)
+    }
+
+    fn cancel_history_thumbnails(&mut self) {
+        for pending in self.pending_history_thumbnails.drain(..) {
+            pending.job.cancel();
+        }
+        self.history_thumbnails.clear();
+    }
+
+    fn sync_history_thumbnails(&mut self) {
+        if !self.history_visible {
+            self.cancel_history_thumbnails();
+            return;
+        }
+        let current: Vec<(ImageFingerprint, Arc<Vec<u8>>)> = self
+            .copy_history
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                CopyHistoryEntry::Image { png, fingerprint } => Some((*fingerprint, png.clone())),
+                CopyHistoryEntry::Text(_) => None,
+            })
+            .collect();
+        self.history_thumbnails
+            .retain(|entry| current.iter().any(|(key, _)| *key == entry.key));
+        let mut kept_pending = Vec::with_capacity(self.pending_history_thumbnails.len());
+        for pending in self.pending_history_thumbnails.drain(..) {
+            if current.iter().any(|(key, _)| *key == pending.key) {
+                kept_pending.push(pending);
+            } else {
+                pending.job.cancel();
+            }
+        }
+        self.pending_history_thumbnails = kept_pending;
+        let Some(main_handle) = self.main_handle else {
+            return;
+        };
+        let max_dimension = self.history_thumbnail_max_dimension();
+        let message_token = self.message_token;
+        for (key, png) in current {
+            if self.history_thumbnails.iter().any(|entry| entry.key == key)
+                || self
+                    .pending_history_thumbnails
+                    .iter()
+                    .any(|pending| pending.key == key)
+            {
+                continue;
+            }
+            let (sender, receiver) = mpsc::channel();
+            let job = jobs::spawn_cpu(move |cancel| {
+                let result = (|| -> Result<Bitmap, String> {
+                    let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+                    if cancel.is_cancelled() {
+                        return Err("缩略图解码已取消".to_owned());
+                    }
+                    decode_png_scaled(&png, max_dimension).map_err(|error| error.to_string())
+                })();
+                if sender.send(result).is_ok()
+                    && let Err(error) =
+                        main_handle.post_app_message(MSG_HISTORY_THUMBNAIL_READY, message_token, 0)
+                {
+                    log::warn!("failed to wake UI after history thumbnail decode: {error}");
+                }
+            });
+            self.history_thumbnails.push(HistoryThumbnailEntry {
+                key,
+                status: HistoryThumbnailStatus::Loading,
+            });
+            self.pending_history_thumbnails
+                .push(PendingHistoryThumbnail { receiver, job, key });
+        }
+    }
+
+    fn refresh_history_thumbnails_for_geometry(&mut self) {
+        self.cancel_history_thumbnails();
+        if self.history_visible {
+            self.sync_history_thumbnails();
+        }
+    }
+
+    fn on_history_thumbnail_ready(&mut self) {
+        if !self.history_visible {
+            return;
+        }
+        let mut completed: Vec<(ImageFingerprint, Result<Bitmap, String>)> = Vec::new();
+        let mut still_pending = Vec::with_capacity(self.pending_history_thumbnails.len());
+        for pending in self.pending_history_thumbnails.drain(..) {
+            match pending.receiver.try_recv() {
+                Err(TryRecvError::Empty) => still_pending.push(pending),
+                Err(TryRecvError::Disconnected) => {
+                    completed.push((pending.key, Err("缩略图解码工作线程提前结束".to_owned())));
+                }
+                Ok(result) => completed.push((pending.key, result)),
+            }
+        }
+        self.pending_history_thumbnails = still_pending;
+        if completed.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (key, result) in completed {
+            if !history_thumbnail_result_applies(self.history_visible, &self.copy_history, &key) {
+                continue;
+            }
+            let Some(entry) = self
+                .history_thumbnails
+                .iter_mut()
+                .find(|entry| entry.key == key)
+            else {
+                continue;
+            };
+            match result {
+                Ok(bitmap) => {
+                    entry.status = HistoryThumbnailStatus::Ready(bitmap);
+                    changed = true;
+                }
+                Err(error) => {
+                    log::warn!("failed to decode copy history thumbnail: {error}");
+                    entry.status = HistoryThumbnailStatus::Failed;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.invalidate_history_panel();
+        }
+    }
+
+    fn history_thumbnail_ready(&self, key: &ImageFingerprint) -> Option<&Bitmap> {
+        self.history_thumbnails.iter().find_map(|entry| {
+            if entry.key != *key {
+                return None;
+            }
+            match &entry.status {
+                HistoryThumbnailStatus::Ready(bitmap) => Some(bitmap),
+                HistoryThumbnailStatus::Loading | HistoryThumbnailStatus::Failed => None,
+            }
+        })
+    }
+
+    fn on_history_preview_ready(&mut self) {
+        let received = match self.pending_history_preview.as_ref() {
+            Some(pending) => pending.receiver.try_recv(),
+            None => return,
+        };
+        match received {
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                let Some(pending) = self.pending_history_preview.take() else {
+                    return;
+                };
+                self.finish_history_preview(
+                    pending.key,
+                    Err("预览解码工作线程提前结束".to_owned()),
+                );
+            }
+            Ok(result) => {
+                let Some(pending) = self.pending_history_preview.take() else {
+                    return;
+                };
+                self.finish_history_preview(pending.key, result);
+            }
+        }
+    }
+
+    fn finish_history_preview(&mut self, key: HistoryKey, result: Result<Bitmap, String>) {
+        let preview_key = self.history_preview.as_ref().map(|state| &state.key);
+        if !history_preview_result_applies(
+            self.history_visible,
+            self.history_selected.as_ref(),
+            preview_key,
+            &key,
+        ) {
+            return;
+        }
+        match result {
+            Ok(bitmap) => {
+                if let Some(state) = self.history_preview.as_mut()
+                    && state.key == key
+                {
+                    state.status = HistoryPreviewStatus::Ready(bitmap);
+                }
+            }
+            Err(error) => {
+                log::warn!("failed to decode copy history preview: {error}");
+                if let Some(state) = self.history_preview.as_mut()
+                    && state.key == key
+                {
+                    state.status = HistoryPreviewStatus::Failed;
+                }
+                self.history_status = "无法解码预览图片。".to_owned();
+            }
+        }
+        self.invalidate_history_panel();
+    }
+
+    fn try_pin_history_selected(&mut self) {
+        if self.exiting
+            || self.phase != Phase::Idle
+            || self
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.recording)
+            || self.pending_pin_clipboard.is_some()
+        {
+            return;
+        }
+        let Some(key) = self.history_selected.clone() else {
+            return;
+        };
+        let Some(index) = self.copy_history.index_of(&key) else {
+            return;
+        };
+        let Some(entry) = self.copy_history.get(index).cloned() else {
+            return;
+        };
+        self.history_clear_confirm = false;
+        self.history_status = "正在准备贴图…".to_owned();
+        self.invalidate_history_panel();
+        if !self.start_pin_preparation(
+            PinPrepareInput::History(entry),
+            PinRequestSource::HistoryChoice,
+            vec![key],
+        ) {
+            self.report_history_choice_failure("无法开始准备贴图。");
+        }
+    }
+
+    fn report_history_choice_notice(&mut self, message: &str) {
+        if self.history_visible {
+            self.history_status = message.to_owned();
+            self.invalidate_history_panel();
+        } else {
+            self.notify_tray("Dimple 贴图", message);
+            self.set_status(message);
+        }
+    }
+
+    fn report_history_choice_failure(&mut self, message: &str) {
+        log::warn!("{message}");
+        if self.history_visible {
+            self.history_status = message.to_owned();
+            self.invalidate_history_panel();
+        } else {
+            self.notify_tray("Dimple 贴图", message);
+            self.set_status(message);
+        }
+    }
+
+    fn record_copy_history(&mut self, entry: CopyHistoryEntry) {
+        self.copy_history.record(entry);
+        if self.history_visible {
+            let previous = self.history_selected.clone();
+            self.reconcile_history_selection();
+            if self.history_selected != previous {
+                self.start_history_preview();
+            }
+            self.clamp_history_scroll();
+            self.sync_history_thumbnails();
+            self.invalidate_history_panel();
+        }
+    }
+
+    fn on_history_event(&mut self, event: WindowEvent) {
+        if self.exiting {
+            return;
+        }
+        match event.kind {
+            WindowEventKind::Close => self.hide_history_panel(),
+            WindowEventKind::Paint => self.paint_history_panel(),
+            WindowEventKind::Size { .. } => self.invalidate_history_panel(),
+            WindowEventKind::SettingChanged => {
+                self.refresh_theme();
+                self.reposition_history_panel();
+                self.invalidate_history_panel();
+            }
+            WindowEventKind::DisplayChanged | WindowEventKind::DpiChanged { .. } => {
+                self.reposition_history_panel();
+                self.refresh_history_preview_for_geometry();
+                self.refresh_history_thumbnails_for_geometry();
+                self.invalidate_history_panel();
+            }
+            WindowEventKind::Activated { active: false } => {
+                let mut changed = false;
+                if self.history_hovered.take().is_some() {
+                    changed = true;
+                }
+                if self.history_pressed.take().is_some() {
+                    changed = true;
+                }
+                self.history_backdrop_pressed = false;
+                if self.history_clear_confirm {
+                    self.history_clear_confirm = false;
+                    changed = true;
+                }
+                if changed {
+                    self.invalidate_history_panel();
+                }
+            }
+            WindowEventKind::MouseMove { x, y, .. } => {
+                let next = self.history_hit_test(x, y);
+                if self.history_hovered != next {
+                    self.history_hovered = next;
+                    self.invalidate_history_panel();
+                }
+            }
+            WindowEventKind::MouseLeave => {
+                if self.history_hovered.take().is_some() {
+                    self.invalidate_history_panel();
+                }
+            }
+            WindowEventKind::MouseDown { x, y, .. } => {
+                let hit = self.history_hit_test(x, y);
+                self.history_pressed = None;
+                self.history_backdrop_pressed = false;
+                self.history_hovered = hit;
+                if hit.is_none() {
+                    if self.history_clear_confirm {
+                        self.history_clear_confirm = false;
+                    } else if self.history_is_backdrop_point(x, y) {
+                        self.history_backdrop_pressed = true;
+                    }
+                    self.invalidate_history_panel();
+                    return;
+                }
+                if self.history_clear_confirm && hit != Some(HistoryAction::Clear) {
+                    self.history_clear_confirm = false;
+                }
+                self.history_pressed = hit;
+                self.invalidate_history_panel();
+            }
+            WindowEventKind::MouseUp { x, y, .. } => {
+                if self.history_backdrop_pressed {
+                    self.history_backdrop_pressed = false;
+                    let hit = self.history_hit_test(x, y);
+                    if hit.is_none()
+                        && self.history_is_backdrop_point(x, y)
+                        && !self.history_clear_confirm
+                    {
+                        self.hide_history_panel();
+                    } else {
+                        self.invalidate_history_panel();
+                    }
+                    return;
+                }
+                let pressed = self.history_pressed.take();
+                if let Some(pressed) = pressed {
+                    if self.history_hit_test(x, y) == Some(pressed) {
+                        self.invoke_history_action(pressed);
+                    } else {
+                        self.invalidate_history_panel();
+                    }
+                }
+            }
+            WindowEventKind::MouseWheel { delta, .. } => {
+                let steps = delta / 120;
+                if steps != 0 {
+                    self.history_scroll_by(-steps);
+                }
+            }
+            WindowEventKind::KeyDown {
+                virtual_key,
+                modifiers,
+            } => self.on_history_key(virtual_key, modifiers),
+            _ => {}
+        }
+    }
+
+    fn on_history_key(&mut self, virtual_key: u32, _modifiers: KeyModifiers) {
+        match virtual_key {
+            VK_ESCAPE => {
+                if self.history_clear_confirm {
+                    self.history_clear_confirm = false;
+                    self.invalidate_history_panel();
+                } else {
+                    self.hide_history_panel();
+                }
+            }
+            VK_RETURN => self.try_pin_history_selected(),
+            VK_DELETE => self.delete_history_selected(),
+            VK_UP => {
+                let len = self.copy_history.len();
+                if len == 0 {
+                    return;
+                }
+                let index = self
+                    .history_selected_index()
+                    .map(|index| index.saturating_sub(1))
+                    .unwrap_or(0);
+                self.select_history_entry(index);
+                self.ensure_history_index_visible(index);
+                self.invalidate_history_panel();
+            }
+            VK_DOWN => {
+                let len = self.copy_history.len();
+                if len == 0 {
+                    return;
+                }
+                let index = match self.history_selected_index() {
+                    Some(index) => (index + 1).min(len - 1),
+                    None => 0,
+                };
+                self.select_history_entry(index);
+                self.ensure_history_index_visible(index);
+                self.invalidate_history_panel();
+            }
+            _ => {}
+        }
+    }
+
+    fn paint_history_panel(&self) {
+        let Some(handle) = self.history_handle else {
+            return;
+        };
+        let size = match handle.client_size() {
+            Ok(size) => size,
+            Err(error) => {
+                log::warn!("failed to measure copy history panel client area: {error}");
+                return;
+            }
+        };
+        let dpi = handle.dpi();
+        let bounds = history_panel_bounds();
+        let backdrop = self
+            .history_backdrop
+            .as_ref()
+            .filter(|backdrop| backdrop.bounds == bounds)
+            .map(|backdrop| &backdrop.bitmap);
+
+        struct RowText<'a> {
+            badge: &'static str,
+            title: String,
+            meta: String,
+            thumbnail: Option<&'a Bitmap>,
+        }
+        let row_texts: Vec<RowText<'_>> = self
+            .copy_history
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                CopyHistoryEntry::Image { png, fingerprint } => RowText {
+                    badge: "图",
+                    title: format!("图片 {} × {}", fingerprint.width, fingerprint.height),
+                    meta: format!("PNG · {}", format_history_bytes(png.len())),
+                    thumbnail: self.history_thumbnail_ready(fingerprint),
+                },
+                CopyHistoryEntry::Text(text) => RowText {
+                    badge: "文",
+                    title: history_text_summary(text, HISTORY_ROW_SUMMARY_MAX_CHARS),
+                    meta: history_text_meta(text),
+                    thumbnail: None,
+                },
+            })
+            .collect();
+        let rows: Vec<HistoryPanelRow<'_>> = row_texts
+            .iter()
+            .map(|row| HistoryPanelRow {
+                badge: row.badge,
+                title: &row.title,
+                meta: &row.meta,
+                thumbnail: row.thumbnail,
+            })
+            .collect();
+
+        let selected_index = self.history_selected_index();
+        let selected_entry = selected_index.and_then(|index| self.copy_history.get(index));
+        let mut preview_title = String::new();
+        let mut preview_meta = String::new();
+        let mut preview_text = String::new();
+        let mut image_preview: Option<(bool, Option<&Bitmap>)> = None;
+        let mut is_text_preview = false;
+        if let Some(entry) = selected_entry {
+            match entry {
+                CopyHistoryEntry::Image { png, fingerprint } => {
+                    preview_title = "图片".to_owned();
+                    preview_meta = format!(
+                        "{} × {} · {}",
+                        fingerprint.width,
+                        fingerprint.height,
+                        format_history_bytes(png.len())
+                    );
+                    let key = HistoryKey::Image(*fingerprint);
+                    let mut loading = true;
+                    let mut bitmap = None;
+                    if let Some(state) = self.history_preview.as_ref()
+                        && state.key == key
+                    {
+                        match &state.status {
+                            HistoryPreviewStatus::Loading => loading = true,
+                            HistoryPreviewStatus::Ready(ready) => {
+                                loading = false;
+                                bitmap = Some(ready);
+                            }
+                            HistoryPreviewStatus::Failed => loading = false,
+                        }
+                    }
+                    image_preview = Some((loading, bitmap));
+                }
+                CopyHistoryEntry::Text(text) => {
+                    is_text_preview = true;
+                    preview_title = "文字".to_owned();
+                    preview_meta = history_text_meta(text);
+                    preview_text = history_preview_text(text);
+                }
+            }
+        }
+        let preview = if is_text_preview {
+            Some(HistoryPreviewContent::Text {
+                text: &preview_text,
+            })
+        } else {
+            image_preview.map(|(loading, bitmap)| HistoryPreviewContent::Image { bitmap, loading })
+        };
+
+        let choice_pending = self.history_choice_pending();
+        let surface = HistoryPanelSurface {
+            width: size.width,
+            height: size.height,
+            dpi,
+            theme: self.theme,
+            rows: &rows,
+            scroll: self.history_scroll,
+            selected: selected_index,
+            hovered: self.history_hovered,
+            pressed: self.history_pressed,
+            clear_confirm: self.history_clear_confirm,
+            clear_enabled: !self.copy_history.is_empty() && !choice_pending,
+            delete_enabled: selected_index.is_some() && !choice_pending,
+            pin_enabled: selected_index.is_some() && self.pending_pin_clipboard.is_none(),
+            status: &self.history_status,
+            preview_title: &preview_title,
+            preview_meta: &preview_meta,
+            preview,
+            backdrop,
+        };
+        match render_history_panel(&surface) {
+            Ok(frame) => {
+                if let Err(error) =
+                    update_layered_window(handle, &frame, PointI::new(bounds.left, bounds.top), 255)
+                {
+                    log::warn!("failed to present copy history panel frame: {error}");
+                }
+            }
+            Err(error) => log::warn!("failed to render copy history panel frame: {error}"),
+        }
+    }
+
     fn show_main(&mut self) {
         if self.phase != Phase::Idle || self.exiting {
             return;
         }
+        self.hide_history_panel();
         if let Some(handle) = self.main_handle {
             // show_restored: SW_SHOW alone cannot bring back a minimized
             // window, which made the window appear unrecoverable from the tray.
@@ -5680,6 +6996,7 @@ impl App {
         self.unregister_hotkeys(true);
         self.tray = None;
         self.tray_menu_host = None;
+        self.release_history_panel();
         log::info!("Dimple exit requested");
         request_quit();
     }
@@ -5702,12 +7019,22 @@ impl App {
         self.unregister_hotkeys(false);
         self.tray = None;
         self.tray_menu_host = None;
+        self.release_history_panel();
+    }
+
+    fn release_history_panel(&mut self) {
+        self.hide_history_panel();
+        self.history_selected = None;
+        self.history_scroll = 0;
+        self._history_window = None;
+        self.history_handle = None;
     }
 
     fn unregister_hotkeys(&mut self, log_errors: bool) {
         let Some(handle) = self.main_handle else {
             self.capture_hotkey_id = None;
             self.pin_hotkey_id = None;
+            self.history_hotkey_id = None;
             return;
         };
         if let Some(id) = self.capture_hotkey_id.take() {
@@ -5721,6 +7048,13 @@ impl App {
             if let Err(error) = hotkey::unregister(handle, id) {
                 if log_errors {
                     log::warn!("failed to unregister pin hotkey: {error}");
+                }
+            }
+        }
+        if let Some(id) = self.history_hotkey_id.take() {
+            if let Err(error) = hotkey::unregister(handle, id) {
+                if log_errors {
+                    log::warn!("failed to unregister history hotkey: {error}");
                 }
             }
         }
@@ -5772,8 +7106,10 @@ impl App {
             pending_capture: self.capture_hotkey,
             recording_target: None,
             pending_pin: self.pin_hotkey,
+            pending_history: self.history_hotkey,
             recording_restore_capture: false,
             recording_restore_pin: false,
+            recording_restore_history: false,
         }
     }
 
@@ -6033,6 +7369,7 @@ impl App {
         match control {
             HotkeyControl::Hotkey => self.begin_hotkey_recording(HotkeyField::Capture),
             HotkeyControl::PinHotkey => self.begin_hotkey_recording(HotkeyField::Pin),
+            HotkeyControl::HistoryHotkey => self.begin_hotkey_recording(HotkeyField::History),
             HotkeyControl::Cancel => self.cancel_settings(),
             HotkeyControl::Save => self.save_settings(),
         }
@@ -6101,39 +7438,60 @@ impl App {
         let Some(main_handle) = self.main_handle else {
             return;
         };
-        let was_capture_id = self.capture_hotkey_id;
-        let was_pin_id = self.pin_hotkey_id;
-        if let Some(id) = was_capture_id {
+        let was_ids = self.hotkey_ids();
+        let bindings = self.hotkey_bindings();
+        let mut paused = [false; 3];
+        for index in 0..3 {
+            let Some(id) = was_ids[index] else {
+                continue;
+            };
             if let Err(error) = hotkey::unregister(main_handle, id) {
-                self.set_settings_status(&format!("无法暂停当前热键：{error}"));
-                return;
-            }
-            self.capture_hotkey_id = None;
-        }
-        if let Some(id) = was_pin_id {
-            if let Err(error) = hotkey::unregister(main_handle, id) {
-                if let Some(capture_id) = was_capture_id {
-                    match self.capture_hotkey.register(main_handle, capture_id) {
-                        Ok(()) => self.capture_hotkey_id = Some(capture_id),
-                        Err(restore_error) => log::warn!(
-                            "failed to restore capture hotkey after recording pause failed: {restore_error}"
-                        ),
+                let mut restore_error = None;
+                for restore_index in 0..index {
+                    if !paused[restore_index] {
+                        continue;
+                    }
+                    let (Some(binding), Some(old_id)) =
+                        (bindings[restore_index], was_ids[restore_index])
+                    else {
+                        continue;
+                    };
+                    match binding.register(main_handle, old_id) {
+                        Ok(()) => self.set_hotkey_id(restore_index, Some(old_id)),
+                        Err(error) => {
+                            log::warn!(
+                                "failed to restore {} after recording pause failed: {error}",
+                                hotkey_action_label(restore_index)
+                            );
+                            if restore_error.is_none() {
+                                restore_error = Some(error.to_string());
+                            }
+                        }
                     }
                 }
-                self.set_settings_status(&format!("无法暂停当前贴图热键：{error}"));
+                let mut message = format!("无法暂停当前{}：{error}", hotkey_action_label(index));
+                if let Some(restore_error) = restore_error {
+                    message = format!("{message}；恢复原热键失败：{restore_error}");
+                }
+                self.set_settings_status(&message);
                 return;
             }
-            self.pin_hotkey_id = None;
+            self.set_hotkey_id(index, None);
+            paused[index] = true;
         }
         if let Some(settings) = self.settings.as_mut() {
             settings.recording = true;
             settings.recording_target = Some(target);
-            settings.recording_restore_capture = was_capture_id.is_some();
-            settings.recording_restore_pin = was_pin_id.is_some();
+            settings.recording_restore_capture = was_ids[0].is_some();
+            settings.recording_restore_pin = was_ids[1].is_some();
+            settings.recording_restore_history = was_ids[2].is_some();
             settings.status = match target {
                 HotkeyField::Capture => "请按下新的快捷键；按 Esc 取消录制。".to_owned(),
                 HotkeyField::Pin => {
                     "请按下新的贴图快捷键，按 Backspace/Delete 清空；按 Esc 取消录制。".to_owned()
+                }
+                HotkeyField::History => {
+                    "请按下新的历史快捷键，按 Backspace/Delete 清空；按 Esc 取消录制。".to_owned()
                 }
             };
             settings.status_tone = SettingsStatusTone::Info;
@@ -6160,11 +7518,36 @@ impl App {
             (
                 settings.recording_restore_capture,
                 settings.recording_restore_pin,
+                settings.recording_restore_history,
             )
         };
         self.invalidate_main();
-        if let Err(error) = self.restore_active_hotkeys(restore.0, restore.1) {
+        if let Err(error) = self.restore_active_hotkeys(restore.0, restore.1, restore.2) {
             self.set_settings_status(&format!("{message} 但恢复原热键失败：{error}"));
+        }
+    }
+
+    fn hotkey_ids(&self) -> [Option<i32>; 3] {
+        [
+            self.capture_hotkey_id,
+            self.pin_hotkey_id,
+            self.history_hotkey_id,
+        ]
+    }
+
+    fn hotkey_bindings(&self) -> [Option<HotkeyBinding>; 3] {
+        [
+            Some(self.capture_hotkey),
+            self.pin_hotkey,
+            self.history_hotkey,
+        ]
+    }
+
+    fn set_hotkey_id(&mut self, index: usize, id: Option<i32>) {
+        match index {
+            0 => self.capture_hotkey_id = id,
+            1 => self.pin_hotkey_id = id,
+            _ => self.history_hotkey_id = id,
         }
     }
 
@@ -6172,29 +7555,36 @@ impl App {
         &mut self,
         restore_capture: bool,
         restore_pin: bool,
+        restore_history: bool,
     ) -> Result<(), String> {
+        let restore = [restore_capture, restore_pin, restore_history];
+        let bindings = self.hotkey_bindings();
+        let ids = self.hotkey_ids();
         let Some(handle) = self.main_handle else {
-            if (restore_capture && self.capture_hotkey_id.is_none())
-                || (restore_pin && self.pin_hotkey.is_some() && self.pin_hotkey_id.is_none())
-            {
-                return Err("主窗口不可用".to_owned());
+            for index in 0..3 {
+                if restore[index] && bindings[index].is_some() && ids[index].is_none() {
+                    return Err("主窗口不可用".to_owned());
+                }
             }
             return Ok(());
         };
-        if restore_capture && self.capture_hotkey_id.is_none() {
-            let id = free_hotkey_id(HOTKEY_CAPTURE, HOTKEY_CAPTURE_ALT, self.capture_hotkey_id);
-            self.capture_hotkey
+        let slots = [
+            (HOTKEY_CAPTURE, HOTKEY_CAPTURE_ALT),
+            (HOTKEY_PIN, HOTKEY_PIN_ALT),
+            (HOTKEY_HISTORY, HOTKEY_HISTORY_ALT),
+        ];
+        for index in 0..3 {
+            if !restore[index] || ids[index].is_some() {
+                continue;
+            }
+            let Some(binding) = bindings[index] else {
+                continue;
+            };
+            let id = free_hotkey_id(slots[index].0, slots[index].1, ids[index]);
+            binding
                 .register(handle, id)
                 .map_err(|error| error.to_string())?;
-            self.capture_hotkey_id = Some(id);
-        }
-        if restore_pin && self.pin_hotkey_id.is_none() {
-            if let Some(pin) = self.pin_hotkey {
-                let id = free_hotkey_id(HOTKEY_PIN, HOTKEY_PIN_ALT, self.pin_hotkey_id);
-                pin.register(handle, id)
-                    .map_err(|error| error.to_string())?;
-                self.pin_hotkey_id = Some(id);
-            }
+            self.set_hotkey_id(index, Some(id));
         }
         Ok(())
     }
@@ -6217,6 +7607,7 @@ impl App {
         let Some((
             candidate,
             candidate_pin,
+            candidate_history,
             autostart_target,
             hide_ui_target,
             disable_notifications_target,
@@ -6225,6 +7616,7 @@ impl App {
             (
                 settings.pending_capture,
                 settings.pending_pin,
+                settings.pending_history,
                 settings.autostart,
                 settings.hide_ui,
                 settings.disable_notifications,
@@ -6234,85 +7626,100 @@ impl App {
         else {
             return;
         };
-        if candidate_pin == Some(candidate) {
-            self.set_settings_status("截图热键与贴图热键不能相同，请修改后再保存。");
+        if candidate_pin == Some(candidate)
+            || candidate_history == Some(candidate)
+            || (candidate_pin.is_some() && candidate_pin == candidate_history)
+        {
+            self.set_settings_status("截图、贴图和历史热键不能相同，请修改后再保存。");
             return;
         }
 
         let old_hotkey = self.capture_hotkey;
-        let old_capture_id = self.capture_hotkey_id;
         let old_pin = self.pin_hotkey;
-        let old_pin_id = self.pin_hotkey_id;
+        let old_history = self.history_hotkey;
+        let old_bindings = [Some(old_hotkey), old_pin, old_history];
+        let old_ids = self.hotkey_ids();
+        let candidates = [Some(candidate), candidate_pin, candidate_history];
         let old_autostart = self.context.config.autostart;
         let Some(main_handle) = self.main_handle else {
             self.set_settings_status("主窗口不可用，无法保存设置。");
             return;
         };
 
-        let capture_needs_registration = old_capture_id.is_none() || candidate != old_hotkey;
-        let capture_needs_unregister = old_capture_id.is_some() && candidate != old_hotkey;
-        let pin_needs_registration =
-            candidate_pin.is_some_and(|pin| old_pin_id.is_none() || old_pin != Some(pin));
-        let pin_needs_unregister = old_pin_id.is_some() && candidate_pin != old_pin;
-        let capture_slot = free_hotkey_id(HOTKEY_CAPTURE, HOTKEY_CAPTURE_ALT, old_capture_id);
-        let pin_slot = free_hotkey_id(HOTKEY_PIN, HOTKEY_PIN_ALT, old_pin_id);
+        let needs_registration = [
+            old_ids[0].is_none() || candidates[0] != old_bindings[0],
+            candidates[1]
+                .is_some_and(|binding| old_ids[1].is_none() || old_bindings[1] != Some(binding)),
+            candidates[2]
+                .is_some_and(|binding| old_ids[2].is_none() || old_bindings[2] != Some(binding)),
+        ];
+        let needs_unregister = [
+            old_ids[0].is_some() && candidates[0] != old_bindings[0],
+            old_ids[1].is_some() && candidates[1] != old_bindings[1],
+            old_ids[2].is_some() && candidates[2] != old_bindings[2],
+        ];
+        let slots = [
+            free_hotkey_id(HOTKEY_CAPTURE, HOTKEY_CAPTURE_ALT, old_ids[0]),
+            free_hotkey_id(HOTKEY_PIN, HOTKEY_PIN_ALT, old_ids[1]),
+            free_hotkey_id(HOTKEY_HISTORY, HOTKEY_HISTORY_ALT, old_ids[2]),
+        ];
 
         // Registering a candidate chord while the old chord stays active needs
-        // a free slot id. A direct capture/pin swap also reuses a chord owned
-        // by the other action, so release that own registration first and
-        // restore it on failure.
-        let mut released_capture: Option<(HotkeyBinding, i32)> = None;
-        let mut released_pin: Option<(HotkeyBinding, i32)> = None;
-        if capture_needs_registration {
-            if let (Some(id), Some(pin)) = (old_pin_id, old_pin) {
-                if pin == candidate {
-                    match hotkey::unregister(main_handle, id) {
-                        Ok(()) => released_pin = Some((pin, id)),
-                        Err(error) => {
-                            self.set_settings_status(&format!(
-                                "无法更新截图热键：{error}；原热键保持不变。"
-                            ));
-                            return;
-                        }
-                    }
-                }
+        // a free slot id. A direct swap also reuses a chord owned by another
+        // action, so release that own registration first and restore it on
+        // failure.
+        let mut released: Vec<(usize, HotkeyBinding, i32)> = Vec::new();
+        for index in 0..3 {
+            if !needs_registration[index] {
+                continue;
             }
-        }
-        if pin_needs_registration {
-            if let (Some(pin), Some(id)) = (candidate_pin, old_capture_id) {
-                if old_hotkey == pin {
-                    if let Err(error) = hotkey::unregister(main_handle, id) {
-                        let rollback_error = self.rollback_hotkey_changes(
-                            main_handle,
-                            None,
-                            None,
-                            None,
-                            released_pin,
+            let Some(candidate_binding) = candidates[index] else {
+                continue;
+            };
+            for other in 0..3 {
+                if other == index {
+                    continue;
+                }
+                let (Some(id), Some(old_binding)) = (old_ids[other], old_bindings[other]) else {
+                    continue;
+                };
+                if old_binding != candidate_binding
+                    || released.iter().any(|(slot, _, _)| *slot == other)
+                {
+                    continue;
+                }
+                match hotkey::unregister(main_handle, id) {
+                    Ok(()) => released.push((other, old_binding, id)),
+                    Err(error) => {
+                        let rollback_error =
+                            self.rollback_hotkey_changes(main_handle, &[None; 3], &released);
+                        let message = rollback_message(
+                            format!("无法更新{}：{error}", hotkey_action_label(index)),
+                            rollback_error,
                         );
-                        let message =
-                            rollback_message(format!("无法更新贴图热键：{error}"), rollback_error);
                         self.set_settings_status(&message);
                         return;
                     }
-                    released_capture = Some((old_hotkey, id));
                 }
             }
         }
 
-        let mut candidate_capture_id = None;
-        if capture_needs_registration {
-            match candidate.register(main_handle, capture_slot) {
-                Ok(()) => candidate_capture_id = Some(capture_slot),
+        let mut candidate_ids = [None; 3];
+        for index in 0..3 {
+            if !needs_registration[index] {
+                continue;
+            }
+            let Some(binding) = candidates[index] else {
+                continue;
+            };
+            match binding.register(main_handle, slots[index]) {
+                Ok(()) => candidate_ids[index] = Some(slots[index]),
                 Err(error) => {
-                    let rollback_error = self.rollback_hotkey_changes(
-                        main_handle,
-                        None,
-                        None,
-                        released_capture,
-                        released_pin,
-                    );
-                    let mut message = format!("无法注册截图热键 {candidate}：{error}");
-                    if old_capture_id.is_some() {
+                    let rollback_error =
+                        self.rollback_hotkey_changes(main_handle, &candidate_ids, &released);
+                    let mut message =
+                        format!("无法注册{} {binding}：{error}", hotkey_action_label(index));
+                    if old_ids[index].is_some() {
                         message.push_str("；原热键保持不变");
                     } else {
                         message.push_str("；新热键未启用");
@@ -6325,34 +7732,6 @@ impl App {
             }
         }
 
-        let mut candidate_pin_id = None;
-        if pin_needs_registration {
-            if let Some(pin) = candidate_pin {
-                match pin.register(main_handle, pin_slot) {
-                    Ok(()) => candidate_pin_id = Some(pin_slot),
-                    Err(error) => {
-                        let rollback_error = self.rollback_hotkey_changes(
-                            main_handle,
-                            candidate_capture_id,
-                            None,
-                            released_capture,
-                            released_pin,
-                        );
-                        let mut message = format!("无法注册贴图热键 {pin}：{error}");
-                        if old_pin_id.is_some() {
-                            message.push_str("；原热键保持不变");
-                        } else {
-                            message.push_str("；新热键未启用");
-                        }
-                        let message = rollback_message(message, rollback_error);
-                        self.set_settings_status(&message);
-                        self.notify_tray("Dimple 热键", &message);
-                        return;
-                    }
-                }
-            }
-        }
-
         // Only touch the Run key when enabling autostart or when the state
         // actually changes. This keeps a restricted registry from blocking a
         // hotkey-only save.
@@ -6361,13 +7740,8 @@ impl App {
             match std::env::current_exe() {
                 Ok(exe) => Some(exe),
                 Err(error) => {
-                    let rollback_error = self.rollback_hotkey_changes(
-                        main_handle,
-                        candidate_capture_id,
-                        candidate_pin_id,
-                        released_capture,
-                        released_pin,
-                    );
+                    let rollback_error =
+                        self.rollback_hotkey_changes(main_handle, &candidate_ids, &released);
                     let message = rollback_message(
                         format!("无法读取程序路径：{error}；已回滚热键更改"),
                         rollback_error,
@@ -6381,13 +7755,8 @@ impl App {
         };
         if let Some(exe) = exe.as_ref() {
             if let Err(error) = autostart::set_enabled(autostart_target, exe) {
-                let rollback_error = self.rollback_hotkey_changes(
-                    main_handle,
-                    candidate_capture_id,
-                    candidate_pin_id,
-                    released_capture,
-                    released_pin,
-                );
+                let rollback_error =
+                    self.rollback_hotkey_changes(main_handle, &candidate_ids, &released);
                 let message = rollback_message(
                     format!("应用开机自启失败：{error}；已回滚热键更改"),
                     rollback_error,
@@ -6401,6 +7770,7 @@ impl App {
         let mut new_config = self.context.config.clone();
         new_config.hotkeys.capture = candidate.to_string();
         new_config.hotkeys.pin_clipboard = candidate_pin.map(|binding| binding.to_string());
+        new_config.hotkeys.history = candidate_history.map(|binding| binding.to_string());
         new_config.autostart = autostart_target;
         new_config.hide_ui_on_capture = hide_ui_target;
         new_config.disable_notifications = disable_notifications_target;
@@ -6412,13 +7782,8 @@ impl App {
             let autostart_rollback = exe
                 .as_ref()
                 .and_then(|exe| autostart::set_enabled(old_autostart, exe).err());
-            let rollback_error = self.rollback_hotkey_changes(
-                main_handle,
-                candidate_capture_id,
-                candidate_pin_id,
-                released_capture,
-                released_pin,
-            );
+            let rollback_error =
+                self.rollback_hotkey_changes(main_handle, &candidate_ids, &released);
             let mut message = match (&exe, autostart_rollback) {
                 (_, Some(rollback_error)) => format!(
                     "保存设置失败：{error}；已回滚热键，但开机自启回滚失败：{rollback_error}"
@@ -6434,33 +7799,33 @@ impl App {
             return;
         }
 
-        if capture_needs_unregister && released_capture.is_none() {
-            if let Some(id) = old_capture_id {
+        for index in 0..3 {
+            if !needs_unregister[index] || released.iter().any(|(slot, _, _)| *slot == index) {
+                continue;
+            }
+            if let Some(id) = old_ids[index] {
                 if let Err(error) = hotkey::unregister(main_handle, id) {
-                    log::warn!("failed to unregister old capture hotkey after save: {error}");
+                    log::warn!(
+                        "failed to unregister old {} hotkey after save: {error}",
+                        hotkey_action_label(index)
+                    );
                 }
             }
         }
-        if pin_needs_unregister && released_pin.is_none() {
-            if let Some(id) = old_pin_id {
-                if let Err(error) = hotkey::unregister(main_handle, id) {
-                    log::warn!("failed to unregister old pin hotkey after save: {error}");
-                }
-            }
+        for index in 0..3 {
+            let new_id = if needs_registration[index] {
+                candidate_ids[index]
+            } else if needs_unregister[index] {
+                None
+            } else {
+                old_ids[index]
+            };
+            self.set_hotkey_id(index, new_id);
         }
-        if capture_needs_registration {
-            self.capture_hotkey_id = candidate_capture_id;
-        }
-        self.pin_hotkey_id = if pin_needs_registration {
-            candidate_pin_id
-        } else if pin_needs_unregister {
-            None
-        } else {
-            old_pin_id
-        };
         self.context.config = new_config;
         self.capture_hotkey = candidate;
         self.pin_hotkey = candidate_pin;
+        self.history_hotkey = candidate_history;
         self.refresh_hotkey_ui();
         self.close_settings_view();
         let autostart_text = if autostart_target {
@@ -6481,8 +7846,11 @@ impl App {
         let pin_text = candidate_pin
             .map(|binding| binding.to_string())
             .unwrap_or_else(|| "未设置".to_owned());
+        let history_text = candidate_history
+            .map(|binding| binding.to_string())
+            .unwrap_or_else(|| "未设置".to_owned());
         self.set_status(&format!(
-            "设置已保存：截图热键 {candidate}，贴图热键{pin_text}，开机自启{autostart_text}，截图前自动隐藏窗口{hide_ui_text}，禁止通知{disable_notifications_text}，放大镜倍数{loupe_zoom_target}×。"
+            "设置已保存：截图热键 {candidate}，贴图热键{pin_text}，历史热键{history_text}，开机自启{autostart_text}，截图前自动隐藏窗口{hide_ui_text}，禁止通知{disable_notifications_text}，放大镜倍数{loupe_zoom_target}×。"
         ));
         log::info!("settings saved");
     }
@@ -6490,35 +7858,22 @@ impl App {
     fn rollback_hotkey_changes(
         &mut self,
         handle: WindowHandle,
-        candidate_capture_id: Option<i32>,
-        candidate_pin_id: Option<i32>,
-        released_capture: Option<(HotkeyBinding, i32)>,
-        released_pin: Option<(HotkeyBinding, i32)>,
+        candidate_ids: &[Option<i32>; 3],
+        released: &[(usize, HotkeyBinding, i32)],
     ) -> Option<String> {
-        if let Some(id) = candidate_capture_id {
-            if let Err(error) = hotkey::unregister(handle, id) {
-                log::warn!(
-                    "failed to unregister candidate capture hotkey during rollback: {error}"
-                );
-            }
-        }
-        if let Some(id) = candidate_pin_id {
-            if let Err(error) = hotkey::unregister(handle, id) {
-                log::warn!("failed to unregister candidate pin hotkey during rollback: {error}");
+        for id in candidate_ids.iter().flatten() {
+            if let Err(error) = hotkey::unregister(handle, *id) {
+                log::warn!("failed to unregister candidate hotkey during rollback: {error}");
             }
         }
         let mut failure = None;
-        if let Some((binding, id)) = released_capture {
+        for &(slot, binding, id) in released {
             if let Err(error) = binding.register(handle, id) {
-                self.capture_hotkey_id = None;
-                log::warn!("failed to restore old capture hotkey: {error}");
-                failure = Some(error.to_string());
-            }
-        }
-        if let Some((binding, id)) = released_pin {
-            if let Err(error) = binding.register(handle, id) {
-                self.pin_hotkey_id = None;
-                log::warn!("failed to restore old pin hotkey: {error}");
+                self.set_hotkey_id(slot, None);
+                log::warn!(
+                    "failed to restore old {} hotkey: {error}",
+                    hotkey_action_label(slot)
+                );
                 if failure.is_none() {
                     failure = Some(error.to_string());
                 }
@@ -6797,6 +8152,7 @@ impl App {
     ) {
         let history_exhausted = match source {
             PinRequestSource::History => true,
+            PinRequestSource::HistoryChoice => false,
             PinRequestSource::Clipboard => {
                 current_key.is_some_and(|key| self.copy_history.has_entry_other_than(key))
             }
@@ -6822,9 +8178,15 @@ impl App {
                 self.pending_pin_clipboard_job = None;
                 let message = match state.source {
                     PinRequestSource::Clipboard => format!("无法读取剪贴板内容：{error}"),
-                    PinRequestSource::History => format!("无法读取复制历史内容：{error}"),
+                    PinRequestSource::History | PinRequestSource::HistoryChoice => {
+                        format!("无法读取复制历史内容：{error}")
+                    }
                 };
-                self.pin_operation_failed(&message);
+                if state.source == PinRequestSource::HistoryChoice {
+                    self.report_history_choice_failure(&message);
+                } else {
+                    self.pin_operation_failed(&message);
+                }
                 return;
             }
             Err(TryRecvError::Empty) => {
@@ -6835,9 +8197,15 @@ impl App {
                 self.pending_pin_clipboard_job = None;
                 let message = match state.source {
                     PinRequestSource::Clipboard => "无法读取剪贴板内容：工作线程提前结束，请重试。",
-                    PinRequestSource::History => "无法读取复制历史内容：工作线程提前结束，请重试。",
+                    PinRequestSource::History | PinRequestSource::HistoryChoice => {
+                        "无法读取复制历史内容：工作线程提前结束，请重试。"
+                    }
                 };
-                self.pin_operation_failed(message);
+                if state.source == PinRequestSource::HistoryChoice {
+                    self.report_history_choice_failure(message);
+                } else {
+                    self.pin_operation_failed(message);
+                }
                 return;
             }
         };
@@ -6849,7 +8217,12 @@ impl App {
                 let outcome = match self.create_pin_from_clipboard(image, None) {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        self.pin_operation_failed(&format!("无法创建贴图：{error}"));
+                        let message = format!("无法创建贴图：{error}");
+                        if source == PinRequestSource::HistoryChoice {
+                            self.report_history_choice_failure(&message);
+                        } else {
+                            self.pin_operation_failed(&message);
+                        }
                         return;
                     }
                 };
@@ -6858,12 +8231,23 @@ impl App {
                     && let (Some(png), Some(HistoryKey::Image(fingerprint))) =
                         (png, current_key.as_ref())
                 {
-                    self.copy_history.record(CopyHistoryEntry::Image {
+                    self.record_copy_history(CopyHistoryEntry::Image {
                         png: Arc::new(png),
                         fingerprint: *fingerprint,
                     });
                 }
-                if let PinCreateOutcome::AlreadyExists(_) = outcome {
+                if source == PinRequestSource::HistoryChoice {
+                    match outcome {
+                        PinCreateOutcome::Created(_) => {
+                            self.hide_history_panel();
+                            self.set_status("已贴出复制历史内容。");
+                            log::info!("copy history choice pinned as a new image pin");
+                        }
+                        PinCreateOutcome::AlreadyExists(_) => {
+                            self.report_history_choice_notice("该图片已在贴图中。");
+                        }
+                    }
+                } else if let PinCreateOutcome::AlreadyExists(_) = outcome {
                     let mut next_tried = state.tried;
                     if source == PinRequestSource::Clipboard
                         && let Some(key) = current_key.clone()
@@ -6883,15 +8267,31 @@ impl App {
                 let outcome = match self.create_pin_from_clipboard(image, Some(Arc::clone(&text))) {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        self.pin_operation_failed(&format!("无法创建贴图：{error}"));
+                        let message = format!("无法创建贴图：{error}");
+                        if source == PinRequestSource::HistoryChoice {
+                            self.report_history_choice_failure(&message);
+                        } else {
+                            self.pin_operation_failed(&message);
+                        }
                         return;
                     }
                 };
                 let current_key = self.pin_content_key(outcome.pin_id());
                 if source == PinRequestSource::Clipboard {
-                    self.copy_history.record(CopyHistoryEntry::Text(text));
+                    self.record_copy_history(CopyHistoryEntry::Text(text));
                 }
-                if let PinCreateOutcome::AlreadyExists(_) = outcome {
+                if source == PinRequestSource::HistoryChoice {
+                    match outcome {
+                        PinCreateOutcome::Created(_) => {
+                            self.hide_history_panel();
+                            self.set_status("已贴出复制历史内容。");
+                            log::info!("copy history choice pinned as a new text pin");
+                        }
+                        PinCreateOutcome::AlreadyExists(_) => {
+                            self.report_history_choice_notice("该文字已在贴图中。");
+                        }
+                    }
+                } else if let PinCreateOutcome::AlreadyExists(_) = outcome {
                     let mut next_tried = state.tried;
                     if source == PinRequestSource::Clipboard
                         && let Some(key) = current_key.clone()
@@ -7456,6 +8856,7 @@ impl App {
         if self.pins[index].text.is_some() {
             return;
         }
+        self.hide_history_panel();
         let source = Arc::clone(&self.pins[index].source);
         let pin_position = self.pins[index].position;
         let monitors = enumerate_monitors().unwrap_or_default();
@@ -7701,8 +9102,7 @@ impl App {
         if let Some(text) = text {
             match clipboard::publish_text(main_handle, sequence, &text) {
                 Ok(()) => {
-                    self.copy_history
-                        .record(CopyHistoryEntry::Text(Arc::clone(&text)));
+                    self.record_copy_history(CopyHistoryEntry::Text(Arc::clone(&text)));
                     self.set_status("已复制文字到剪贴板。");
                     log::info!("pin text copied to clipboard");
                 }
@@ -7789,7 +9189,7 @@ impl App {
                 return;
             }
         }
-        self.copy_history.record(CopyHistoryEntry::Image {
+        self.record_copy_history(CopyHistoryEntry::Image {
             png: Arc::new(payload.png),
             fingerprint: payload.fingerprint,
         });
@@ -7964,16 +9364,23 @@ fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                                 owner,
                                 state.capture_hotkey.to_string(),
                                 state.pin_hotkey.map(|binding| binding.to_string()),
+                                state.history_hotkey.map(|binding| binding.to_string()),
                             )
                         })
                 }
             };
-            let Some((owner, hotkey, pin_hotkey)) = prepared else {
+            let Some((owner, hotkey, pin_hotkey, history_hotkey)) = prepared else {
                 return;
             };
             let menu_result = {
                 let _modal = ModalScope::enter();
-                tray::show_menu(owner, anchor, &hotkey, pin_hotkey.as_deref())
+                tray::show_menu(
+                    owner,
+                    anchor,
+                    &hotkey,
+                    pin_hotkey.as_deref(),
+                    history_hotkey.as_deref(),
+                )
             };
             match menu_result {
                 Ok(Some(choice)) => {
@@ -8264,10 +9671,22 @@ fn pending_hotkey_conflict(
     candidate: HotkeyBinding,
     pending_capture: HotkeyBinding,
     pending_pin: Option<HotkeyBinding>,
+    pending_history: Option<HotkeyBinding>,
 ) -> bool {
     match target {
-        HotkeyField::Capture => pending_pin == Some(candidate),
-        HotkeyField::Pin => pending_capture == candidate,
+        HotkeyField::Capture => {
+            pending_pin == Some(candidate) || pending_history == Some(candidate)
+        }
+        HotkeyField::Pin => pending_capture == candidate || pending_history == Some(candidate),
+        HotkeyField::History => pending_capture == candidate || pending_pin == Some(candidate),
+    }
+}
+
+fn hotkey_action_label(index: usize) -> &'static str {
+    match index {
+        0 => "截图热键",
+        1 => "贴图热键",
+        _ => "历史热键",
     }
 }
 
@@ -8350,6 +9769,14 @@ fn update_draft_shape(
                 }
             }
         }
+    }
+}
+
+fn selection_endpoint(anchor: PointI, point: PointI, canvas: RectI, constrain: bool) -> PointI {
+    if constrain {
+        square_endpoint(anchor, point, canvas)
+    } else {
+        point
     }
 }
 
@@ -10119,6 +11546,115 @@ fn main_window_bounds() -> RectI {
     canvas_window_bounds(MAIN_CLIENT_WIDTH_DIP, MAIN_CLIENT_HEIGHT_DIP)
 }
 
+fn history_panel_bounds() -> RectI {
+    if let Ok(monitors) = enumerate_monitors() {
+        if let Some(primary) = monitors.into_iter().find(|monitor| monitor.is_primary) {
+            return primary.bounds;
+        }
+    }
+    RectI::from_xywh(0, 0, scale_dip(1280, 96), scale_dip(720, 96))
+}
+
+fn format_history_bytes(bytes: usize) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value < KIB {
+        format!("{bytes} B")
+    } else if value < MIB {
+        format!("{:.1} KB", value / KIB)
+    } else {
+        format!("{:.1} MB", value / MIB)
+    }
+}
+
+fn history_text_meta(text: &str) -> String {
+    let chars = text.chars().count();
+    let lines = if text.is_empty() {
+        1
+    } else {
+        text.lines().count().max(1)
+    };
+    format!("{chars} 字 · {lines} 行")
+}
+
+fn history_text_summary(text: &str, max_chars: usize) -> String {
+    let mut summary = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    let mut first_word = true;
+    'words: for word in text.split_whitespace() {
+        if !first_word {
+            if count + 2 > max_chars {
+                truncated = true;
+                break;
+            }
+            summary.push(' ');
+            count += 1;
+        }
+        first_word = false;
+        for character in word.chars() {
+            if count >= max_chars {
+                truncated = true;
+                break 'words;
+            }
+            summary.push(character);
+            count += 1;
+        }
+    }
+    if summary.is_empty() {
+        return if truncated {
+            "…".to_owned()
+        } else {
+            "（空白文字）".to_owned()
+        };
+    }
+    if truncated {
+        summary.push('…');
+    }
+    summary
+}
+
+fn history_preview_text(text: &str) -> String {
+    if text.chars().count() <= HISTORY_PREVIEW_TEXT_MAX_CHARS {
+        return text.to_owned();
+    }
+    let mut truncated: String = text.chars().take(HISTORY_PREVIEW_TEXT_MAX_CHARS).collect();
+    truncated.push('…');
+    truncated
+}
+
+fn history_next_selection(index: usize, remaining: usize) -> Option<usize> {
+    if remaining == 0 {
+        None
+    } else {
+        Some(index.min(remaining - 1))
+    }
+}
+
+fn history_preview_result_applies(
+    visible: bool,
+    selected: Option<&HistoryKey>,
+    preview_key: Option<&HistoryKey>,
+    key: &HistoryKey,
+) -> bool {
+    visible && selected == Some(key) && preview_key == Some(key)
+}
+
+fn history_thumbnail_result_applies(
+    visible: bool,
+    history: &CopyHistory,
+    key: &ImageFingerprint,
+) -> bool {
+    visible
+        && history.entries.iter().any(|entry| {
+            matches!(
+                entry,
+                CopyHistoryEntry::Image { fingerprint, .. } if fingerprint == key
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -11196,6 +12732,28 @@ mod tests {
     }
 
     #[test]
+    fn shift_constrains_selection_drag_to_a_square() {
+        let canvas = RectI::new(0, 0, 100, 80);
+
+        let square = selection_endpoint(PointI::new(10, 10), PointI::new(40, 25), canvas, true);
+        assert_eq!(square, PointI::new(40, 40));
+        assert_eq!(
+            RectI::from_inclusive_points(PointI::new(10, 10), square, canvas),
+            Some(RectI::new(10, 10, 41, 41))
+        );
+
+        let clamped = selection_endpoint(PointI::new(70, 10), PointI::new(90, 60), canvas, true);
+        assert_eq!(clamped, PointI::new(99, 39));
+        assert_eq!(
+            RectI::from_inclusive_points(PointI::new(70, 10), clamped, canvas),
+            Some(RectI::new(70, 10, 100, 40))
+        );
+
+        let free = selection_endpoint(PointI::new(10, 10), PointI::new(40, 25), canvas, false);
+        assert_eq!(free, PointI::new(40, 25));
+    }
+
+    #[test]
     fn shift_constrains_rectangles_and_ellipses_to_squares() {
         let style = annotation_style(AnnotationTool::Rectangle, DEFAULT_ANNOTATION_COLOR, 3, 96);
         let bounds = RectI::new(0, 0, 100, 80);
@@ -12193,6 +13751,136 @@ mod tests {
     }
 
     #[test]
+    fn copy_history_remove_updates_bytes_and_index_lookup() {
+        let mut history = CopyHistory::default();
+        history.record(history_image(1, 10));
+        history.record(history_text("hello"));
+        history.record(history_image(2, 20));
+        assert_eq!(history.len(), 3);
+        assert_eq!(history.get(1).map(CopyHistoryEntry::key), history.key_at(1));
+        let text_key = history.key_at(1).expect("text key");
+        assert_eq!(history.index_of(&text_key), Some(1));
+        let bytes_before = history.bytes;
+        let removed = history.remove(1).expect("removed entry");
+        assert!(matches!(removed, CopyHistoryEntry::Text(_)));
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.bytes, bytes_before - "hello".len());
+        assert_eq!(history.index_of(&text_key), None);
+        assert_eq!(
+            history.key_at(1),
+            Some(HistoryKey::Image(ImageFingerprint {
+                width: 2,
+                height: 2,
+                first: 1,
+                second: 0,
+            }))
+        );
+        assert!(history.remove(9).is_none());
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history.remove(0).map(|entry| entry.key()),
+            Some(HistoryKey::Image(ImageFingerprint {
+                width: 2,
+                height: 2,
+                first: 2,
+                second: 0,
+            }))
+        );
+        history.clear();
+        assert!(history.is_empty());
+        assert_eq!(history.len(), 0);
+        assert_eq!(history.bytes, 0);
+        assert_eq!(history.key_at(0), None);
+    }
+
+    #[test]
+    fn history_text_helpers_summarize_and_truncate() {
+        assert_eq!(format_history_bytes(512), "512 B");
+        assert_eq!(format_history_bytes(1536), "1.5 KB");
+        assert_eq!(format_history_bytes(2 * 1024 * 1024), "2.0 MB");
+        assert_eq!(history_text_meta(""), "0 字 · 1 行");
+        assert_eq!(history_text_meta("abc"), "3 字 · 1 行");
+        assert_eq!(history_text_meta("a\nb\nc"), "5 字 · 3 行");
+        assert_eq!(history_text_summary("  hello \n world ", 80), "hello world");
+        assert_eq!(history_text_summary(" \t\n ", 80), "（空白文字）");
+        assert_eq!(history_text_summary("abcdef", 4), "abcd…");
+        assert_eq!(history_text_summary("ab cd", 3), "ab…");
+        let long = "字".repeat(HISTORY_PREVIEW_TEXT_MAX_CHARS + 10);
+        let preview = history_preview_text(&long);
+        assert_eq!(preview.chars().count(), HISTORY_PREVIEW_TEXT_MAX_CHARS + 1);
+        assert!(preview.ends_with('…'));
+        let short = "短文字";
+        assert_eq!(history_preview_text(short), short);
+    }
+
+    #[test]
+    fn history_selection_and_stale_preview_results_are_bounded() {
+        assert_eq!(history_next_selection(2, 0), None);
+        assert_eq!(history_next_selection(0, 2), Some(0));
+        assert_eq!(history_next_selection(2, 2), Some(1));
+        assert_eq!(history_next_selection(9, 3), Some(2));
+
+        let selected = HistoryKey::Text("selected".to_owned());
+        let stale = HistoryKey::Text("stale".to_owned());
+        assert!(history_preview_result_applies(
+            true,
+            Some(&selected),
+            Some(&selected),
+            &selected
+        ));
+        assert!(!history_preview_result_applies(
+            false,
+            Some(&selected),
+            Some(&selected),
+            &selected
+        ));
+        assert!(!history_preview_result_applies(
+            true,
+            Some(&selected),
+            Some(&selected),
+            &stale
+        ));
+        assert!(!history_preview_result_applies(
+            true,
+            Some(&stale),
+            Some(&selected),
+            &selected
+        ));
+        assert!(!history_preview_result_applies(
+            true,
+            None,
+            Some(&selected),
+            &selected
+        ));
+    }
+
+    #[test]
+    fn stale_history_thumbnail_results_are_filtered() {
+        let key = ImageFingerprint {
+            width: 2,
+            height: 2,
+            first: 1,
+            second: 2,
+        };
+        let other = ImageFingerprint {
+            width: 2,
+            height: 2,
+            first: 3,
+            second: 4,
+        };
+        let mut history = CopyHistory::default();
+        history.record(CopyHistoryEntry::Image {
+            png: Arc::new(vec![1]),
+            fingerprint: key,
+        });
+        assert!(history_thumbnail_result_applies(true, &history, &key));
+        assert!(!history_thumbnail_result_applies(false, &history, &key));
+        assert!(!history_thumbnail_result_applies(true, &history, &other));
+        history.clear();
+        assert!(!history_thumbnail_result_applies(true, &history, &key));
+    }
+
+    #[test]
     fn pin_hotkey_pins_selection_while_editing_and_clipboard_when_idle() {
         assert_eq!(
             pin_hotkey_action(Phase::Idle, false),
@@ -12385,21 +14073,39 @@ mod tests {
     fn pending_hotkey_conflicts_allow_swapping_before_save() {
         let capture = HotkeyBinding::parse("Alt+D").expect("capture hotkey");
         let pin = HotkeyBinding::parse("Alt+P").expect("pin hotkey");
+        let history = HotkeyBinding::parse("Alt+H").expect("history hotkey");
         let mut pending_capture = capture;
         let mut pending_pin = Some(pin);
+        let mut pending_history = Some(history);
 
         assert!(pending_hotkey_conflict(
             HotkeyField::Capture,
             pin,
             pending_capture,
-            pending_pin
+            pending_pin,
+            pending_history
+        ));
+        assert!(pending_hotkey_conflict(
+            HotkeyField::Capture,
+            history,
+            pending_capture,
+            pending_pin,
+            pending_history
+        ));
+        assert!(pending_hotkey_conflict(
+            HotkeyField::Pin,
+            history,
+            pending_capture,
+            pending_pin,
+            pending_history
         ));
         pending_capture = pin;
         assert!(!pending_hotkey_conflict(
             HotkeyField::Pin,
             capture,
             pending_capture,
-            pending_pin
+            pending_pin,
+            pending_history
         ));
         pending_pin = Some(capture);
 
@@ -12409,29 +14115,54 @@ mod tests {
             HotkeyField::Capture,
             pending_capture,
             pending_capture,
-            pending_pin
+            pending_pin,
+            pending_history
         ));
         assert!(!pending_hotkey_conflict(
             HotkeyField::Pin,
             capture,
             pending_capture,
-            pending_pin
+            pending_pin,
+            pending_history
         ));
         assert!(pending_hotkey_conflict(
             HotkeyField::Pin,
             pin,
             pending_capture,
-            pending_pin
+            pending_pin,
+            pending_history
         ));
+
+        // Rotating all three hotkeys must be accepted in any order.
+        assert!(pending_hotkey_conflict(
+            HotkeyField::History,
+            capture,
+            pending_capture,
+            pending_pin,
+            pending_history
+        ));
+        pending_capture = history;
+        assert!(!pending_hotkey_conflict(
+            HotkeyField::History,
+            pin,
+            pending_capture,
+            pending_pin,
+            pending_history
+        ));
+        pending_history = Some(pin);
+        assert_eq!(pending_capture, history);
+        assert_eq!(pending_pin, Some(capture));
+        assert_eq!(pending_history, Some(pin));
     }
 
     #[test]
     #[ignore = "requires an interactive Windows desktop session"]
-    fn hotkey_swap_through_ui_controls_rebinds_both_actions() {
+    fn hotkey_swap_through_ui_controls_rebinds_all_actions() {
         let dir = test_dir("hotkey-swap-ui");
         let mut config = crate::AppConfig::default();
         config.hotkeys.capture = "Ctrl+Alt+Shift+F9".to_owned();
         config.hotkeys.pin_clipboard = Some("Ctrl+Alt+Shift+F10".to_owned());
+        config.hotkeys.history = Some("Ctrl+Alt+Shift+F11".to_owned());
         config.check_updates_on_start = false;
         let paths = crate::AppPaths {
             data_dir: dir.clone(),
@@ -12457,8 +14188,10 @@ mod tests {
         let dpi = handle.dpi();
         let old_capture = app.borrow().capture_hotkey;
         let old_pin = app.borrow().pin_hotkey.expect("initial pin hotkey");
+        let old_history = app.borrow().history_hotkey.expect("initial history hotkey");
         let old_capture_id = app.borrow().capture_hotkey_id.expect("capture registered");
         let old_pin_id = app.borrow().pin_hotkey_id.expect("pin registered");
+        let old_history_id = app.borrow().history_hotkey_id.expect("history registered");
 
         let click = |rect: RectI| {
             let x = rect.left + rect.width() / 2;
@@ -12512,16 +14245,30 @@ mod tests {
 
         click(layout.pin_hotkey);
         assert!(app.borrow().settings.as_ref().is_some_and(|s| s.recording));
+        press_hotkey(old_history);
+        {
+            let state = app.borrow();
+            let settings = state.settings.as_ref().expect("settings");
+            assert!(
+                !settings.recording,
+                "pin rotation candidate must be accepted"
+            );
+            assert_eq!(settings.pending_pin, Some(old_history));
+            assert!(settings.status.contains("相同"));
+        }
+
+        click(layout.history_hotkey);
+        assert!(app.borrow().settings.as_ref().is_some_and(|s| s.recording));
         press_hotkey(old_capture);
         {
             let state = app.borrow();
             let settings = state.settings.as_ref().expect("settings");
             assert!(
                 !settings.recording,
-                "second swap candidate must be accepted"
+                "history rotation candidate must be accepted"
             );
-            assert_eq!(settings.pending_capture, old_pin);
-            assert_eq!(settings.pending_pin, Some(old_capture));
+            assert_eq!(settings.pending_history, Some(old_capture));
+            assert!(!settings.status.contains("相同"));
         }
 
         click(layout.rect(HotkeyControl::Save));
@@ -12530,17 +14277,24 @@ mod tests {
             assert_eq!(state.active_tab, MainTab::Home);
             assert!(state.settings.is_none());
             assert_eq!(state.capture_hotkey, old_pin);
-            assert_eq!(state.pin_hotkey, Some(old_capture));
+            assert_eq!(state.pin_hotkey, Some(old_history));
+            assert_eq!(state.history_hotkey, Some(old_capture));
             assert_ne!(state.capture_hotkey_id, Some(old_capture_id));
             assert_ne!(state.pin_hotkey_id, Some(old_pin_id));
+            assert_ne!(state.history_hotkey_id, Some(old_history_id));
             assert!(state.capture_hotkey_id.is_some());
             assert!(state.pin_hotkey_id.is_some());
+            assert!(state.history_hotkey_id.is_some());
             assert!(state.main_status.contains("设置已保存"));
         }
         let loaded = crate::AppConfig::load(&dir.join("settings.json")).expect("load saved config");
         assert_eq!(loaded.config.hotkeys.capture, "Ctrl+Alt+Shift+F10");
         assert_eq!(
             loaded.config.hotkeys.pin_clipboard.as_deref(),
+            Some("Ctrl+Alt+Shift+F11")
+        );
+        assert_eq!(
+            loaded.config.hotkeys.history.as_deref(),
             Some("Ctrl+Alt+Shift+F9")
         );
         app.borrow_mut().shutdown();
