@@ -2745,38 +2745,63 @@ fn pending_hotkey_conflicts_allow_swapping_before_save() {
     let capture = HotkeyBinding::parse("Alt+D").expect("capture hotkey");
     let pin = HotkeyBinding::parse("Alt+P").expect("pin hotkey");
     let history = HotkeyBinding::parse("Alt+H").expect("history hotkey");
+    let pending = |capture: HotkeyBinding,
+                   pin: Option<HotkeyBinding>,
+                   history: Option<HotkeyBinding>,
+                   toggle_main: Option<HotkeyBinding>,
+                   close_pins: Option<HotkeyBinding>| {
+        [Some(capture), pin, history, toggle_main, close_pins]
+    };
     let mut pending_capture = capture;
     let mut pending_pin = Some(pin);
     let mut pending_history = Some(history);
+    let pending_toggle_main = None;
+    let pending_close_pins = None;
 
     assert!(pending_hotkey_conflict(
         HotkeyField::Capture,
         pin,
-        pending_capture,
-        pending_pin,
-        pending_history
+        pending(
+            pending_capture,
+            pending_pin,
+            pending_history,
+            pending_toggle_main,
+            pending_close_pins
+        )
     ));
     assert!(pending_hotkey_conflict(
         HotkeyField::Capture,
         history,
-        pending_capture,
-        pending_pin,
-        pending_history
+        pending(
+            pending_capture,
+            pending_pin,
+            pending_history,
+            pending_toggle_main,
+            pending_close_pins
+        )
     ));
     assert!(pending_hotkey_conflict(
         HotkeyField::Pin,
         history,
-        pending_capture,
-        pending_pin,
-        pending_history
+        pending(
+            pending_capture,
+            pending_pin,
+            pending_history,
+            pending_toggle_main,
+            pending_close_pins
+        )
     ));
     pending_capture = pin;
     assert!(!pending_hotkey_conflict(
         HotkeyField::Pin,
         capture,
-        pending_capture,
-        pending_pin,
-        pending_history
+        pending(
+            pending_capture,
+            pending_pin,
+            pending_history,
+            pending_toggle_main,
+            pending_close_pins
+        )
     ));
     pending_pin = Some(capture);
 
@@ -2785,42 +2810,97 @@ fn pending_hotkey_conflicts_allow_swapping_before_save() {
     assert!(!pending_hotkey_conflict(
         HotkeyField::Capture,
         pending_capture,
-        pending_capture,
-        pending_pin,
-        pending_history
+        pending(
+            pending_capture,
+            pending_pin,
+            pending_history,
+            pending_toggle_main,
+            pending_close_pins
+        )
     ));
     assert!(!pending_hotkey_conflict(
         HotkeyField::Pin,
         capture,
-        pending_capture,
-        pending_pin,
-        pending_history
+        pending(
+            pending_capture,
+            pending_pin,
+            pending_history,
+            pending_toggle_main,
+            pending_close_pins
+        )
     ));
     assert!(pending_hotkey_conflict(
         HotkeyField::Pin,
         pin,
-        pending_capture,
-        pending_pin,
-        pending_history
+        pending(
+            pending_capture,
+            pending_pin,
+            pending_history,
+            pending_toggle_main,
+            pending_close_pins
+        )
     ));
 
-    // Rotating all three hotkeys must be accepted in any order.
+    // Rotating all hotkeys must be accepted in any order.
     assert!(pending_hotkey_conflict(
         HotkeyField::History,
         capture,
-        pending_capture,
-        pending_pin,
-        pending_history
+        pending(
+            pending_capture,
+            pending_pin,
+            pending_history,
+            pending_toggle_main,
+            pending_close_pins
+        )
     ));
     pending_capture = history;
     assert!(!pending_hotkey_conflict(
         HotkeyField::History,
         pin,
-        pending_capture,
-        pending_pin,
-        pending_history
+        pending(
+            pending_capture,
+            pending_pin,
+            pending_history,
+            pending_toggle_main,
+            pending_close_pins
+        )
     ));
+    let toggle_main = HotkeyBinding::parse("Alt+W").expect("toggle-main hotkey");
+    let close_pins = HotkeyBinding::parse("Alt+X").expect("close-pins hotkey");
     pending_history = Some(pin);
+    assert!(pending_hotkey_conflict(
+        HotkeyField::ToggleMain,
+        pin,
+        pending(
+            pending_capture,
+            pending_pin,
+            pending_history,
+            Some(toggle_main),
+            Some(close_pins)
+        )
+    ));
+    assert!(pending_hotkey_conflict(
+        HotkeyField::ClosePins,
+        toggle_main,
+        pending(
+            pending_capture,
+            pending_pin,
+            pending_history,
+            Some(toggle_main),
+            Some(close_pins)
+        )
+    ));
+    assert!(!pending_hotkey_conflict(
+        HotkeyField::ClosePins,
+        close_pins,
+        pending(
+            pending_capture,
+            pending_pin,
+            pending_history,
+            Some(toggle_main),
+            Some(close_pins)
+        )
+    ));
     assert_eq!(pending_capture, history);
     assert_eq!(pending_pin, Some(capture));
     assert_eq!(pending_history, Some(pin));
@@ -2834,6 +2914,8 @@ fn hotkey_swap_through_ui_controls_rebinds_all_actions() {
     config.hotkeys.capture = "Ctrl+Alt+Shift+F9".to_owned();
     config.hotkeys.pin_clipboard = Some("Ctrl+Alt+Shift+F10".to_owned());
     config.hotkeys.history = Some("Ctrl+Alt+Shift+F11".to_owned());
+    config.hotkeys.toggle_main = Some("Ctrl+Alt+Shift+F12".to_owned());
+    config.hotkeys.close_pins = None;
     config.check_updates_on_start = false;
     let paths = crate::AppPaths {
         data_dir: dir.clone(),
@@ -2901,7 +2983,7 @@ fn hotkey_swap_through_ui_controls_rebinds_all_actions() {
 
     click(tab_bar_layout(size.width, dpi).hotkey);
     assert_eq!(app.borrow().active_tab, MainTab::Hotkey);
-    let layout = hotkey_layout(size.width, size.height, dpi);
+    let layout = hotkey_layout(size.width, size.height, dpi, false);
     click(layout.hotkey);
     assert!(app.borrow().settings.as_ref().is_some_and(|s| s.recording));
     press_hotkey(old_pin);

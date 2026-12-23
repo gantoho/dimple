@@ -1,6 +1,6 @@
 # ADR-0039：托盘菜单顺序与快捷键参考展示
 
-- **状态**：已接受
+- **状态**：已接受（快捷键页参考卡片坐标与无状态时布局已由 [ADR-0040](0040-compact-main-window-spacing.md) 修订：窗口改为 300 × 380 DIP，状态为空时参考卡片紧接热键卡片扩展可见行数；窗口高度、快捷键页坐标与“快捷键一览”子菜单首组全局热键数量已由 [ADR-0041](0041-more-configurable-global-hotkeys.md) 修订为五项全局热键与 300 × 456 DIP，固定快捷键分组与只读滚动规则不变）
 - **日期**：2026-12-23
 - **决策者**：项目所有者提出，编码代理实施
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[手动测试](../MANUAL_TESTING.md)、[ADR-0015](0015-strip-main-window-extra-content.md)、[ADR-0018](0018-main-window-dark-theme-and-dual-hotkey-layout.md)、[ADR-0034](0034-history-hotkey.md)

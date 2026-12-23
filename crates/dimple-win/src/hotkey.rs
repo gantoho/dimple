@@ -20,6 +20,12 @@ pub const DEFAULT_PIN_HOTKEY: &str = "Alt+P";
 /// Default copy-history panel hotkey; the binding itself remains optional.
 pub const DEFAULT_HISTORY_HOTKEY: &str = "Alt+H";
 
+/// Default main-window show/hide hotkey; the binding itself remains optional.
+pub const DEFAULT_TOGGLE_MAIN_HOTKEY: &str = "Alt+W";
+
+/// Default close-all-pins hotkey; the binding itself remains optional.
+pub const DEFAULT_CLOSE_PINS_HOTKEY: &str = "Alt+X";
+
 const MOD_ALT_CODE: u32 = MOD_ALT.0;
 const MOD_CONTROL_CODE: u32 = MOD_CONTROL.0;
 const MOD_SHIFT_CODE: u32 = MOD_SHIFT.0;

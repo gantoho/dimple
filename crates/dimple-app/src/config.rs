@@ -20,6 +20,10 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_PIN_CLIPBOARD_HOTKEY: &str = "Alt+P";
 /// Default copy-history panel hotkey; an empty (`null`) configuration disables it.
 pub const DEFAULT_HISTORY_HOTKEY: &str = "Alt+H";
+/// Default main-window show/hide hotkey; an empty (`null`) configuration disables it.
+pub const DEFAULT_TOGGLE_MAIN_HOTKEY: &str = "Alt+W";
+/// Default close-all-pins hotkey; an empty (`null`) configuration disables it.
+pub const DEFAULT_CLOSE_PINS_HOTKEY: &str = "Alt+X";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -87,6 +91,8 @@ pub struct HotkeyConfig {
     pub capture: String,
     pub pin_clipboard: Option<String>,
     pub history: Option<String>,
+    pub toggle_main: Option<String>,
+    pub close_pins: Option<String>,
 }
 
 impl Default for HotkeyConfig {
@@ -95,6 +101,8 @@ impl Default for HotkeyConfig {
             capture: DEFAULT_CAPTURE_HOTKEY.to_owned(),
             pin_clipboard: Some(DEFAULT_PIN_CLIPBOARD_HOTKEY.to_owned()),
             history: Some(DEFAULT_HISTORY_HOTKEY.to_owned()),
+            toggle_main: Some(DEFAULT_TOGGLE_MAIN_HOTKEY.to_owned()),
+            close_pins: Some(DEFAULT_CLOSE_PINS_HOTKEY.to_owned()),
         }
     }
 }
@@ -269,6 +277,8 @@ mod tests {
         assert_eq!(config.hotkeys.capture, "Alt+D");
         assert_eq!(config.hotkeys.pin_clipboard.as_deref(), Some("Alt+P"));
         assert_eq!(config.hotkeys.history.as_deref(), Some("Alt+H"));
+        assert_eq!(config.hotkeys.toggle_main.as_deref(), Some("Alt+W"));
+        assert_eq!(config.hotkeys.close_pins.as_deref(), Some("Alt+X"));
         assert!(!config.autostart);
         assert!(config.hide_ui_on_capture);
     }
@@ -282,6 +292,8 @@ mod tests {
         config.hotkeys.capture = "Ctrl+Alt+A".to_owned();
         config.hotkeys.pin_clipboard = None;
         config.hotkeys.history = Some("Ctrl+Alt+H".to_owned());
+        config.hotkeys.toggle_main = None;
+        config.hotkeys.close_pins = Some("Ctrl+Alt+X".to_owned());
         config.autostart = true;
         config.hide_ui_on_capture = false;
         config.save(&path).expect("save config");
@@ -345,6 +357,14 @@ mod tests {
         assert_eq!(
             loaded.config.hotkeys.history.as_deref(),
             Some(DEFAULT_HISTORY_HOTKEY)
+        );
+        assert_eq!(
+            loaded.config.hotkeys.toggle_main.as_deref(),
+            Some(DEFAULT_TOGGLE_MAIN_HOTKEY)
+        );
+        assert_eq!(
+            loaded.config.hotkeys.close_pins.as_deref(),
+            Some(DEFAULT_CLOSE_PINS_HOTKEY)
         );
 
         let _ = fs::remove_dir_all(dir);

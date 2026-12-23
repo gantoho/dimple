@@ -12,7 +12,7 @@ pub struct ShortcutGroup {
     pub items: &'static [ShortcutItem],
 }
 
-/// Fixed in-app shortcuts. The three configurable global hotkeys are supplied
+/// Fixed in-app shortcuts. The five configurable global hotkeys are supplied
 /// from live application state instead of being duplicated here.
 pub const FIXED_SHORTCUT_GROUPS: &[ShortcutGroup] = &[
     ShortcutGroup {
@@ -130,7 +130,7 @@ pub const FIXED_SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 keys: "Esc",
             },
             ShortcutItem {
-                action: "清空贴图/历史热键",
+                action: "清空可选热键",
                 keys: "Backspace / Delete",
             },
         ],

@@ -698,6 +698,22 @@ impl App {
         }
     }
 
+    pub(in crate::app) fn close_all_pins(&mut self) {
+        if self.exiting || self.phase != Phase::Idle || self.pins.is_empty() {
+            return;
+        }
+        if let Some(job) = self.pending_pin_clipboard_job.take() {
+            job.cancel();
+        }
+        self.pending_pin_clipboard = None;
+        let ids: Vec<u64> = self.pins.iter().map(|pin| pin.id).collect();
+        for pin_id in &ids {
+            self.close_pin(*pin_id);
+        }
+        self.set_status("已关闭全部贴图。");
+        log::info!("closed all pins ({})", ids.len());
+    }
+
     pub(in crate::app) fn on_pin_event(&mut self, pin_id: u64, event: WindowEvent) {
         if self.exiting {
             return;

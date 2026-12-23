@@ -183,6 +183,10 @@ struct App {
     pin_hotkey_id: Option<i32>,
     history_hotkey: Option<HotkeyBinding>,
     history_hotkey_id: Option<i32>,
+    toggle_main_hotkey: Option<HotkeyBinding>,
+    toggle_main_hotkey_id: Option<i32>,
+    close_pins_hotkey: Option<HotkeyBinding>,
+    close_pins_hotkey_id: Option<i32>,
     phase: Phase,
     /// Pin being edited by the current capture-style editor session. The pin
     /// window stays hidden until this session commits or is cancelled.
@@ -274,6 +278,10 @@ impl App {
             pin_hotkey_id: None,
             history_hotkey: None,
             history_hotkey_id: None,
+            toggle_main_hotkey: None,
+            toggle_main_hotkey_id: None,
+            close_pins_hotkey: None,
+            close_pins_hotkey_id: None,
             phase: Phase::Idle,
             editing_pin_id: None,
             restore_main: false,

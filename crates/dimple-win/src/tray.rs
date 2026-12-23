@@ -159,13 +159,22 @@ fn hotkey_suffix(hotkey: Option<&str>) -> Option<&str> {
     hotkey.filter(|text| !text.is_empty())
 }
 
-fn menu_entries(
-    capture_hotkey: &str,
-    pin_hotkey: Option<&str>,
-    history_hotkey: Option<&str>,
-) -> Vec<MenuEntry> {
-    let pin = hotkey_suffix(pin_hotkey);
-    let history = hotkey_suffix(history_hotkey);
+/// Live global hotkey labels shown in the tray menu and its reference submenu.
+#[derive(Clone, Copy, Debug)]
+pub struct TrayHotkeys<'a> {
+    pub capture: &'a str,
+    pub pin: Option<&'a str>,
+    pub history: Option<&'a str>,
+    pub toggle_main: Option<&'a str>,
+    pub close_pins: Option<&'a str>,
+}
+
+fn menu_entries(hotkeys: &TrayHotkeys<'_>) -> Vec<MenuEntry> {
+    let capture_hotkey = hotkeys.capture;
+    let pin = hotkey_suffix(hotkeys.pin);
+    let history = hotkey_suffix(hotkeys.history);
+    let toggle_main = hotkey_suffix(hotkeys.toggle_main).unwrap_or("未设置");
+    let close_pins = hotkey_suffix(hotkeys.close_pins).unwrap_or("未设置");
     let pin_label = match pin {
         Some(hotkey) => format!("将剪贴板内容贴图\t{hotkey}"),
         None => "将剪贴板内容贴图".to_owned(),
@@ -186,6 +195,12 @@ fn menu_entries(
         },
         MenuEntry::Info {
             label: format!("复制历史\t{}", history.unwrap_or("未设置")),
+        },
+        MenuEntry::Info {
+            label: format!("显示/隐藏主窗口\t{toggle_main}"),
+        },
+        MenuEntry::Info {
+            label: format!("关闭全部贴图\t{close_pins}"),
         },
     ];
     for group in shortcuts::FIXED_SHORTCUT_GROUPS {
@@ -313,13 +328,11 @@ fn append_menu_entries(menu: HMENU, entries: &[MenuEntry]) -> Result<(), WinErro
 pub fn show_menu(
     owner: WindowHandle,
     anchor: Option<(i32, i32)>,
-    capture_hotkey: &str,
-    pin_hotkey: Option<&str>,
-    history_hotkey: Option<&str>,
+    hotkeys: &TrayHotkeys<'_>,
 ) -> Result<Option<TrayMenuChoice>, WinError> {
     // SAFETY: The popup menu is created and destroyed by this function.
     let menu: HMENU = unsafe { CreatePopupMenu() }.context("CreatePopupMenu")?;
-    let entries = menu_entries(capture_hotkey, pin_hotkey, history_hotkey);
+    let entries = menu_entries(hotkeys);
     let result = (|| -> Result<Option<TrayMenuChoice>, WinError> {
         append_menu_entries(menu, &entries)?;
 
@@ -601,7 +614,14 @@ mod tests {
 
     #[test]
     fn menu_orders_show_window_first_and_lists_every_shortcut() {
-        let entries = menu_entries("Alt+D", Some("Alt+P"), None);
+        let hotkeys = TrayHotkeys {
+            capture: "Alt+D",
+            pin: Some("Alt+P"),
+            history: None,
+            toggle_main: Some("Alt+W"),
+            close_pins: None,
+        };
+        let entries = menu_entries(&hotkeys);
         assert_eq!(
             entries,
             vec![
@@ -628,7 +648,7 @@ mod tests {
                 MenuEntry::Separator,
                 MenuEntry::Submenu {
                     label: "快捷键一览".to_owned(),
-                    children: shortcut_info_entries("Alt+D", Some("Alt+P"), None),
+                    children: shortcut_info_entries(&hotkeys),
                 },
                 MenuEntry::Separator,
                 MenuEntry::Command {
@@ -647,16 +667,33 @@ mod tests {
         );
         assert_eq!(
             children.len(),
-            4 + shortcuts::FIXED_SHORTCUT_GROUPS
+            6 + shortcuts::FIXED_SHORTCUT_GROUPS
                 .iter()
                 .map(|group| 1 + group.items.len())
                 .sum::<usize>()
         );
         assert_eq!(
-            children.first(),
-            Some(&MenuEntry::Info {
-                label: "全局热键".to_owned(),
-            })
+            &children[..6],
+            &[
+                MenuEntry::Info {
+                    label: "全局热键".to_owned(),
+                },
+                MenuEntry::Info {
+                    label: "开始截图\tAlt+D".to_owned(),
+                },
+                MenuEntry::Info {
+                    label: "将剪贴板内容贴图\tAlt+P".to_owned(),
+                },
+                MenuEntry::Info {
+                    label: "复制历史\t未设置".to_owned(),
+                },
+                MenuEntry::Info {
+                    label: "显示/隐藏主窗口\tAlt+W".to_owned(),
+                },
+                MenuEntry::Info {
+                    label: "关闭全部贴图\t未设置".to_owned(),
+                },
+            ]
         );
         assert_eq!(
             children.last(),
@@ -693,23 +730,28 @@ mod tests {
         }
     }
 
-    fn shortcut_info_entries(
-        capture_hotkey: &str,
-        pin_hotkey: Option<&str>,
-        history_hotkey: Option<&str>,
-    ) -> Vec<MenuEntry> {
+    fn shortcut_info_entries(hotkeys: &TrayHotkeys<'_>) -> Vec<MenuEntry> {
         let mut entries = vec![
             MenuEntry::Info {
                 label: "全局热键".to_owned(),
             },
             MenuEntry::Info {
-                label: format!("开始截图\t{capture_hotkey}"),
+                label: format!("开始截图\t{}", hotkeys.capture),
             },
             MenuEntry::Info {
-                label: format!("将剪贴板内容贴图\t{}", pin_hotkey.unwrap_or("未设置")),
+                label: format!("将剪贴板内容贴图\t{}", hotkeys.pin.unwrap_or("未设置")),
             },
             MenuEntry::Info {
-                label: format!("复制历史\t{}", history_hotkey.unwrap_or("未设置")),
+                label: format!("复制历史\t{}", hotkeys.history.unwrap_or("未设置")),
+            },
+            MenuEntry::Info {
+                label: format!(
+                    "显示/隐藏主窗口\t{}",
+                    hotkeys.toggle_main.unwrap_or("未设置")
+                ),
+            },
+            MenuEntry::Info {
+                label: format!("关闭全部贴图\t{}", hotkeys.close_pins.unwrap_or("未设置")),
             },
         ];
         for group in shortcuts::FIXED_SHORTCUT_GROUPS {

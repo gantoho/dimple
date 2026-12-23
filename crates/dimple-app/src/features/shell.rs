@@ -19,7 +19,7 @@ use dimple_win::hotkey::HotkeyBinding;
 use dimple_win::monitor::enumerate_monitors;
 use dimple_win::os::{local_file_timestamp, random_u64};
 use dimple_win::paths::pictures_dir;
-use dimple_win::tray::{TrayEvent, TrayIcon, TrayMenuChoice};
+use dimple_win::tray::{TrayEvent, TrayHotkeys, TrayIcon, TrayMenuChoice};
 use dimple_win::window::{
     KeyModifiers, ModalScope, Window, WindowConfig, WindowEvent, WindowEventKind, WindowKind,
     offscreen_helper_bounds, outer_size_for_client, request_quit,
@@ -52,6 +52,14 @@ pub(in crate::app) const HOTKEY_PIN_ALT: i32 = 4;
 pub(in crate::app) const HOTKEY_HISTORY: i32 = 5;
 
 pub(in crate::app) const HOTKEY_HISTORY_ALT: i32 = 6;
+
+pub(in crate::app) const HOTKEY_TOGGLE_MAIN: i32 = 7;
+
+pub(in crate::app) const HOTKEY_TOGGLE_MAIN_ALT: i32 = 9;
+
+pub(in crate::app) const HOTKEY_CLOSE_PINS: i32 = 8;
+
+pub(in crate::app) const HOTKEY_CLOSE_PINS_ALT: i32 = 10;
 
 impl App {
     pub(in crate::app) fn create_ui(&mut self, show_main: bool) -> Result<(), StartupError> {
@@ -116,6 +124,50 @@ impl App {
         if history_config_error.is_some() {
             self.context.config.hotkeys.history = history_text.clone();
         }
+        let configured_toggle_main = self.context.config.hotkeys.toggle_main.clone();
+        let default_toggle_main = HotkeyBinding::parse(hotkey::DEFAULT_TOGGLE_MAIN_HOTKEY).ok();
+        let (toggle_main_hotkey, toggle_main_config_error) = match configured_toggle_main
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("") => (None, None),
+            Some(text) => match HotkeyBinding::parse(text) {
+                Ok(binding) => (Some(binding), None),
+                Err(error) => {
+                    log::warn!(
+                        "invalid configured toggle-main hotkey; falling back to {default_toggle_main:?}: {error}"
+                    );
+                    (default_toggle_main, Some(error))
+                }
+            },
+        };
+        self.toggle_main_hotkey = toggle_main_hotkey;
+        let toggle_main_text = toggle_main_hotkey.map(|binding| binding.to_string());
+        if toggle_main_config_error.is_some() {
+            self.context.config.hotkeys.toggle_main = toggle_main_text.clone();
+        }
+        let configured_close_pins = self.context.config.hotkeys.close_pins.clone();
+        let default_close_pins = HotkeyBinding::parse(hotkey::DEFAULT_CLOSE_PINS_HOTKEY).ok();
+        let (close_pins_hotkey, close_pins_config_error) = match configured_close_pins
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("") => (None, None),
+            Some(text) => match HotkeyBinding::parse(text) {
+                Ok(binding) => (Some(binding), None),
+                Err(error) => {
+                    log::warn!(
+                        "invalid configured close-pins hotkey; falling back to {default_close_pins:?}: {error}"
+                    );
+                    (default_close_pins, Some(error))
+                }
+            },
+        };
+        self.close_pins_hotkey = close_pins_hotkey;
+        let close_pins_text = close_pins_hotkey.map(|binding| binding.to_string());
+        if close_pins_config_error.is_some() {
+            self.context.config.hotkeys.close_pins = close_pins_text.clone();
+        }
 
         let bounds = main_window_bounds();
         let weak = self.this.clone();
@@ -166,6 +218,16 @@ impl App {
             let fallback = history_text.as_deref().unwrap_or("未设置");
             setup_errors.push(format!("配置中的历史热键无效，已回退到{fallback}：{error}"));
         }
+        if let Some(error) = toggle_main_config_error {
+            let fallback = toggle_main_text.as_deref().unwrap_or("未设置");
+            setup_errors.push(format!("配置中的窗口热键无效，已回退到{fallback}：{error}"));
+        }
+        if let Some(error) = close_pins_config_error {
+            let fallback = close_pins_text.as_deref().unwrap_or("未设置");
+            setup_errors.push(format!(
+                "配置中的关闭贴图热键无效，已回退到{fallback}：{error}"
+            ));
+        }
         match capture_hotkey.register(handle, HOTKEY_CAPTURE) {
             Ok(()) => {
                 self.capture_hotkey_id = Some(HOTKEY_CAPTURE);
@@ -197,6 +259,30 @@ impl App {
                 Err(error) => {
                     log::warn!("failed to register history hotkey {binding}: {error}");
                     setup_errors.push(format!("历史热键 {binding} 注册失败：{error}"));
+                }
+            }
+        }
+        if let Some(binding) = toggle_main_hotkey {
+            match binding.register(handle, HOTKEY_TOGGLE_MAIN) {
+                Ok(()) => {
+                    self.toggle_main_hotkey_id = Some(HOTKEY_TOGGLE_MAIN);
+                    log::info!("registered toggle-main hotkey {binding}");
+                }
+                Err(error) => {
+                    log::warn!("failed to register toggle-main hotkey {binding}: {error}");
+                    setup_errors.push(format!("窗口热键 {binding} 注册失败：{error}"));
+                }
+            }
+        }
+        if let Some(binding) = close_pins_hotkey {
+            match binding.register(handle, HOTKEY_CLOSE_PINS) {
+                Ok(()) => {
+                    self.close_pins_hotkey_id = Some(HOTKEY_CLOSE_PINS);
+                    log::info!("registered close-pins hotkey {binding}");
+                }
+                Err(error) => {
+                    log::warn!("failed to register close-pins hotkey {binding}: {error}");
+                    setup_errors.push(format!("关闭贴图热键 {binding} 注册失败：{error}"));
                 }
             }
         }
@@ -323,6 +409,10 @@ impl App {
                     self.on_pin_hotkey();
                 } else if Some(id) == self.history_hotkey_id {
                     self.open_history_panel();
+                } else if Some(id) == self.toggle_main_hotkey_id {
+                    self.toggle_main_window();
+                } else if Some(id) == self.close_pins_hotkey_id {
+                    self.close_all_pins();
                 }
                 return;
             }
@@ -403,17 +493,27 @@ impl App {
             }
             WindowEventKind::MouseWheel { delta, .. } => {
                 if self.active_tab == MainTab::Hotkey {
+                    let status_visible = self
+                        .settings
+                        .as_ref()
+                        .is_some_and(|settings| !settings.status.is_empty());
                     let layout = self
                         .main_handle
                         .and_then(|handle| {
                             let size = handle.client_size().ok()?;
-                            Some(hotkey_layout(size.width, size.height, handle.dpi()))
+                            Some(hotkey_layout(
+                                size.width,
+                                size.height,
+                                handle.dpi(),
+                                status_visible,
+                            ))
                         })
                         .unwrap_or_else(|| {
                             hotkey_layout(
                                 MAIN_CLIENT_WIDTH_DIP as u32,
                                 MAIN_CLIENT_HEIGHT_DIP as u32,
                                 96,
+                                status_visible,
                             )
                         });
                     let mut changed = false;
@@ -622,8 +722,8 @@ impl App {
                 .hit_test(point)
                 .map(MainControl::Home),
             MainTab::Hotkey => {
-                self.settings.as_ref()?;
-                hotkey_layout(size.width, size.height, dpi)
+                let settings = self.settings.as_ref()?;
+                hotkey_layout(size.width, size.height, dpi, !settings.status.is_empty())
                     .hit_test(point)
                     .map(MainControl::Hotkey)
             }
@@ -739,6 +839,56 @@ impl App {
                             .unwrap_or_else(|| "未设置".to_owned()),
                     )
                 };
+                let toggle_main_recording = settings.recording
+                    && settings.recording_target == Some(HotkeyField::ToggleMain);
+                let toggle_main_modified = !toggle_main_recording
+                    && settings.pending_toggle_main != self.toggle_main_hotkey;
+                let (toggle_main_caption, toggle_main_value) = if toggle_main_recording {
+                    (
+                        "正在录制".to_owned(),
+                        "请按下快捷键，Backspace/Delete 清空。".to_owned(),
+                    )
+                } else if toggle_main_modified {
+                    (
+                        "待保存的新热键".to_owned(),
+                        settings
+                            .pending_toggle_main
+                            .map(|binding| binding.to_string())
+                            .unwrap_or_else(|| "未设置".to_owned()),
+                    )
+                } else {
+                    (
+                        "当前热键".to_owned(),
+                        self.toggle_main_hotkey
+                            .map(|binding| binding.to_string())
+                            .unwrap_or_else(|| "未设置".to_owned()),
+                    )
+                };
+                let close_pins_recording =
+                    settings.recording && settings.recording_target == Some(HotkeyField::ClosePins);
+                let close_pins_modified =
+                    !close_pins_recording && settings.pending_close_pins != self.close_pins_hotkey;
+                let (close_pins_caption, close_pins_value) = if close_pins_recording {
+                    (
+                        "正在录制".to_owned(),
+                        "请按下快捷键，Backspace/Delete 清空。".to_owned(),
+                    )
+                } else if close_pins_modified {
+                    (
+                        "待保存的新热键".to_owned(),
+                        settings
+                            .pending_close_pins
+                            .map(|binding| binding.to_string())
+                            .unwrap_or_else(|| "未设置".to_owned()),
+                    )
+                } else {
+                    (
+                        "当前热键".to_owned(),
+                        self.close_pins_hotkey
+                            .map(|binding| binding.to_string())
+                            .unwrap_or_else(|| "未设置".to_owned()),
+                    )
+                };
                 let surface = HotkeyWindowSurface {
                     width: size.width,
                     height: size.height,
@@ -757,6 +907,14 @@ impl App {
                     history_value: &history_value,
                     history_recording,
                     history_modified,
+                    toggle_main_caption: &toggle_main_caption,
+                    toggle_main_value: &toggle_main_value,
+                    toggle_main_recording,
+                    toggle_main_modified,
+                    close_pins_caption: &close_pins_caption,
+                    close_pins_value: &close_pins_value,
+                    close_pins_recording,
+                    close_pins_modified,
                     status: &settings.status,
                     status_tone: settings.status_tone,
                     hovered: hotkey_control_of(self.main_hovered),
@@ -1111,6 +1269,8 @@ impl App {
             self.capture_hotkey_id = None;
             self.pin_hotkey_id = None;
             self.history_hotkey_id = None;
+            self.toggle_main_hotkey_id = None;
+            self.close_pins_hotkey_id = None;
             return;
         };
         if let Some(id) = self.capture_hotkey_id.take() {
@@ -1134,6 +1294,20 @@ impl App {
                 }
             }
         }
+        if let Some(id) = self.toggle_main_hotkey_id.take() {
+            if let Err(error) = hotkey::unregister(handle, id) {
+                if log_errors {
+                    log::warn!("failed to unregister toggle-main hotkey: {error}");
+                }
+            }
+        }
+        if let Some(id) = self.close_pins_hotkey_id.take() {
+            if let Err(error) = hotkey::unregister(handle, id) {
+                if log_errors {
+                    log::warn!("failed to unregister close-pins hotkey: {error}");
+                }
+            }
+        }
     }
 
     pub(in crate::app) fn notify_tray(&self, title: &str, message: &str) {
@@ -1152,6 +1326,17 @@ impl App {
 
     pub(in crate::app) fn show_primary_window(&mut self) {
         self.show_main();
+    }
+
+    pub(in crate::app) fn toggle_main_window(&mut self) {
+        if self.phase != Phase::Idle || self.exiting {
+            return;
+        }
+        if self.main_visible {
+            self.invoke_window_action(WindowAction::HideToTray);
+        } else {
+            self.show_primary_window();
+        }
     }
 
     pub(in crate::app) fn apply_startup_command(&mut self, command: StartupCommand) {
@@ -1218,22 +1403,33 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                                 state.capture_hotkey.to_string(),
                                 state.pin_hotkey.map(|binding| binding.to_string()),
                                 state.history_hotkey.map(|binding| binding.to_string()),
+                                state.toggle_main_hotkey.map(|binding| binding.to_string()),
+                                state.close_pins_hotkey.map(|binding| binding.to_string()),
                             )
                         })
                 }
             };
-            let Some((owner, hotkey, pin_hotkey, history_hotkey)) = prepared else {
+            let Some((
+                owner,
+                capture_hotkey,
+                pin_hotkey,
+                history_hotkey,
+                toggle_main_hotkey,
+                close_pins_hotkey,
+            )) = prepared
+            else {
                 return;
             };
             let menu_result = {
                 let _modal = ModalScope::enter();
-                tray::show_menu(
-                    owner,
-                    anchor,
-                    &hotkey,
-                    pin_hotkey.as_deref(),
-                    history_hotkey.as_deref(),
-                )
+                let hotkeys = TrayHotkeys {
+                    capture: &capture_hotkey,
+                    pin: pin_hotkey.as_deref(),
+                    history: history_hotkey.as_deref(),
+                    toggle_main: toggle_main_hotkey.as_deref(),
+                    close_pins: close_pins_hotkey.as_deref(),
+                };
+                tray::show_menu(owner, anchor, &hotkeys)
             };
             match menu_result {
                 Ok(Some(choice)) => {

@@ -37,10 +37,10 @@ const SS: i32 = 4;
 /// 460 DIP keeps the header actions clear of the tab strip (tabs end at 240,
 /// the right action group spans 170 + 24 margin) while staying narrow.
 pub const MAIN_CLIENT_WIDTH_DIP: i32 = 300;
-/// Tall enough for the settings page with the update card, the
-/// "disable notifications" row (ADR-0024) and the magnifier zoom row
-/// (ADR-0032); every page shares this size and Tab switches never resize it.
-pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 440;
+/// Shared height (ADR-0040, ADR-0041): fits the hotkey page with five hotkey
+/// rows, a visible status card (five shortcut rows) and the settings page with
+/// the update card and magnifier zoom row.
+pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 456;
 pub const SETTINGS_CLIENT_WIDTH_DIP: i32 = MAIN_CLIENT_WIDTH_DIP;
 pub const SETTINGS_CLIENT_HEIGHT_DIP: i32 = MAIN_CLIENT_HEIGHT_DIP;
 /// Fixed width of the history list card in the full-screen overlay (ADR-0035).
@@ -69,29 +69,35 @@ const HISTORY_CLOSE_WIDTH_DIP: i32 = 56;
 const HISTORY_ACTION_GAP_DIP: i32 = 8;
 const HISTORY_DELETE_WIDTH_DIP: i32 = 76;
 const HISTORY_PIN_WIDTH_DIP: i32 = 88;
-const CARD_TOP_DIP: i32 = 58;
-const CARD_PADDING_DIP: i32 = 20;
-const CARD_CONTROL_INSET_DIP: i32 = 16;
-const CARD_LABEL_GAP_DIP: i32 = 16;
+const CARD_TOP_DIP: i32 = 48;
+const CARD_PADDING_DIP: i32 = 14;
+const CARD_CONTROL_INSET_DIP: i32 = 12;
+const CARD_LABEL_GAP_DIP: i32 = 10;
 const STATUS_HEIGHT_DIP: i32 = 52;
-const SHORTCUT_CARD_TITLE_DIP: i32 = 18;
-const SHORTCUT_CARD_PADDING_DIP: i32 = 6;
+const SHORTCUT_CARD_TITLE_DIP: i32 = 16;
+const SHORTCUT_CARD_TITLE_GAP_DIP: i32 = 1;
+const SHORTCUT_CARD_PADDING_DIP: i32 = 5;
 const SHORTCUT_CARD_SIDE_PADDING_DIP: i32 = 12;
 const SHORTCUT_ROW_HEIGHT_DIP: i32 = 15;
 const SHORTCUT_WHEEL_ROWS_PER_NOTCH: i32 = 2;
 /// Page side margin (single source for every page).
-const CONTENT_MARGIN_DIP: i32 = 16;
+const CONTENT_MARGIN_DIP: i32 = 12;
 /// Vertical gap between stacked blocks (cards, status, header).
-const CARD_GAP_DIP: i32 = 8;
+const CARD_GAP_DIP: i32 = 6;
 /// Tab strip geometry inside the header.
-const HEADER_BAR_TOP_DIP: i32 = 12;
-const HEADER_BAR_WIDTH_DIP: i32 = 168;
-const HEADER_BAR_HEIGHT_DIP: i32 = 30;
+const HEADER_BAR_TOP_DIP: i32 = 8;
+const HEADER_BAR_WIDTH_DIP: i32 = 156;
+const HEADER_BAR_HEIGHT_DIP: i32 = 28;
 /// Icon window-action buttons (compact enough to coexist with the tabs).
-const ACTION_ICON_DIP: i32 = 28;
-const ACTION_GAP_DIP: i32 = 6;
+const ACTION_ICON_DIP: i32 = 26;
+const ACTION_GAP_DIP: i32 = 4;
+/// Shared footer button geometry.
+const FOOTER_BUTTON_HEIGHT_DIP: i32 = 30;
+const FOOTER_CANCEL_WIDTH_DIP: i32 = 72;
+const FOOTER_SAVE_WIDTH_DIP: i32 = 88;
+const FOOTER_BUTTON_GAP_DIP: i32 = 6;
 /// Distance from the window bottom to the footer buttons.
-const FOOTER_BOTTOM_DIP: i32 = 12;
+const FOOTER_BOTTOM_DIP: i32 = 10;
 
 const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
     COLORREF((red as u32) | ((green as u32) << 8) | ((blue as u32) << 16))
@@ -403,15 +409,19 @@ pub enum HotkeyControl {
     Hotkey,
     PinHotkey,
     HistoryHotkey,
+    ToggleMainHotkey,
+    ClosePinsHotkey,
     Cancel,
     Save,
 }
 
 impl HotkeyControl {
-    pub const TAB_ORDER: [HotkeyControl; 5] = [
+    pub const TAB_ORDER: [HotkeyControl; 7] = [
         HotkeyControl::Hotkey,
         HotkeyControl::PinHotkey,
         HotkeyControl::HistoryHotkey,
+        HotkeyControl::ToggleMainHotkey,
+        HotkeyControl::ClosePinsHotkey,
         HotkeyControl::Cancel,
         HotkeyControl::Save,
     ];
@@ -439,6 +449,10 @@ pub struct HotkeyLayout {
     pub pin_hotkey_title: RectI,
     pub history_hotkey: RectI,
     pub history_hotkey_title: RectI,
+    pub toggle_main_hotkey: RectI,
+    pub toggle_main_hotkey_title: RectI,
+    pub close_pins_hotkey: RectI,
+    pub close_pins_hotkey_title: RectI,
     pub cancel: RectI,
     pub save: RectI,
     hotkey_card: RectI,
@@ -454,6 +468,8 @@ impl HotkeyLayout {
             HotkeyControl::Hotkey => self.hotkey,
             HotkeyControl::PinHotkey => self.pin_hotkey,
             HotkeyControl::HistoryHotkey => self.history_hotkey,
+            HotkeyControl::ToggleMainHotkey => self.toggle_main_hotkey,
+            HotkeyControl::ClosePinsHotkey => self.close_pins_hotkey,
             HotkeyControl::Cancel => self.cancel,
             HotkeyControl::Save => self.save,
         }
@@ -511,6 +527,14 @@ pub struct HotkeyWindowSurface<'a> {
     pub history_value: &'a str,
     pub history_recording: bool,
     pub history_modified: bool,
+    pub toggle_main_caption: &'a str,
+    pub toggle_main_value: &'a str,
+    pub toggle_main_recording: bool,
+    pub toggle_main_modified: bool,
+    pub close_pins_caption: &'a str,
+    pub close_pins_value: &'a str,
+    pub close_pins_recording: bool,
+    pub close_pins_modified: bool,
     pub status: &'a str,
     pub status_tone: SettingsStatusTone,
     pub hovered: Option<HotkeyControl>,
@@ -768,7 +792,7 @@ const HOME_ORDER: [MainControl; 6] = [
     MainControl::Home(MainAction::StartCapture),
 ];
 
-const HOTKEY_ORDER: [MainControl; 10] = [
+const HOTKEY_ORDER: [MainControl; 12] = [
     MainControl::Tab(MainTab::Home),
     MainControl::Tab(MainTab::Hotkey),
     MainControl::Tab(MainTab::Settings),
@@ -777,6 +801,8 @@ const HOTKEY_ORDER: [MainControl; 10] = [
     MainControl::Hotkey(HotkeyControl::Hotkey),
     MainControl::Hotkey(HotkeyControl::PinHotkey),
     MainControl::Hotkey(HotkeyControl::HistoryHotkey),
+    MainControl::Hotkey(HotkeyControl::ToggleMainHotkey),
+    MainControl::Hotkey(HotkeyControl::ClosePinsHotkey),
     MainControl::Hotkey(HotkeyControl::Cancel),
     MainControl::Hotkey(HotkeyControl::Save),
 ];
@@ -862,7 +888,7 @@ fn header_rects(width: u32, dpi: u32) -> HeaderRects {
         (bar_left + bar_width).min(content_right),
         bar_top + bar_height,
     );
-    let padding = dip_px(4, dpi);
+    let padding = dip_px(3, dpi);
     let inner_left = bar.left + padding;
     let inner_right = (bar.right - padding).max(inner_left);
     let inner_top = bar.top + padding;
@@ -930,10 +956,10 @@ pub fn main_layout(width: u32, _height: u32, dpi: u32) -> MainLayout {
     let left = margin;
     let right = (width_i - margin).max(left);
     let hero_top = dip_px(CARD_TOP_DIP, dpi);
-    let hero = RectI::new(left, hero_top, right, hero_top + dip_px(54, dpi));
+    let hero = RectI::new(left, hero_top, right, hero_top + dip_px(48, dpi));
     let title_left = hero.left + dip_px(CARD_PADDING_DIP, dpi);
-    let start_width = dip_px(120, dpi);
-    let start_height = dip_px(34, dpi);
+    let start_width = dip_px(112, dpi);
+    let start_height = dip_px(30, dpi);
     let start_right = (hero.right - dip_px(CARD_CONTROL_INSET_DIP, dpi)).max(title_left);
     let start_left = (start_right - start_width).max(title_left);
     let hero_title = RectI::new(
@@ -951,7 +977,7 @@ pub fn main_layout(width: u32, _height: u32, dpi: u32) -> MainLayout {
     );
 
     let status_top = hero.bottom + dip_px(CARD_GAP_DIP, dpi);
-    let status = RectI::new(left, status_top, right, status_top + dip_px(26, dpi));
+    let status = RectI::new(left, status_top, right, status_top + dip_px(22, dpi));
 
     MainLayout {
         start,
@@ -962,10 +988,10 @@ pub fn main_layout(width: u32, _height: u32, dpi: u32) -> MainLayout {
 }
 
 fn footer_rects(right: i32, footer_top: i32, dpi: u32) -> (RectI, RectI) {
-    let button_height = dip_px(34, dpi);
-    let save_width = dip_px(96, dpi);
-    let cancel_width = dip_px(80, dpi);
-    let button_gap = dip_px(8, dpi);
+    let button_height = dip_px(FOOTER_BUTTON_HEIGHT_DIP, dpi);
+    let save_width = dip_px(FOOTER_SAVE_WIDTH_DIP, dpi);
+    let cancel_width = dip_px(FOOTER_CANCEL_WIDTH_DIP, dpi);
+    let button_gap = dip_px(FOOTER_BUTTON_GAP_DIP, dpi);
     let save = RectI::new(
         right - save_width,
         footer_top,
@@ -983,67 +1009,75 @@ fn footer_rects(right: i32, footer_top: i32, dpi: u32) -> (RectI, RectI) {
 
 fn footer_top(height: u32, dpi: u32) -> i32 {
     let height_i = i32::try_from(height).unwrap_or(0).max(0);
-    (height_i - dip_px(FOOTER_BOTTOM_DIP, dpi) - dip_px(34, dpi)).max(0)
+    (height_i - dip_px(FOOTER_BOTTOM_DIP, dpi) - dip_px(FOOTER_BUTTON_HEIGHT_DIP, dpi)).max(0)
 }
 
-pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
+pub fn hotkey_layout(width: u32, height: u32, dpi: u32, status_visible: bool) -> HotkeyLayout {
     let dpi = dpi.max(96);
     let width_i = i32::try_from(width).unwrap_or(0).max(0);
     let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
     let left = margin;
     let right = (width_i - margin).max(left);
     let card_top = dip_px(CARD_TOP_DIP, dpi);
-    let row_height = dip_px(44, dpi);
-    let row_padding = dip_px(4, dpi);
-    let row_gap = dip_px(4, dpi);
-    let card_height = row_padding * 2 + row_height * 3 + row_gap * 2;
+    let row_height = dip_px(36, dpi);
+    let row_padding = dip_px(3, dpi);
+    let row_gap = dip_px(2, dpi);
+    let row_count = 5;
+    let card_height = row_padding * 2 + row_height * row_count + row_gap * (row_count - 1);
     let hotkey_card = RectI::new(left, card_top, right, card_top + card_height);
-    let key_width = dip_px(200, dpi);
+    let key_width = dip_px(168, dpi);
     let key_right = (hotkey_card.right - dip_px(CARD_CONTROL_INSET_DIP, dpi)).max(left);
     let key_left = (key_right - key_width).max(left);
-    let first_top = hotkey_card.top + row_padding;
-    let second_top = first_top + row_height + row_gap;
-    let third_top = second_top + row_height + row_gap;
-    let hotkey = RectI::new(
-        key_left,
-        first_top,
-        key_left + key_width,
-        first_top + row_height,
-    );
-    let pin_hotkey = RectI::new(
-        key_left,
-        second_top,
-        key_left + key_width,
-        second_top + row_height,
-    );
-    let history_hotkey = RectI::new(
-        key_left,
-        third_top,
-        key_left + key_width,
-        third_top + row_height,
-    );
     let title_left = hotkey_card.left + dip_px(CARD_PADDING_DIP, dpi);
     let title_right = (key_left - dip_px(CARD_LABEL_GAP_DIP, dpi)).max(title_left);
-    let hotkey_title = RectI::new(title_left, first_top, title_right, first_top + row_height);
-    let pin_hotkey_title = RectI::new(title_left, second_top, title_right, second_top + row_height);
-    let history_hotkey_title =
-        RectI::new(title_left, third_top, title_right, third_top + row_height);
+    let mut keys = [RectI::new(key_left, 0, key_left, 0); 5];
+    let mut titles = [RectI::new(title_left, 0, title_left, 0); 5];
+    for (index, (key, title)) in keys.iter_mut().zip(titles.iter_mut()).enumerate() {
+        let top = hotkey_card.top + row_padding + index as i32 * (row_height + row_gap);
+        *key = RectI::new(key_left, top, key_left + key_width, top + row_height);
+        *title = RectI::new(title_left, top, title_right, top + row_height);
+    }
+    let [
+        hotkey,
+        pin_hotkey,
+        history_hotkey,
+        toggle_main_hotkey,
+        close_pins_hotkey,
+    ] = keys;
+    let [
+        hotkey_title,
+        pin_hotkey_title,
+        history_hotkey_title,
+        toggle_main_hotkey_title,
+        close_pins_hotkey_title,
+    ] = titles;
     let footer_top = footer_top(height, dpi);
     let status_top = hotkey_card.bottom + dip_px(CARD_GAP_DIP, dpi);
-    let status_card = RectI::new(
-        left,
-        status_top,
-        right,
-        status_top + dip_px(STATUS_HEIGHT_DIP, dpi),
-    );
-    let shortcuts_top = status_card.bottom + dip_px(CARD_GAP_DIP, dpi);
+    let status_card = if status_visible {
+        RectI::new(
+            left,
+            status_top,
+            right,
+            status_top + dip_px(STATUS_HEIGHT_DIP, dpi),
+        )
+    } else {
+        RectI::new(left, status_top, left, status_top)
+    };
+    let shortcuts_top = if status_visible {
+        status_card.bottom + dip_px(CARD_GAP_DIP, dpi)
+    } else {
+        status_top
+    };
     let shortcuts_bottom = (footer_top - dip_px(CARD_GAP_DIP, dpi)).max(shortcuts_top);
     let shortcuts_card = RectI::new(left, shortcuts_top, right, shortcuts_bottom);
     let shortcuts_padding = dip_px(SHORTCUT_CARD_SIDE_PADDING_DIP, dpi);
     let shortcuts_left = shortcuts_card.left + shortcuts_padding;
     let shortcuts_right = (shortcuts_card.right - shortcuts_padding).max(shortcuts_left);
     let shortcuts_viewport_top = (shortcuts_card.top
-        + dip_px(SHORTCUT_CARD_PADDING_DIP + SHORTCUT_CARD_TITLE_DIP + 2, dpi))
+        + dip_px(
+            SHORTCUT_CARD_PADDING_DIP + SHORTCUT_CARD_TITLE_DIP + SHORTCUT_CARD_TITLE_GAP_DIP,
+            dpi,
+        ))
     .min(shortcuts_card.bottom);
     let shortcuts_viewport_bottom = (shortcuts_card.bottom
         - dip_px(SHORTCUT_CARD_PADDING_DIP, dpi))
@@ -1063,6 +1097,10 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
         pin_hotkey_title,
         history_hotkey,
         history_hotkey_title,
+        toggle_main_hotkey,
+        toggle_main_hotkey_title,
+        close_pins_hotkey,
+        close_pins_hotkey_title,
         cancel,
         save,
         hotkey_card,
@@ -1080,11 +1118,11 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
     let left = margin;
     let right = (width_i - margin).max(left);
     let card_top = dip_px(CARD_TOP_DIP, dpi);
-    let options_card = RectI::new(left, card_top, right, card_top + dip_px(156, dpi));
+    let options_card = RectI::new(left, card_top, right, card_top + dip_px(136, dpi));
     let row_left = options_card.left + dip_px(6, dpi);
     let row_right = options_card.right - dip_px(6, dpi);
-    let row_height = dip_px(36, dpi);
-    let autostart_top = options_card.top + dip_px(6, dpi);
+    let row_height = dip_px(32, dpi);
+    let autostart_top = options_card.top + dip_px(4, dpi);
     let autostart = RectI::new(
         row_left,
         autostart_top,
@@ -1107,12 +1145,12 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
         row_right,
         loupe_zoom_top + row_height,
     );
-    let step_height = dip_px(28, dpi);
+    let step_height = dip_px(26, dpi);
     let step_top = loupe_zoom.top + (row_height - step_height).max(0) / 2;
-    let step_width = dip_px(30, dpi);
-    let step_value_width = dip_px(44, dpi);
-    let step_gap = dip_px(4, dpi);
-    let step_right = row_right - dip_px(8, dpi);
+    let step_width = dip_px(28, dpi);
+    let step_value_width = dip_px(40, dpi);
+    let step_gap = dip_px(3, dpi);
+    let step_right = row_right - dip_px(6, dpi);
     let loupe_zoom_increase = RectI::new(
         step_right - step_width,
         step_top,
@@ -1138,9 +1176,9 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
         left,
         update_card_top,
         right,
-        update_card_top + dip_px(84, dpi),
+        update_card_top + dip_px(72, dpi),
     );
-    let update_top = update_card.top + dip_px(6, dpi);
+    let update_top = update_card.top + dip_px(4, dpi);
     let update = RectI::new(row_left, update_top, row_right, update_top + row_height);
     let auto_update_top = update.bottom;
     let auto_update = RectI::new(
@@ -1158,12 +1196,15 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
         status_top + dip_px(STATUS_HEIGHT_DIP, dpi),
     );
     // The footer stays bottom-anchored but never rides over the status card
-    // in short windows, and never loses its 8 DIP edge margin: in windows
-    // tall enough for the page (>= ~400 DIP) both constraints hold at once.
+    // in short windows, and never loses its edge margin: in windows tall
+    // enough for the page both constraints hold at once.
     let height_i = i32::try_from(height).unwrap_or(0).max(0);
     let footer_top = footer_top(height, dpi)
         .max(status_card.bottom + dip_px(CARD_GAP_DIP, dpi))
-        .min((height_i - dip_px(8, dpi) - dip_px(34, dpi)).max(0));
+        .min(
+            (height_i - dip_px(FOOTER_BOTTOM_DIP, dpi) - dip_px(FOOTER_BUTTON_HEIGHT_DIP, dpi))
+                .max(0),
+        );
     let (cancel, save) = footer_rects(right, footer_top, dpi);
 
     SettingsLayout {
@@ -2170,7 +2211,7 @@ fn draw_loupe_zoom_row(
     if row.is_empty() {
         return Ok(());
     }
-    let label_left = ss(row.left) + (40.0 * unit).round() as i32;
+    let label_left = ss(row.left) + (34.0 * unit).round() as i32;
     let label_right = ss(layout.loupe_zoom_decrease.left) - (8.0 * unit).round() as i32;
     draw_text_ss(
         dc,
@@ -2370,8 +2411,8 @@ fn draw_option_row(
         draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
     }
     let dpi_scale = unit;
-    let checkbox_size = (20.0 * dpi_scale).round() as i32;
-    let checkbox_left = left + (10.0 * unit).round() as i32;
+    let checkbox_size = (18.0 * dpi_scale).round() as i32;
+    let checkbox_left = left + (8.0 * unit).round() as i32;
     let checkbox_top = top + ((bottom - top) - checkbox_size) / 2;
     // Draw the checkbox using exact supersampled coordinates to avoid rounding.
     let cb_left = checkbox_left;
@@ -2427,7 +2468,7 @@ fn draw_option_row(
         )?;
     }
 
-    let text_left = cb_right + (10.0 * unit).round() as i32;
+    let text_left = cb_right + (8.0 * unit).round() as i32;
     draw_text_ss(
         dc,
         title,
@@ -3097,11 +3138,16 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
     let dc = canvas.memory.hdc;
     let unit = dpi as f32 / 96.0 * SS as f32;
     let fonts = Fonts::new(unit)?;
-    let layout = hotkey_layout(surface.width, surface.height, dpi);
+    let layout = hotkey_layout(
+        surface.width,
+        surface.height,
+        dpi,
+        !surface.status.is_empty(),
+    );
 
     draw_window_header(dc, surface.width, dpi, unit, &fonts, &surface.header)?;
 
-    // Hotkey card with capture, pin and history rows
+    // Hotkey card with capture, pin, history, window and close-pins rows
     draw_card(
         dc,
         layout.hotkey_card,
@@ -3110,77 +3156,83 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
         col!(card_bg),
         col!(card_border),
     )?;
-    draw_text_px(
-        dc,
-        "截图热键",
-        layout.hotkey_title,
-        &fonts.heading,
-        col!(text_primary),
-        single_left_vcenter(),
-    )?;
-    let key_hovered = surface.hovered == Some(HotkeyControl::Hotkey);
-    let key_pressed = surface.pressed == Some(HotkeyControl::Hotkey) && key_hovered;
-    draw_hotkey_keycap(
-        dc,
-        layout.hotkey,
-        unit,
-        &fonts,
-        surface.hotkey_caption,
-        surface.hotkey_value,
-        surface.hotkey_recording,
-        surface.hotkey_modified,
-        key_hovered,
-        key_pressed,
-        surface.focused == Some(HotkeyControl::Hotkey),
-    )?;
-    draw_text_px(
-        dc,
-        "贴图热键",
-        layout.pin_hotkey_title,
-        &fonts.heading,
-        col!(text_primary),
-        single_left_vcenter(),
-    )?;
-    let pin_key_hovered = surface.hovered == Some(HotkeyControl::PinHotkey);
-    let pin_key_pressed = surface.pressed == Some(HotkeyControl::PinHotkey) && pin_key_hovered;
-    draw_hotkey_keycap(
-        dc,
-        layout.pin_hotkey,
-        unit,
-        &fonts,
-        surface.pin_caption,
-        surface.pin_value,
-        surface.pin_recording,
-        surface.pin_modified,
-        pin_key_hovered,
-        pin_key_pressed,
-        surface.focused == Some(HotkeyControl::PinHotkey),
-    )?;
-
-    draw_text_px(
-        dc,
-        "历史热键",
-        layout.history_hotkey_title,
-        &fonts.heading,
-        col!(text_primary),
-        single_left_vcenter(),
-    )?;
-    let history_key_hovered = surface.hovered == Some(HotkeyControl::HistoryHotkey);
-    let history_key_pressed =
-        surface.pressed == Some(HotkeyControl::HistoryHotkey) && history_key_hovered;
-    draw_hotkey_keycap(
-        dc,
-        layout.history_hotkey,
-        unit,
-        &fonts,
-        surface.history_caption,
-        surface.history_value,
-        surface.history_recording,
-        surface.history_modified,
-        history_key_hovered,
-        history_key_pressed,
-        surface.focused == Some(HotkeyControl::HistoryHotkey),
-    )?;
+    let hotkey_rows = [
+        (
+            "截图热键",
+            HotkeyControl::Hotkey,
+            layout.hotkey_title,
+            layout.hotkey,
+            surface.hotkey_caption,
+            surface.hotkey_value,
+            surface.hotkey_recording,
+            surface.hotkey_modified,
+        ),
+        (
+            "贴图热键",
+            HotkeyControl::PinHotkey,
+            layout.pin_hotkey_title,
+            layout.pin_hotkey,
+            surface.pin_caption,
+            surface.pin_value,
+            surface.pin_recording,
+            surface.pin_modified,
+        ),
+        (
+            "历史热键",
+            HotkeyControl::HistoryHotkey,
+            layout.history_hotkey_title,
+            layout.history_hotkey,
+            surface.history_caption,
+            surface.history_value,
+            surface.history_recording,
+            surface.history_modified,
+        ),
+        (
+            "窗口热键",
+            HotkeyControl::ToggleMainHotkey,
+            layout.toggle_main_hotkey_title,
+            layout.toggle_main_hotkey,
+            surface.toggle_main_caption,
+            surface.toggle_main_value,
+            surface.toggle_main_recording,
+            surface.toggle_main_modified,
+        ),
+        (
+            "关闭贴图",
+            HotkeyControl::ClosePinsHotkey,
+            layout.close_pins_hotkey_title,
+            layout.close_pins_hotkey,
+            surface.close_pins_caption,
+            surface.close_pins_value,
+            surface.close_pins_recording,
+            surface.close_pins_modified,
+        ),
+    ];
+    for (title, control, title_rect, key_rect, caption, value, recording, modified) in hotkey_rows {
+        draw_text_px(
+            dc,
+            title,
+            title_rect,
+            &fonts.heading,
+            col!(text_primary),
+            single_left_vcenter(),
+        )?;
+        let key_hovered = surface.hovered == Some(control);
+        let key_pressed = surface.pressed == Some(control) && key_hovered;
+        draw_hotkey_keycap(
+            dc,
+            key_rect,
+            unit,
+            &fonts,
+            caption,
+            value,
+            recording,
+            modified,
+            key_hovered,
+            key_pressed,
+            surface.focused == Some(control),
+        )?;
+    }
 
     draw_status_card(
         dc,
@@ -4181,13 +4233,13 @@ mod tests {
     #[test]
     fn tab_bar_layout_hit_tests_every_tab_and_scales_with_dpi() {
         let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-        assert_eq!(tabs.bar.left, 16);
-        assert_eq!(tabs.bar.right, 184);
-        assert_eq!(tabs.bar.top, 12);
-        assert_eq!(tabs.bar.bottom, 42);
+        assert_eq!(tabs.bar.left, 12);
+        assert_eq!(tabs.bar.right, 168);
+        assert_eq!(tabs.bar.top, 8);
+        assert_eq!(tabs.bar.bottom, 36);
         assert_eq!(tabs.home.right, tabs.hotkey.left);
         assert_eq!(tabs.hotkey.right, tabs.settings.left);
-        assert_eq!(tabs.settings.right, tabs.bar.right - 4);
+        assert_eq!(tabs.settings.right, tabs.bar.right - 3);
         for tab in MainTab::ALL {
             let rect = tabs.rect(tab);
             assert!(rect.width() > 0 && rect.height() > 0);
@@ -4200,11 +4252,11 @@ mod tests {
         assert!(scaled.bar.width() > tabs.bar.width());
         assert_eq!(scaled.home.right, scaled.hotkey.left);
         assert_eq!(scaled.hotkey.right, scaled.settings.left);
-        assert_eq!(scaled.settings.right, scaled.bar.right - 6);
-        assert_eq!(scaled.bar.left, 24);
-        assert_eq!(scaled.bar.right, 276);
-        assert_eq!(scaled.bar.top, 18);
-        assert_eq!(scaled.bar.bottom, 63);
+        assert_eq!(scaled.settings.right, scaled.bar.right - 5);
+        assert_eq!(scaled.bar.left, 18);
+        assert_eq!(scaled.bar.right, 252);
+        assert_eq!(scaled.bar.top, 12);
+        assert_eq!(scaled.bar.bottom, 54);
         for tab in MainTab::ALL {
             let rect = scaled.rect(tab);
             let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
@@ -4219,15 +4271,15 @@ mod tests {
         let wide = 600i32;
         let tabs = tab_bar_layout(wide as u32, 96);
         let actions = header_actions_layout(wide as u32, 96);
-        assert_eq!(actions.hide.left, wide - 78);
-        assert_eq!(actions.hide.width(), 28);
-        assert_eq!(actions.hide.height(), 28);
-        assert_eq!(actions.hide.top, 13);
-        assert_eq!(actions.hide.bottom, 41);
-        assert_eq!(actions.hide.right + 6, actions.exit.left);
-        assert_eq!(actions.exit.left, wide - 44);
-        assert_eq!(actions.exit.width(), 28);
-        assert_eq!(actions.exit.right, wide - 16);
+        assert_eq!(actions.hide.left, wide - 68);
+        assert_eq!(actions.hide.width(), 26);
+        assert_eq!(actions.hide.height(), 26);
+        assert_eq!(actions.hide.top, 9);
+        assert_eq!(actions.hide.bottom, 35);
+        assert_eq!(actions.hide.right + 4, actions.exit.left);
+        assert_eq!(actions.exit.left, wide - 38);
+        assert_eq!(actions.exit.width(), 26);
+        assert_eq!(actions.exit.right, wide - 12);
         assert_eq!(
             tabs.bar.top + tabs.bar.height() / 2,
             actions.hide.top + actions.hide.height() / 2
@@ -4267,8 +4319,8 @@ mod tests {
         let scaled = header_actions_layout(780, 144);
         assert!(scaled.hide.left > scaled_tabs.bar.right);
         assert!(scaled.hide.width() > actions.hide.width());
-        assert_eq!(scaled.exit.right, 780 - 24);
-        assert_eq!(scaled.hide.right + 9, scaled.exit.left);
+        assert_eq!(scaled.exit.right, 780 - 18);
+        assert_eq!(scaled.hide.right + 6, scaled.exit.left);
         for action in WindowAction::ALL {
             let rect = scaled.rect(action);
             let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
@@ -4279,18 +4331,18 @@ mod tests {
     #[test]
     fn main_layout_hit_tests_actions_and_scales_with_dpi() {
         let layout = main_layout(MAIN_CLIENT_WIDTH_DIP as u32, 280, 96);
-        assert_eq!(layout.start.width(), 120);
-        assert_eq!(layout.start.height(), 34);
-        assert_eq!(layout.hero_title.left, 36);
-        assert_eq!(layout.hero_title.right + 16, layout.start.left);
-        assert_eq!(layout.start.left, MAIN_CLIENT_WIDTH_DIP - 152);
-        assert_eq!(layout.start.right, MAIN_CLIENT_WIDTH_DIP - 32);
-        assert_eq!(layout.start.top, 68);
-        assert_eq!(layout.start.bottom, 102);
-        assert_eq!(layout.hero.top, 58);
-        assert_eq!(layout.hero.bottom, 112);
-        assert_eq!(layout.status.top, 120);
-        assert_eq!(layout.status.bottom, 146);
+        assert_eq!(layout.start.width(), 112);
+        assert_eq!(layout.start.height(), 30);
+        assert_eq!(layout.hero_title.left, 26);
+        assert_eq!(layout.hero_title.right + 10, layout.start.left);
+        assert_eq!(layout.start.left, MAIN_CLIENT_WIDTH_DIP - 136);
+        assert_eq!(layout.start.right, MAIN_CLIENT_WIDTH_DIP - 24);
+        assert_eq!(layout.start.top, 57);
+        assert_eq!(layout.start.bottom, 87);
+        assert_eq!(layout.hero.top, 48);
+        assert_eq!(layout.hero.bottom, 96);
+        assert_eq!(layout.status.top, 102);
+        assert_eq!(layout.status.bottom, 124);
         let center = PointI::new(
             layout.start.left + layout.start.width() / 2,
             layout.start.top + layout.start.height() / 2,
@@ -4305,7 +4357,7 @@ mod tests {
             (layout.start.left as f32 * 1.5).round() as i32
         );
         assert!(scaled.start.width() > layout.start.width());
-        assert_eq!(scaled.start.right, (MAIN_CLIENT_WIDTH_DIP - 32) * 144 / 96);
+        assert_eq!(scaled.start.right, (MAIN_CLIENT_WIDTH_DIP - 24) * 144 / 96);
         assert_eq!(
             scaled.status.bottom,
             (layout.status.bottom as f32 * 1.5).round() as i32
@@ -4319,55 +4371,93 @@ mod tests {
             MAIN_CLIENT_WIDTH_DIP as u32,
             MAIN_CLIENT_HEIGHT_DIP as u32,
             96,
+            false,
         );
-        assert_eq!(layout.hotkey_card.left, 16);
-        assert_eq!(layout.hotkey_card.right, MAIN_CLIENT_WIDTH_DIP - 16);
-        assert_eq!(layout.hotkey_card.top, 58);
-        assert_eq!(layout.hotkey_card.bottom, 206);
-        assert_eq!(layout.hotkey_title.left, 36);
-        assert_eq!(layout.hotkey_title.right + 16, layout.hotkey.left);
-        assert_eq!(layout.pin_hotkey_title.left, 36);
-        assert_eq!(layout.pin_hotkey_title.right + 16, layout.pin_hotkey.left);
-        assert_eq!(layout.history_hotkey_title.left, 36);
+        assert_eq!(layout.hotkey_card.left, 12);
+        assert_eq!(layout.hotkey_card.right, MAIN_CLIENT_WIDTH_DIP - 12);
+        assert_eq!(layout.hotkey_card.top, 48);
+        assert_eq!(layout.hotkey_card.bottom, 242);
+        assert_eq!(layout.hotkey_title.left, 26);
+        assert_eq!(layout.hotkey_title.right + 10, layout.hotkey.left);
+        assert_eq!(layout.pin_hotkey_title.left, 26);
+        assert_eq!(layout.pin_hotkey_title.right + 10, layout.pin_hotkey.left);
+        assert_eq!(layout.history_hotkey_title.left, 26);
         assert_eq!(
-            layout.history_hotkey_title.right + 16,
+            layout.history_hotkey_title.right + 10,
             layout.history_hotkey.left
         );
-        assert_eq!(layout.hotkey.left, MAIN_CLIENT_WIDTH_DIP - 232);
-        assert_eq!(layout.hotkey.right, MAIN_CLIENT_WIDTH_DIP - 32);
-        assert_eq!(layout.hotkey.width(), 200);
-        assert_eq!(layout.hotkey.height(), 44);
-        assert_eq!(layout.hotkey.top, 62);
-        assert_eq!(layout.hotkey.bottom, 106);
-        assert_eq!(layout.pin_hotkey.left, MAIN_CLIENT_WIDTH_DIP - 232);
-        assert_eq!(layout.pin_hotkey.right, MAIN_CLIENT_WIDTH_DIP - 32);
-        assert_eq!(layout.pin_hotkey.top, 110);
-        assert_eq!(layout.pin_hotkey.bottom, 154);
-        assert_eq!(layout.history_hotkey.left, MAIN_CLIENT_WIDTH_DIP - 232);
-        assert_eq!(layout.history_hotkey.right, MAIN_CLIENT_WIDTH_DIP - 32);
-        assert_eq!(layout.history_hotkey.top, 158);
-        assert_eq!(layout.history_hotkey.bottom, 202);
-        assert_eq!(layout.save.top, MAIN_CLIENT_HEIGHT_DIP - 46);
-        assert_eq!(layout.save.bottom, MAIN_CLIENT_HEIGHT_DIP - 12);
-        assert_eq!(layout.status_card.top, 214);
-        assert_eq!(layout.status_card.bottom, 266);
-        assert_eq!(layout.shortcuts_card.left, 16);
-        assert_eq!(layout.shortcuts_card.right, MAIN_CLIENT_WIDTH_DIP - 16);
-        assert_eq!(layout.shortcuts_card.top, 274);
-        assert_eq!(layout.shortcuts_card.bottom, 386);
+        assert_eq!(layout.toggle_main_hotkey_title.left, 26);
+        assert_eq!(
+            layout.toggle_main_hotkey_title.right + 10,
+            layout.toggle_main_hotkey.left
+        );
+        assert_eq!(layout.close_pins_hotkey_title.left, 26);
+        assert_eq!(
+            layout.close_pins_hotkey_title.right + 10,
+            layout.close_pins_hotkey.left
+        );
+        assert_eq!(layout.hotkey.left, MAIN_CLIENT_WIDTH_DIP - 192);
+        assert_eq!(layout.hotkey.right, MAIN_CLIENT_WIDTH_DIP - 24);
+        assert_eq!(layout.hotkey.width(), 168);
+        assert_eq!(layout.hotkey.height(), 36);
+        assert_eq!(layout.hotkey.top, 51);
+        assert_eq!(layout.hotkey.bottom, 87);
+        assert_eq!(layout.pin_hotkey.left, MAIN_CLIENT_WIDTH_DIP - 192);
+        assert_eq!(layout.pin_hotkey.right, MAIN_CLIENT_WIDTH_DIP - 24);
+        assert_eq!(layout.pin_hotkey.top, 89);
+        assert_eq!(layout.pin_hotkey.bottom, 125);
+        assert_eq!(layout.history_hotkey.left, MAIN_CLIENT_WIDTH_DIP - 192);
+        assert_eq!(layout.history_hotkey.right, MAIN_CLIENT_WIDTH_DIP - 24);
+        assert_eq!(layout.history_hotkey.top, 127);
+        assert_eq!(layout.history_hotkey.bottom, 163);
+        assert_eq!(layout.toggle_main_hotkey.left, MAIN_CLIENT_WIDTH_DIP - 192);
+        assert_eq!(layout.toggle_main_hotkey.right, MAIN_CLIENT_WIDTH_DIP - 24);
+        assert_eq!(layout.toggle_main_hotkey.top, 165);
+        assert_eq!(layout.toggle_main_hotkey.bottom, 201);
+        assert_eq!(layout.close_pins_hotkey.left, MAIN_CLIENT_WIDTH_DIP - 192);
+        assert_eq!(layout.close_pins_hotkey.right, MAIN_CLIENT_WIDTH_DIP - 24);
+        assert_eq!(layout.close_pins_hotkey.top, 203);
+        assert_eq!(layout.close_pins_hotkey.bottom, 239);
+        assert_eq!(layout.save.top, MAIN_CLIENT_HEIGHT_DIP - 40);
+        assert_eq!(layout.save.bottom, MAIN_CLIENT_HEIGHT_DIP - 10);
+        assert!(layout.status_card.is_empty());
+        assert_eq!(layout.shortcuts_card.left, 12);
+        assert_eq!(layout.shortcuts_card.right, MAIN_CLIENT_WIDTH_DIP - 12);
+        assert_eq!(layout.shortcuts_card.top, 248);
+        assert_eq!(layout.shortcuts_card.bottom, 410);
         assert_eq!(
             layout.shortcuts_viewport,
-            RectI::new(28, 300, MAIN_CLIENT_WIDTH_DIP - 28, 380)
+            RectI::new(24, 270, MAIN_CLIENT_WIDTH_DIP - 24, 405)
         );
         assert_eq!(layout.shortcut_row_height, 15);
-        assert_eq!(layout.shortcut_visible_rows(), 5);
+        assert_eq!(layout.shortcut_visible_rows(), 9);
         assert_eq!(
             layout.shortcut_max_scroll(),
+            crate::shortcuts::fixed_shortcut_row_count() - 9
+        );
+        let with_status = hotkey_layout(
+            MAIN_CLIENT_WIDTH_DIP as u32,
+            MAIN_CLIENT_HEIGHT_DIP as u32,
+            96,
+            true,
+        );
+        assert_eq!(with_status.status_card.top, 248);
+        assert_eq!(with_status.status_card.bottom, 300);
+        assert_eq!(with_status.shortcuts_card.top, 306);
+        assert_eq!(with_status.shortcuts_card.bottom, 410);
+        assert_eq!(
+            with_status.shortcuts_viewport,
+            RectI::new(24, 328, MAIN_CLIENT_WIDTH_DIP - 24, 405)
+        );
+        assert_eq!(with_status.shortcut_visible_rows(), 5);
+        assert_eq!(
+            with_status.shortcut_max_scroll(),
             crate::shortcuts::fixed_shortcut_row_count() - 5
         );
         assert!(layout.hotkey.left > layout.hotkey_card.left);
         assert!(layout.hotkey.right < layout.hotkey_card.right);
-        assert!(layout.status_card.top > layout.hotkey_card.bottom);
+        assert!(layout.shortcuts_card.top > layout.hotkey_card.bottom);
+        assert!(with_status.status_card.top > with_status.hotkey_card.bottom);
         for control in HotkeyControl::TAB_ORDER {
             let rect = layout.rect(control);
             assert!(rect.width() > 0 && rect.height() > 0);
@@ -4376,12 +4466,20 @@ mod tests {
         }
         assert_eq!(layout.hit_test(PointI::new(4, 4)), None);
         assert!(layout.cancel.right < layout.save.left);
-        let scaled = hotkey_layout(780, 450, 144);
+        let scaled = hotkey_layout(780, 450, 144, false);
         assert!(scaled.hotkey.width() > layout.hotkey.width());
-        assert_eq!(scaled.hotkey.width(), 300);
-        assert_eq!(scaled.hotkey.height(), 66);
-        assert_eq!(scaled.pin_hotkey.top, scaled.hotkey.bottom + 6);
-        assert_eq!(scaled.history_hotkey.top, scaled.pin_hotkey.bottom + 6);
+        assert_eq!(scaled.hotkey.width(), 252);
+        assert_eq!(scaled.hotkey.height(), 54);
+        assert_eq!(scaled.pin_hotkey.top, scaled.hotkey.bottom + 3);
+        assert_eq!(scaled.history_hotkey.top, scaled.pin_hotkey.bottom + 3);
+        assert_eq!(
+            scaled.toggle_main_hotkey.top,
+            scaled.history_hotkey.bottom + 3
+        );
+        assert_eq!(
+            scaled.close_pins_hotkey.top,
+            scaled.toggle_main_hotkey.bottom + 3
+        );
         let center = PointI::new(
             scaled.hotkey.left + scaled.hotkey.width() / 2,
             scaled.hotkey.top + scaled.hotkey.height() / 2,
@@ -4396,37 +4494,39 @@ mod tests {
             SETTINGS_CLIENT_HEIGHT_DIP as u32,
             96,
         );
-        assert_eq!(layout.options_card.left, 16);
-        assert_eq!(layout.options_card.right, MAIN_CLIENT_WIDTH_DIP - 16);
-        assert_eq!(layout.options_card.top, 58);
-        assert_eq!(layout.options_card.bottom, 214);
-        assert_eq!(layout.autostart.height(), 36);
-        assert_eq!(layout.hide_ui.height(), 36);
-        assert_eq!(layout.disable_notifications.height(), 36);
-        assert_eq!(layout.loupe_zoom.height(), 36);
-        assert_eq!(layout.autostart.top, 64);
-        assert_eq!(layout.autostart.bottom, 100);
-        assert_eq!(layout.hide_ui.top, 100);
-        assert_eq!(layout.hide_ui.bottom, 136);
-        assert_eq!(layout.disable_notifications.top, 136);
-        assert_eq!(layout.disable_notifications.bottom, 172);
-        assert_eq!(layout.loupe_zoom.top, 172);
-        assert_eq!(layout.loupe_zoom.bottom, 208);
-        assert_eq!(layout.loupe_zoom_decrease.width(), 30);
-        assert_eq!(layout.loupe_zoom_decrease.height(), 28);
-        assert_eq!(layout.loupe_zoom_increase.width(), 30);
-        assert_eq!(layout.loupe_zoom_increase.height(), 28);
+        assert_eq!(layout.options_card.left, 12);
+        assert_eq!(layout.options_card.right, MAIN_CLIENT_WIDTH_DIP - 12);
+        assert_eq!(layout.options_card.top, 48);
+        assert_eq!(layout.options_card.bottom, 184);
+        assert_eq!(layout.autostart.height(), 32);
+        assert_eq!(layout.hide_ui.height(), 32);
+        assert_eq!(layout.disable_notifications.height(), 32);
+        assert_eq!(layout.loupe_zoom.height(), 32);
+        assert_eq!(layout.autostart.top, 52);
+        assert_eq!(layout.autostart.bottom, 84);
+        assert_eq!(layout.hide_ui.top, 84);
+        assert_eq!(layout.hide_ui.bottom, 116);
+        assert_eq!(layout.disable_notifications.top, 116);
+        assert_eq!(layout.disable_notifications.bottom, 148);
+        assert_eq!(layout.loupe_zoom.top, 148);
+        assert_eq!(layout.loupe_zoom.bottom, 180);
+        assert_eq!(layout.loupe_zoom_decrease.width(), 28);
+        assert_eq!(layout.loupe_zoom_decrease.height(), 26);
+        assert_eq!(layout.loupe_zoom_increase.width(), 28);
+        assert_eq!(layout.loupe_zoom_increase.height(), 26);
         assert!(layout.loupe_zoom_decrease.right < layout.loupe_zoom_value.left);
         assert!(layout.loupe_zoom_value.right < layout.loupe_zoom_increase.left);
         assert!(layout.loupe_zoom_increase.right < layout.loupe_zoom.right);
-        assert_eq!(layout.update.top, 228);
-        assert_eq!(layout.auto_update.bottom, 300);
+        assert_eq!(layout.update.top, 194);
+        assert_eq!(layout.auto_update.bottom, 258);
         // The footer adapts: it never rides over the status card and keeps
         // its edge margin in short windows (spec 7.1).
         assert!(layout.save.top > layout.status_card.bottom);
         assert!(layout.save.bottom <= MAIN_CLIENT_HEIGHT_DIP - 8);
-        assert_eq!(layout.status_card.top, 314);
-        assert_eq!(layout.status_card.bottom, 366);
+        assert_eq!(layout.save.top, 416);
+        assert_eq!(layout.save.bottom, 446);
+        assert_eq!(layout.status_card.top, 268);
+        assert_eq!(layout.status_card.bottom, 320);
         for control in SettingsControl::TAB_ORDER {
             let rect = layout.rect(control);
             assert!(rect.width() > 0 && rect.height() > 0);
@@ -4439,9 +4539,9 @@ mod tests {
         assert!(layout.status_card.top > layout.options_card.bottom);
         assert!(layout.hide_ui.right > layout.hide_ui.left);
         let scaled = settings_layout(780, 450, 144);
-        assert_eq!(scaled.options_card.left, 24);
-        assert_eq!(scaled.options_card.right, 780 - 24);
-        assert_eq!(scaled.autostart.height(), 54);
+        assert_eq!(scaled.options_card.left, 18);
+        assert_eq!(scaled.options_card.right, 780 - 18);
+        assert_eq!(scaled.autostart.height(), 48);
     }
 
     #[test]
@@ -4456,6 +4556,14 @@ mod tests {
         );
         assert_eq!(
             HotkeyControl::HistoryHotkey.next(false),
+            HotkeyControl::ToggleMainHotkey
+        );
+        assert_eq!(
+            HotkeyControl::ToggleMainHotkey.next(false),
+            HotkeyControl::ClosePinsHotkey
+        );
+        assert_eq!(
+            HotkeyControl::ClosePinsHotkey.next(false),
             HotkeyControl::Cancel
         );
         assert_eq!(HotkeyControl::Save.next(false), HotkeyControl::Hotkey);
@@ -4668,6 +4776,14 @@ mod tests {
             history_value: "Alt+H",
             history_recording: false,
             history_modified: false,
+            toggle_main_caption: "当前热键",
+            toggle_main_value: "Alt+W",
+            toggle_main_recording: false,
+            toggle_main_modified: false,
+            close_pins_caption: "当前热键",
+            close_pins_value: "Alt+X",
+            close_pins_recording: false,
+            close_pins_modified: false,
             status: "请按下新的快捷键；按 Esc 取消录制。",
             status_tone: SettingsStatusTone::Info,
             hovered: Some(HotkeyControl::Hotkey),
@@ -4688,6 +4804,7 @@ mod tests {
                 MAIN_CLIENT_WIDTH_DIP as u32,
                 MAIN_CLIENT_HEIGHT_DIP as u32,
                 96,
+                true,
             )
             .save,
         );

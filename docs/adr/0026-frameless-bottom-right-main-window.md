@@ -1,6 +1,6 @@
 # ADR-0026：主窗口无边框、固定右下角、不可拖动
 
-- **状态**：已接受（客户区高度已由 [ADR-0032](0032-configurable-loupe-zoom-and-offset.md) 由 400 DIP 调整为 440 DIP）
+- **状态**：已接受（客户区高度已由 [ADR-0032](0032-configurable-loupe-zoom-and-offset.md) 由 400 DIP 调整为 440 DIP，再由 [ADR-0040](0040-compact-main-window-spacing.md) 收紧为 380 DIP；头部尺寸、边距与隐藏宽度阈值由 ADR-0040 修订）
 - **日期**：2026-12-20
 - **决策者**：项目所有者提出（参考 JetBrains Toolbox 形态），编码代理实施
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)
