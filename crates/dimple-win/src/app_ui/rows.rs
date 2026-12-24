@@ -94,27 +94,34 @@ fn draw_step_button(
     )
 }
 
+/// Shared `- / value / +` stepper used by the settings page (ADR-0053).
+/// `swatch` draws a color chip in the value box instead of text.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draw_loupe_zoom_row(
+pub(super) fn draw_stepper_row(
     dc: HDC,
-    layout: &SettingsLayout,
+    value_rect: RectI,
+    decrease_rect: RectI,
+    increase_rect: RectI,
     unit: f32,
     value: &str,
+    swatch: Option<u32>,
     decrease_enabled: bool,
     increase_enabled: bool,
+    decrease_control: SettingsControl,
+    increase_control: SettingsControl,
     hovered: Option<SettingsControl>,
     pressed: Option<SettingsControl>,
     focused: Option<SettingsControl>,
     fonts: &Fonts,
 ) -> Result<(), WinError> {
-    if layout.loupe_zoom.is_empty() {
+    if value_rect.is_empty() && decrease_rect.is_empty() && increase_rect.is_empty() {
         return Ok(());
     }
 
-    let value_left = ss(layout.loupe_zoom_value.left);
-    let value_top = ss(layout.loupe_zoom_value.top);
-    let value_right = ss(layout.loupe_zoom_value.right);
-    let value_bottom = ss(layout.loupe_zoom_value.bottom);
+    let value_left = ss(value_rect.left);
+    let value_top = ss(value_rect.top);
+    let value_right = ss(value_rect.right);
+    let value_bottom = ss(value_rect.bottom);
     let value_radius = (value_bottom - value_top) as f32 * 0.5;
     fill_round_rect_ss(
         dc,
@@ -135,42 +142,74 @@ pub(super) fn draw_loupe_zoom_row(
         col!(button_border),
         (1.0 * unit).round().max(1.0) as i32,
     )?;
-    draw_text_ss(
-        dc,
-        value,
-        value_left,
-        value_top,
-        value_right,
-        value_bottom,
-        &fonts.label,
-        col!(text_primary),
-        single_center_vcenter(),
-    )?;
+    if let Some(argb) = swatch {
+        let dip = px_per_dip(unit);
+        let size = (16.0 * dip).round() as i32;
+        let left = value_rect.left + (value_rect.width() - size).max(0) / 2;
+        let top = value_rect.top + (value_rect.height() - size).max(0) / 2;
+        let radius = 5.0 * dip;
+        let color = rgb(
+            ((argb >> 16) & 0xFF) as u8,
+            ((argb >> 8) & 0xFF) as u8,
+            (argb & 0xFF) as u8,
+        );
+        fill_round_rect_ss(
+            dc,
+            ss(left),
+            ss(top),
+            ss(left + size),
+            ss(top + size),
+            radius,
+            color,
+        )?;
+        stroke_round_rect_ss(
+            dc,
+            ss(left),
+            ss(top),
+            ss(left + size),
+            ss(top + size),
+            radius,
+            col!(checkbox_border),
+            (1.0 * unit).round().max(1.0) as i32,
+        )?;
+    } else {
+        draw_text_ss(
+            dc,
+            value,
+            value_left,
+            value_top,
+            value_right,
+            value_bottom,
+            &fonts.label,
+            col!(text_primary),
+            single_center_vcenter(),
+        )?;
+    }
 
-    let decrease_hovered = hovered == Some(SettingsControl::LoupeZoomDecrease);
-    let decrease_pressed = pressed == Some(SettingsControl::LoupeZoomDecrease) && decrease_hovered;
+    let decrease_hovered = hovered == Some(decrease_control);
+    let decrease_pressed = pressed == Some(decrease_control) && decrease_hovered;
     draw_step_button(
         dc,
-        layout.loupe_zoom_decrease,
+        decrease_rect,
         unit,
         "-",
         decrease_enabled,
         decrease_hovered,
         decrease_pressed,
-        focused == Some(SettingsControl::LoupeZoomDecrease),
+        focused == Some(decrease_control),
         &fonts.label,
     )?;
-    let increase_hovered = hovered == Some(SettingsControl::LoupeZoomIncrease);
-    let increase_pressed = pressed == Some(SettingsControl::LoupeZoomIncrease) && increase_hovered;
+    let increase_hovered = hovered == Some(increase_control);
+    let increase_pressed = pressed == Some(increase_control) && increase_hovered;
     draw_step_button(
         dc,
-        layout.loupe_zoom_increase,
+        increase_rect,
         unit,
         "+",
         increase_enabled,
         increase_hovered,
         increase_pressed,
-        focused == Some(SettingsControl::LoupeZoomIncrease),
+        focused == Some(increase_control),
         &fonts.label,
     )
 }
@@ -193,6 +232,9 @@ pub(super) enum RowGlyph {
     Bell,
     Loupe,
     Update,
+    Settings,
+    Palette,
+    Pen,
 }
 
 fn draw_row_glyph(painter: &IconPainter, glyph: RowGlyph) -> Result<(), WinError> {
@@ -277,6 +319,32 @@ fn draw_row_glyph(painter: &IconPainter, glyph: RowGlyph) -> Result<(), WinError
             painter.polyline(&[(12.0, 4.5), (12.0, 14.5)], 1.0)?;
             painter.polyline(&[(7.5, 10.0), (12.0, 14.5), (16.5, 10.0)], 1.0)?;
             painter.polyline(&[(5.0, 19.5), (19.0, 19.5)], 1.0)
+        }
+        RowGlyph::Settings => {
+            painter.polyline(&[(5.0, 8.0), (19.0, 8.0)], 1.0)?;
+            painter.polyline(&[(5.0, 16.0), (19.0, 16.0)], 1.0)?;
+            painter.dot(9.0, 8.0, 2.0)?;
+            painter.dot(15.0, 16.0, 2.0)
+        }
+        RowGlyph::Palette => {
+            painter.circle(12.0, 12.0, 7.5, 1.0)?;
+            painter.dot(9.0, 9.5, 1.5)?;
+            painter.dot(14.5, 9.0, 1.5)?;
+            painter.dot(15.0, 14.0, 1.5)
+        }
+        RowGlyph::Pen => {
+            painter.polyline(
+                &[
+                    (6.0, 18.0),
+                    (7.5, 13.5),
+                    (16.0, 5.0),
+                    (19.0, 8.0),
+                    (10.5, 16.5),
+                    (6.0, 18.0),
+                ],
+                1.0,
+            )?;
+            painter.polyline(&[(13.5, 7.5), (16.5, 10.5)], 1.0)
         }
     }
 }

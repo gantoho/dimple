@@ -25,8 +25,9 @@ use dimple_win::{clipboard, pin};
 
 use crate::app::{
     App, CopyPayload, CopyResult, Effect, MSG_PIN_CLIPBOARD_READY, MSG_PIN_COPY_READY,
-    MSG_PIN_SAVE_READY, MSG_PIN_ZOOM_READY, Phase, SaveFailure, SaveResult, clamp_point,
-    io_error_summary, normalize_png_destination, save_image_to_temp_with_cancel, scale_dip,
+    MSG_PIN_SAVE_READY, MSG_PIN_ZOOM_READY, Phase, SaveFailure, SaveResult, VK_0, VK_C, VK_D, VK_E,
+    VK_S, clamp_point, io_error_summary, normalize_png_destination, save_image_to_temp_with_cancel,
+    scale_dip,
 };
 use crate::jobs;
 use crate::jobs::{JobHandle, JobToken};
@@ -51,13 +52,11 @@ pub(in crate::app) const PIN_ZOOM_STEP: i32 = 10;
 pub(in crate::app) const PIN_DEFAULT_ZOOM: i32 = 100;
 
 /// Pin opacity bounds (interaction spec 5): the floor keeps a pin visible.
-pub(in crate::app) const PIN_OPACITY_DEFAULT: i32 = 100;
+pub(in crate::app) const PIN_OPACITY_MIN: i32 = crate::config::PIN_OPACITY_MIN;
 
-pub(in crate::app) const PIN_OPACITY_MIN: i32 = 20;
+pub(in crate::app) const PIN_OPACITY_MAX: i32 = crate::config::PIN_OPACITY_MAX;
 
-pub(in crate::app) const PIN_OPACITY_MAX: i32 = 100;
-
-pub(in crate::app) const PIN_OPACITY_STEP: i32 = 10;
+pub(in crate::app) const PIN_OPACITY_STEP: i32 = crate::config::PIN_OPACITY_STEP;
 
 pub(in crate::app) const PIN_MAX_DIMENSION: u32 = 16_384;
 
@@ -678,13 +677,9 @@ impl App {
         )
         .map_err(|error| error.to_string())?;
         let handle = window.handle();
-        update_layered_window(
-            handle,
-            &frame,
-            frame_pos,
-            pin_constant_alpha(PIN_OPACITY_DEFAULT),
-        )
-        .map_err(|error| error.to_string())?;
+        let opacity = crate::config::normalize_pin_opacity(self.context.config.pin_opacity);
+        update_layered_window(handle, &frame, frame_pos, pin_constant_alpha(opacity))
+            .map_err(|error| error.to_string())?;
         handle.show_inactive();
         self.pins.push(PinState {
             id,
@@ -695,7 +690,7 @@ impl App {
             fingerprint,
             frame,
             zoom_percent: zoom,
-            opacity_percent: PIN_OPACITY_DEFAULT,
+            opacity_percent: opacity,
             display_size,
             position,
             dpi,
@@ -751,6 +746,7 @@ impl App {
         let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
             return;
         };
+        let window_handle = event.handle;
         match event.kind {
             WindowEventKind::MouseDown { .. } => {
                 let cursor = cursor_position().ok();
@@ -904,6 +900,42 @@ impl App {
                             self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
                         }
                     }
+                }
+            }
+            WindowEventKind::KeyDown {
+                virtual_key,
+                modifiers,
+            } => {
+                // Alt+Shift+D closes the active pin (interaction spec 5.2,
+                // ADR-0054).
+                if modifiers.alt
+                    && modifiers.shift
+                    && !modifiers.control
+                    && !modifiers.win
+                    && virtual_key == VK_D
+                {
+                    self.close_pin(pin_id);
+                    return;
+                }
+                // Other keyboard shortcuts mirror the pin context menu
+                // actions (interaction spec 5.2, ADR-0053).
+                if !modifiers.control || modifiers.alt || modifiers.shift || modifiers.win {
+                    return;
+                }
+                match virtual_key {
+                    VK_C => self.begin_pin_copy(pin_id),
+                    VK_S => self.queue_pin_save_dialog(pin_id, window_handle),
+                    VK_E => {
+                        if self.pins[index].text.is_none() {
+                            self.begin_pin_edit(pin_id);
+                        }
+                    }
+                    VK_0 => {
+                        if let Err(error) = self.set_pin_zoom(pin_id, PIN_DEFAULT_ZOOM, None) {
+                            self.pin_operation_failed(&format!("无法重置贴图缩放：{error}"));
+                        }
+                    }
+                    _ => {}
                 }
             }
             WindowEventKind::Close => self.close_pin(pin_id),

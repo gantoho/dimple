@@ -6,13 +6,21 @@ use dimple_win::hotkey::HotkeyBinding;
 use dimple_win::window::{KeyModifiers, WindowHandle};
 use dimple_win::{autostart, hotkey, update};
 
+use crate::app::ui::toolbar::argb_to_hsv;
 use crate::app::{App, Phase, VK_BACK, VK_DELETE, VK_ESCAPE};
+use crate::config::{
+    ANNOTATION_COLOR_PRESETS, ANNOTATION_WIDTH_MAX_DIP, ANNOTATION_WIDTH_MIN_DIP, PIN_OPACITY_MAX,
+    PIN_OPACITY_MIN, PIN_OPACITY_STEP,
+};
 
 use super::shell::{
     HOTKEY_CAPTURE, HOTKEY_CAPTURE_ALT, HOTKEY_CLOSE_PINS, HOTKEY_CLOSE_PINS_ALT, HOTKEY_HISTORY,
-    HOTKEY_HISTORY_ALT, HOTKEY_PIN, HOTKEY_PIN_ALT, HOTKEY_TOGGLE_MAIN, HOTKEY_TOGGLE_MAIN_ALT,
-    tray_tooltip,
+    HOTKEY_HISTORY_ALT, HOTKEY_OPEN_SETTINGS, HOTKEY_OPEN_SETTINGS_ALT, HOTKEY_PIN, HOTKEY_PIN_ALT,
+    HOTKEY_TOGGLE_MAIN, HOTKEY_TOGGLE_MAIN_ALT, tray_tooltip,
 };
+
+/// Number of configurable global hotkeys (ADR-0041, ADR-0053).
+pub(in crate::app) const HOTKEY_FIELD_COUNT: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum HotkeyField {
@@ -21,15 +29,17 @@ pub(in crate::app) enum HotkeyField {
     History,
     ToggleMain,
     ClosePins,
+    OpenSettings,
 }
 
 impl HotkeyField {
-    pub(in crate::app) const ALL: [HotkeyField; 5] = [
+    pub(in crate::app) const ALL: [HotkeyField; HOTKEY_FIELD_COUNT] = [
         HotkeyField::Capture,
         HotkeyField::Pin,
         HotkeyField::History,
         HotkeyField::ToggleMain,
         HotkeyField::ClosePins,
+        HotkeyField::OpenSettings,
     ];
 
     pub(in crate::app) fn from_index(index: usize) -> Self {
@@ -43,6 +53,7 @@ impl HotkeyField {
             HotkeyField::History => 2,
             HotkeyField::ToggleMain => 3,
             HotkeyField::ClosePins => 4,
+            HotkeyField::OpenSettings => 5,
         }
     }
 
@@ -53,6 +64,7 @@ impl HotkeyField {
             HotkeyField::History => "历史热键",
             HotkeyField::ToggleMain => "窗口热键",
             HotkeyField::ClosePins => "关闭贴图",
+            HotkeyField::OpenSettings => "设置热键",
         }
     }
 
@@ -67,6 +79,7 @@ impl HotkeyField {
             HotkeyField::History => (HOTKEY_HISTORY, HOTKEY_HISTORY_ALT),
             HotkeyField::ToggleMain => (HOTKEY_TOGGLE_MAIN, HOTKEY_TOGGLE_MAIN_ALT),
             HotkeyField::ClosePins => (HOTKEY_CLOSE_PINS, HOTKEY_CLOSE_PINS_ALT),
+            HotkeyField::OpenSettings => (HOTKEY_OPEN_SETTINGS, HOTKEY_OPEN_SETTINGS_ALT),
         }
     }
 }
@@ -87,8 +100,8 @@ pub(in crate::app) struct SettingsUi {
     pub(in crate::app) recording_target: Option<HotkeyField>,
     /// Short in-keycap hint for an unusable chord while recording.
     pub(in crate::app) recording_hint: Option<String>,
-    pub(in crate::app) conflicts: [Option<HotkeyConflict>; 5],
-    pub(in crate::app) recording_restore: [bool; 5],
+    pub(in crate::app) conflicts: [Option<HotkeyConflict>; HOTKEY_FIELD_COUNT],
+    pub(in crate::app) recording_restore: [bool; HOTKEY_FIELD_COUNT],
 }
 
 impl SettingsUi {
@@ -144,8 +157,8 @@ impl App {
             recording: false,
             recording_target: None,
             recording_hint: None,
-            conflicts: [None, None, None, None, None],
-            recording_restore: [false; 5],
+            conflicts: std::array::from_fn(|_| None),
+            recording_restore: [false; HOTKEY_FIELD_COUNT],
         }
     }
 
@@ -156,6 +169,9 @@ impl App {
             HotkeyControl::HistoryHotkey => self.begin_hotkey_recording(HotkeyField::History),
             HotkeyControl::ToggleMainHotkey => self.begin_hotkey_recording(HotkeyField::ToggleMain),
             HotkeyControl::ClosePinsHotkey => self.begin_hotkey_recording(HotkeyField::ClosePins),
+            HotkeyControl::OpenSettingsHotkey => {
+                self.begin_hotkey_recording(HotkeyField::OpenSettings)
+            }
             HotkeyControl::ShowShortcuts => self.show_shortcuts_overview(),
             HotkeyControl::RestoreDefaults => self.restore_default_hotkeys(),
         }
@@ -204,7 +220,79 @@ impl App {
                     config.check_updates_on_start = target
                 });
             }
+            SettingsControl::AnnotationColorPrev | SettingsControl::AnnotationColorNext => {
+                let current =
+                    crate::config::normalize_annotation_color(self.context.config.annotation_color);
+                let index = ANNOTATION_COLOR_PRESETS
+                    .iter()
+                    .position(|color| *color == current)
+                    .unwrap_or(0);
+                let count = ANNOTATION_COLOR_PRESETS.len();
+                let next = if matches!(control, SettingsControl::AnnotationColorPrev) {
+                    (index + count - 1) % count
+                } else {
+                    (index + 1) % count
+                };
+                let target = ANNOTATION_COLOR_PRESETS[next];
+                if target != current {
+                    self.apply_setting_change("默认标注颜色", |config| {
+                        config.annotation_color = target
+                    });
+                    self.sync_annotation_style();
+                }
+            }
+            SettingsControl::AnnotationWidthDecrease | SettingsControl::AnnotationWidthIncrease => {
+                let current =
+                    crate::config::normalize_annotation_width(self.context.config.annotation_width);
+                let steps = if matches!(control, SettingsControl::AnnotationWidthDecrease) {
+                    -1
+                } else {
+                    1
+                };
+                let target =
+                    (current + steps).clamp(ANNOTATION_WIDTH_MIN_DIP, ANNOTATION_WIDTH_MAX_DIP);
+                if target != current {
+                    self.apply_setting_change("默认标注线宽", |config| {
+                        config.annotation_width = target
+                    });
+                    self.sync_annotation_style();
+                }
+            }
+            SettingsControl::PinOpacityDecrease | SettingsControl::PinOpacityIncrease => {
+                let current = crate::config::normalize_pin_opacity(self.context.config.pin_opacity);
+                let steps = if matches!(control, SettingsControl::PinOpacityDecrease) {
+                    -1
+                } else {
+                    1
+                };
+                let target =
+                    (current + steps * PIN_OPACITY_STEP).clamp(PIN_OPACITY_MIN, PIN_OPACITY_MAX);
+                if target != current {
+                    self.apply_setting_change("贴图默认透明度", |config| {
+                        config.pin_opacity = target
+                    });
+                }
+            }
+            SettingsControl::RecordHistory => {
+                let target = !self.context.config.record_copy_history;
+                self.apply_setting_change("记录复制历史", |config| {
+                    config.record_copy_history = target
+                });
+            }
         }
+    }
+
+    /// Keeps the in-memory annotation style in sync with the persisted defaults
+    /// after a setting change (ADR-0053).
+    fn sync_annotation_style(&mut self) {
+        self.annotation_color =
+            crate::config::normalize_annotation_color(self.context.config.annotation_color);
+        self.annotation_width_dip =
+            crate::config::normalize_annotation_width(self.context.config.annotation_width);
+        let (hue, saturation, value) = argb_to_hsv(self.annotation_color);
+        self.annotation_hue = hue;
+        self.annotation_saturation = saturation;
+        self.annotation_value = value;
     }
 
     fn apply_setting_change(&mut self, label: &str, mutate: impl FnOnce(&mut crate::AppConfig)) {
@@ -274,7 +362,7 @@ impl App {
         };
         let was_ids = self.hotkey_ids();
         let bindings = self.hotkey_bindings();
-        let mut paused = [false; 5];
+        let mut paused = [false; HOTKEY_FIELD_COUNT];
         let count = HotkeyField::ALL.len();
         for index in 0..count {
             let Some(id) = was_ids[index] else {
@@ -318,13 +406,7 @@ impl App {
             settings.recording = true;
             settings.recording_target = Some(target);
             settings.recording_hint = None;
-            settings.recording_restore = [
-                was_ids[0].is_some(),
-                was_ids[1].is_some(),
-                was_ids[2].is_some(),
-                was_ids[3].is_some(),
-                was_ids[4].is_some(),
-            ];
+            settings.recording_restore = std::array::from_fn(|index| was_ids[index].is_some());
         }
         self.invalidate_main();
         if let Err(error) = main_handle.focus() {
@@ -355,23 +437,25 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn hotkey_ids(&self) -> [Option<i32>; 5] {
+    pub(in crate::app) fn hotkey_ids(&self) -> [Option<i32>; HOTKEY_FIELD_COUNT] {
         [
             self.capture_hotkey_id,
             self.pin_hotkey_id,
             self.history_hotkey_id,
             self.toggle_main_hotkey_id,
             self.close_pins_hotkey_id,
+            self.open_settings_hotkey_id,
         ]
     }
 
-    pub(in crate::app) fn hotkey_bindings(&self) -> [Option<HotkeyBinding>; 5] {
+    pub(in crate::app) fn hotkey_bindings(&self) -> [Option<HotkeyBinding>; HOTKEY_FIELD_COUNT] {
         [
             Some(self.capture_hotkey),
             self.pin_hotkey,
             self.history_hotkey,
             self.toggle_main_hotkey,
             self.close_pins_hotkey,
+            self.open_settings_hotkey,
         ]
     }
 
@@ -381,13 +465,14 @@ impl App {
             1 => self.pin_hotkey_id = id,
             2 => self.history_hotkey_id = id,
             3 => self.toggle_main_hotkey_id = id,
-            _ => self.close_pins_hotkey_id = id,
+            4 => self.close_pins_hotkey_id = id,
+            _ => self.open_settings_hotkey_id = id,
         }
     }
 
     pub(in crate::app) fn restore_active_hotkeys(
         &mut self,
-        restore: [bool; 5],
+        restore: [bool; HOTKEY_FIELD_COUNT],
     ) -> Result<(), String> {
         let bindings = self.hotkey_bindings();
         let ids = self.hotkey_ids();
@@ -423,7 +508,7 @@ impl App {
     /// and configuration so the old bindings keep working.
     fn apply_hotkey_candidates(
         &mut self,
-        candidates: [Option<HotkeyBinding>; 5],
+        candidates: [Option<HotkeyBinding>; HOTKEY_FIELD_COUNT],
         persist: bool,
     ) -> Result<(), String> {
         let count = HotkeyField::ALL.len();
@@ -439,15 +524,15 @@ impl App {
         };
         let old_bindings = self.hotkey_bindings();
         let old_ids = self.hotkey_ids();
-        let needs_registration: [bool; 5] = std::array::from_fn(|index| {
+        let needs_registration: [bool; HOTKEY_FIELD_COUNT] = std::array::from_fn(|index| {
             candidates[index].is_some_and(|binding| {
                 old_ids[index].is_none() || old_bindings[index] != Some(binding)
             })
         });
-        let needs_unregister: [bool; 5] = std::array::from_fn(|index| {
+        let needs_unregister: [bool; HOTKEY_FIELD_COUNT] = std::array::from_fn(|index| {
             old_ids[index].is_some() && candidates[index] != old_bindings[index]
         });
-        let slots: [i32; 5] = std::array::from_fn(|index| {
+        let slots: [i32; HOTKEY_FIELD_COUNT] = std::array::from_fn(|index| {
             let (primary, alternate) = HotkeyField::from_index(index).slot_ids();
             free_hotkey_id(primary, alternate, old_ids[index])
         });
@@ -479,8 +564,11 @@ impl App {
                 match hotkey::unregister(main_handle, id) {
                     Ok(()) => released.push((other, old_binding, id)),
                     Err(error) => {
-                        let rollback_error =
-                            self.rollback_hotkey_changes(main_handle, &[None; 5], &released);
+                        let rollback_error = self.rollback_hotkey_changes(
+                            main_handle,
+                            &[None; HOTKEY_FIELD_COUNT],
+                            &released,
+                        );
                         return Err(rollback_message(
                             format!("无法更新{}：{error}", hotkey_action_label(index)),
                             rollback_error,
@@ -490,7 +578,7 @@ impl App {
             }
         }
 
-        let mut candidate_ids = [None; 5];
+        let mut candidate_ids = [None; HOTKEY_FIELD_COUNT];
         for index in 0..count {
             if !needs_registration[index] {
                 continue;
@@ -524,6 +612,7 @@ impl App {
             new_config.hotkeys.history = candidates[2].map(|binding| binding.to_string());
             new_config.hotkeys.toggle_main = candidates[3].map(|binding| binding.to_string());
             new_config.hotkeys.close_pins = candidates[4].map(|binding| binding.to_string());
+            new_config.hotkeys.open_settings = candidates[5].map(|binding| binding.to_string());
             if let Err(error) = new_config.save(&self.context.paths.settings_file) {
                 let rollback_error =
                     self.rollback_hotkey_changes(main_handle, &candidate_ids, &released);
@@ -565,6 +654,7 @@ impl App {
         self.history_hotkey = candidates[2];
         self.toggle_main_hotkey = candidates[3];
         self.close_pins_hotkey = candidates[4];
+        self.open_settings_hotkey = candidates[5];
         self.refresh_hotkey_ui();
         Ok(())
     }
@@ -577,6 +667,7 @@ impl App {
             HotkeyBinding::parse(hotkey::DEFAULT_HISTORY_HOTKEY).ok(),
             HotkeyBinding::parse(hotkey::DEFAULT_TOGGLE_MAIN_HOTKEY).ok(),
             HotkeyBinding::parse(hotkey::DEFAULT_CLOSE_PINS_HOTKEY).ok(),
+            HotkeyBinding::parse(crate::config::DEFAULT_OPEN_SETTINGS_HOTKEY).ok(),
         ];
         let Some(capture) = defaults[0] else {
             self.queue_alert("Dimple 快捷键", "默认快捷键配置无效，无法恢复默认。");
@@ -588,11 +679,12 @@ impl App {
             defaults[2],
             defaults[3],
             defaults[4],
+            defaults[5],
         ];
         match self.apply_hotkey_candidates(candidates, true) {
             Ok(()) => {
                 if let Some(settings) = self.settings.as_mut() {
-                    settings.conflicts = [None, None, None, None, None];
+                    settings.conflicts = std::array::from_fn(|_| None);
                 }
                 self.invalidate_main();
                 log::info!("hotkeys restored to defaults");
@@ -606,7 +698,7 @@ impl App {
     pub(in crate::app) fn rollback_hotkey_changes(
         &mut self,
         handle: WindowHandle,
-        candidate_ids: &[Option<i32>; 5],
+        candidate_ids: &[Option<i32>; HOTKEY_FIELD_COUNT],
         released: &[(usize, HotkeyBinding, i32)],
     ) -> Option<String> {
         for id in candidate_ids.iter().flatten() {
@@ -670,7 +762,7 @@ impl App {
             return;
         }
         if let Some(settings) = self.settings.as_mut() {
-            settings.conflicts = [None, None, None, None, None];
+            settings.conflicts = std::array::from_fn(|_| None);
         }
         let message = format!(
             "以下快捷键更改存在冲突，未保存（仍使用原热键）：\n\n{}",
@@ -681,6 +773,7 @@ impl App {
 
     pub(in crate::app) fn close_settings_view(&mut self) {
         self.settings = None;
+        self.settings_scroll = 0;
         self.active_tab = MainTab::Home;
         self.main_hovered = None;
         self.main_pressed = None;
@@ -783,9 +876,9 @@ impl App {
         }
     }
 
-    fn finish_recording(&mut self) -> [bool; 5] {
+    fn finish_recording(&mut self) -> [bool; HOTKEY_FIELD_COUNT] {
         let Some(settings) = self.settings.as_mut() else {
-            return [false; 5];
+            return [false; HOTKEY_FIELD_COUNT];
         };
         settings.recording = false;
         settings.recording_target = None;
@@ -835,7 +928,7 @@ pub(in crate::app) fn free_hotkey_id(primary: i32, alternate: i32, active: Optio
 pub(in crate::app) fn pending_hotkey_conflict(
     target: HotkeyField,
     candidate: HotkeyBinding,
-    pending: [Option<HotkeyBinding>; 5],
+    pending: [Option<HotkeyBinding>; HOTKEY_FIELD_COUNT],
 ) -> bool {
     duplicate_hotkey_field(target, candidate, pending).is_some()
 }
@@ -843,7 +936,7 @@ pub(in crate::app) fn pending_hotkey_conflict(
 fn duplicate_hotkey_field(
     target: HotkeyField,
     candidate: HotkeyBinding,
-    bindings: [Option<HotkeyBinding>; 5],
+    bindings: [Option<HotkeyBinding>; HOTKEY_FIELD_COUNT],
 ) -> Option<HotkeyField> {
     HotkeyField::ALL
         .into_iter()

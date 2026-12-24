@@ -29,9 +29,7 @@ use dimple_win::update::ReleaseInfo;
 use dimple_win::window::{Window, WindowHandle, run_message_loop};
 
 use crate::app::features::capture::{CaptureResult, CaptureState, PendingRefinement};
-use crate::app::features::editor::{
-    AnnotationTool, DEFAULT_ANNOTATION_COLOR, DEFAULT_ANNOTATION_WIDTH_DIP, TextEditInfo,
-};
+use crate::app::features::editor::{AnnotationTool, TextEditInfo};
 use crate::app::features::history::{
     CopyHistory, HistoryBackdrop, HistoryKey, HistoryPreviewDrag, HistoryPreviewState,
     HistoryThumbnailEntry, ImageFingerprint, PendingHistoryBackdrop, PendingHistoryCopy,
@@ -58,9 +56,13 @@ const VK_LEFT: u32 = 0x25;
 const VK_UP: u32 = 0x26;
 const VK_RIGHT: u32 = 0x27;
 const VK_DOWN: u32 = 0x28;
+const VK_END: u32 = 0x23;
+const VK_HOME: u32 = 0x24;
+const VK_0: u32 = 0x30;
 const VK_A: u32 = 0x41;
 const VK_C: u32 = 0x43;
 const VK_D: u32 = 0x44;
+const VK_E: u32 = 0x45;
 const VK_S: u32 = 0x53;
 const VK_T: u32 = 0x54;
 const VK_W: u32 = 0x57;
@@ -203,6 +205,10 @@ struct App {
     toggle_main_hotkey_id: Option<i32>,
     close_pins_hotkey: Option<HotkeyBinding>,
     close_pins_hotkey_id: Option<i32>,
+    open_settings_hotkey: Option<HotkeyBinding>,
+    open_settings_hotkey_id: Option<i32>,
+    /// Vertical scroll offset of the settings page in physical pixels.
+    settings_scroll: i32,
     phase: Phase,
     /// Pin being edited by the current capture-style editor session. The pin
     /// window stays hidden until this session commits or is cancelled.
@@ -277,8 +283,12 @@ struct App {
 
 impl App {
     fn new(context: AppContext) -> Result<Self, StartupError> {
+        let annotation_color =
+            crate::config::normalize_annotation_color(context.config.annotation_color);
+        let annotation_width_dip =
+            crate::config::normalize_annotation_width(context.config.annotation_width);
         let (annotation_hue, annotation_saturation, annotation_value) =
-            argb_to_hsv(DEFAULT_ANNOTATION_COLOR);
+            argb_to_hsv(annotation_color);
         Ok(Self {
             context,
             this: Weak::new(),
@@ -307,6 +317,9 @@ impl App {
             toggle_main_hotkey_id: None,
             close_pins_hotkey: None,
             close_pins_hotkey_id: None,
+            open_settings_hotkey: None,
+            open_settings_hotkey_id: None,
+            settings_scroll: 0,
             phase: Phase::Idle,
             editing_pin_id: None,
             restore_main: false,
@@ -359,8 +372,8 @@ impl App {
             annotation_tool: None,
             ime_modes: None,
             text_edit: None,
-            annotation_color: DEFAULT_ANNOTATION_COLOR,
-            annotation_width_dip: DEFAULT_ANNOTATION_WIDTH_DIP,
+            annotation_color,
+            annotation_width_dip,
             annotation_hue,
             annotation_saturation,
             annotation_value,

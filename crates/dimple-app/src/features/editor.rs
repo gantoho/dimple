@@ -34,17 +34,15 @@ use super::shell::run_effect;
 pub(in crate::app) const TEXT_FONT_SIZE_DIP: i32 = 18;
 
 pub(in crate::app) const ANNOTATION_PRESET_COLORS: [u32; 5] =
-    [0xFFFF3B30, 0xFFFFCC00, 0xFF34C759, 0xFF0A84FF, 0xFF111111];
+    crate::config::ANNOTATION_COLOR_PRESETS;
 
 pub(in crate::app) const ANNOTATION_STROKE_WIDTH_PRESETS_DIP: [i32; 4] = [2, 3, 5, 8];
 
-pub(in crate::app) const DEFAULT_ANNOTATION_COLOR: u32 = 0xFFFF3B30;
+pub(in crate::app) const ANNOTATION_STROKE_WIDTH_MIN_DIP: i32 =
+    crate::config::ANNOTATION_WIDTH_MIN_DIP;
 
-pub(in crate::app) const ANNOTATION_STROKE_WIDTH_MIN_DIP: i32 = 1;
-
-pub(in crate::app) const ANNOTATION_STROKE_WIDTH_MAX_DIP: i32 = 24;
-
-pub(in crate::app) const DEFAULT_ANNOTATION_WIDTH_DIP: i32 = 3;
+pub(in crate::app) const ANNOTATION_STROKE_WIDTH_MAX_DIP: i32 =
+    crate::config::ANNOTATION_WIDTH_MAX_DIP;
 
 pub(in crate::app) const HIGHLIGHTER_ALPHA: u32 = 0x66;
 

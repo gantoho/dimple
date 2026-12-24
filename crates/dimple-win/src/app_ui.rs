@@ -62,10 +62,22 @@ const HOME_ROW_HEIGHT_DIP: i32 = 72;
 const SETTINGS_ROW_HEIGHT_DIP: i32 = 48;
 /// Gap between settings section cards.
 const SETTINGS_GROUP_GAP_DIP: i32 = 8;
-/// Row ranges of the four settings section cards (index ranges into the
-/// seven settings rows, ordered by category):
-/// startup (0–2), screenshot (2–4), window/notifications (4–6), update (6–7).
-const SETTINGS_GROUP_RANGES: [(usize, usize); 4] = [(0, 2), (2, 4), (4, 6), (6, 7)];
+/// Number of settings rows and section cards (ADR-0053).
+const SETTINGS_ROW_COUNT: usize = 11;
+const SETTINGS_GROUP_COUNT: usize = 5;
+/// Bottom margin below the last settings card when fully scrolled.
+const SETTINGS_BOTTOM_MARGIN_DIP: i32 = 18;
+/// Row ranges of the five settings section cards (index ranges into the
+/// eleven settings rows, ordered by category): startup (0–2), screenshot and
+/// annotation (2–6), pin and history (6–8), window/notifications (8–10),
+/// update (10–11).
+const SETTINGS_GROUP_RANGES: [(usize, usize); SETTINGS_GROUP_COUNT] =
+    [(0, 2), (2, 6), (6, 8), (8, 10), (10, 11)];
+/// Scrollbar geometry and wheel step for the scrollable settings page.
+const SCROLLBAR_WIDTH_DIP: i32 = 4;
+const SCROLLBAR_MIN_THUMB_DIP: i32 = 24;
+/// Scroll distance per mouse-wheel notch on the settings page (ADR-0053).
+pub const SETTINGS_SCROLL_STEP_DIP: i32 = 64;
 const ROW_TILE_DIP: i32 = 30;
 const HOME_TILE_DIP: i32 = 36;
 /// Phone-style grouped card corner radius.
@@ -325,19 +337,22 @@ pub enum HotkeyControl {
     HistoryHotkey,
     ToggleMainHotkey,
     ClosePinsHotkey,
+    /// Opens the settings page (ADR-0053).
+    OpenSettingsHotkey,
     /// Opens the native shortcut-reference dialog (ADR-0045, ADR-0048).
     ShowShortcuts,
-    /// Resets all five global hotkeys to their default chords (ADR-0048).
+    /// Resets all six global hotkeys to their default chords (ADR-0048, ADR-0053).
     RestoreDefaults,
 }
 
 impl HotkeyControl {
-    pub const TAB_ORDER: [HotkeyControl; 7] = [
+    pub const TAB_ORDER: [HotkeyControl; 8] = [
         HotkeyControl::Hotkey,
         HotkeyControl::PinHotkey,
         HotkeyControl::HistoryHotkey,
         HotkeyControl::ToggleMainHotkey,
         HotkeyControl::ClosePinsHotkey,
+        HotkeyControl::OpenSettingsHotkey,
         HotkeyControl::ShowShortcuts,
         HotkeyControl::RestoreDefaults,
     ];
@@ -369,10 +384,12 @@ pub struct HotkeyLayout {
     pub toggle_main_hotkey_title: RectI,
     pub close_pins_hotkey: RectI,
     pub close_pins_hotkey_title: RectI,
+    pub open_settings_hotkey: RectI,
+    pub open_settings_hotkey_title: RectI,
     pub shortcuts: RectI,
     pub restore_defaults: RectI,
     pub group_card: RectI,
-    hotkey_cards: [RectI; 5],
+    hotkey_cards: [RectI; 6],
 }
 
 impl HotkeyLayout {
@@ -387,6 +404,7 @@ impl HotkeyLayout {
             HotkeyControl::HistoryHotkey => self.history_hotkey,
             HotkeyControl::ToggleMainHotkey => self.toggle_main_hotkey,
             HotkeyControl::ClosePinsHotkey => self.close_pins_hotkey,
+            HotkeyControl::OpenSettingsHotkey => self.open_settings_hotkey,
             HotkeyControl::ShowShortcuts => self.shortcuts,
             HotkeyControl::RestoreDefaults => self.restore_defaults,
         }
@@ -426,6 +444,10 @@ pub struct HotkeyWindowSurface<'a> {
     pub close_pins_value: &'a str,
     pub close_pins_recording: bool,
     pub close_pins_conflict: bool,
+    pub open_settings_caption: &'a str,
+    pub open_settings_value: &'a str,
+    pub open_settings_recording: bool,
+    pub open_settings_conflict: bool,
     pub hovered: Option<HotkeyControl>,
     pub pressed: Option<HotkeyControl>,
     pub focused: Option<HotkeyControl>,
@@ -440,17 +462,31 @@ pub enum SettingsControl {
     ExitToTray,
     LoupeZoomDecrease,
     LoupeZoomIncrease,
+    AnnotationColorPrev,
+    AnnotationColorNext,
+    AnnotationWidthDecrease,
+    AnnotationWidthIncrease,
+    PinOpacityDecrease,
+    PinOpacityIncrease,
+    RecordHistory,
     Update,
     AutoUpdate,
 }
 
 impl SettingsControl {
-    pub const TAB_ORDER: [SettingsControl; 9] = [
+    pub const TAB_ORDER: [SettingsControl; 16] = [
         SettingsControl::Autostart,
         SettingsControl::AutoUpdate,
         SettingsControl::HideUi,
         SettingsControl::LoupeZoomDecrease,
         SettingsControl::LoupeZoomIncrease,
+        SettingsControl::AnnotationColorPrev,
+        SettingsControl::AnnotationColorNext,
+        SettingsControl::AnnotationWidthDecrease,
+        SettingsControl::AnnotationWidthIncrease,
+        SettingsControl::PinOpacityDecrease,
+        SettingsControl::PinOpacityIncrease,
+        SettingsControl::RecordHistory,
         SettingsControl::DisableNotifications,
         SettingsControl::ExitProgram,
         SettingsControl::ExitToTray,
@@ -490,9 +526,25 @@ pub struct SettingsLayout {
     pub loupe_zoom_decrease: RectI,
     pub loupe_zoom_increase: RectI,
     loupe_zoom_value: RectI,
+    pub annotation_color: RectI,
+    pub annotation_color_prev: RectI,
+    pub annotation_color_next: RectI,
+    annotation_color_value: RectI,
+    pub annotation_width: RectI,
+    pub annotation_width_decrease: RectI,
+    pub annotation_width_increase: RectI,
+    annotation_width_value: RectI,
+    pub pin_opacity: RectI,
+    pub pin_opacity_decrease: RectI,
+    pub pin_opacity_increase: RectI,
+    pin_opacity_value: RectI,
+    pub record_history: RectI,
     pub update: RectI,
     pub auto_update: RectI,
-    pub groups: [RectI; 4],
+    pub groups: [RectI; SETTINGS_GROUP_COUNT],
+    /// Visible region below the header; rows scrolled outside are not hit.
+    pub viewport: RectI,
+    pub scroll_px: i32,
 }
 
 impl SettingsLayout {
@@ -505,12 +557,22 @@ impl SettingsLayout {
             SettingsControl::ExitToTray => self.exit_tray,
             SettingsControl::LoupeZoomDecrease => self.loupe_zoom_decrease,
             SettingsControl::LoupeZoomIncrease => self.loupe_zoom_increase,
+            SettingsControl::AnnotationColorPrev => self.annotation_color_prev,
+            SettingsControl::AnnotationColorNext => self.annotation_color_next,
+            SettingsControl::AnnotationWidthDecrease => self.annotation_width_decrease,
+            SettingsControl::AnnotationWidthIncrease => self.annotation_width_increase,
+            SettingsControl::PinOpacityDecrease => self.pin_opacity_decrease,
+            SettingsControl::PinOpacityIncrease => self.pin_opacity_increase,
+            SettingsControl::RecordHistory => self.record_history,
             SettingsControl::Update => self.update,
             SettingsControl::AutoUpdate => self.auto_update,
         }
     }
 
     pub fn hit_test(&self, point: PointI) -> Option<SettingsControl> {
+        if !self.viewport.contains_point(point) {
+            return None;
+        }
         SettingsControl::TAB_ORDER
             .into_iter()
             .find(|control| self.rect(*control).contains_point(point))
@@ -524,6 +586,8 @@ pub struct SettingsWindowSurface<'a> {
     pub dpi: u32,
     pub theme: Theme,
     pub header: HeaderSurface,
+    /// Vertical scroll offset in physical pixels (ADR-0053).
+    pub scroll_px: i32,
     pub autostart: bool,
     pub hide_ui: bool,
     pub disable_notifications: bool,
@@ -534,6 +598,17 @@ pub struct SettingsWindowSurface<'a> {
     pub loupe_zoom_label: &'a str,
     pub loupe_zoom_decrease_enabled: bool,
     pub loupe_zoom_increase_enabled: bool,
+    /// Default annotation color shown as a swatch (`0xAARRGGBB`).
+    pub annotation_color: u32,
+    /// Default annotation stroke width label, e.g. `3 px`.
+    pub annotation_width_label: &'a str,
+    pub annotation_width_decrease_enabled: bool,
+    pub annotation_width_increase_enabled: bool,
+    /// Default pin opacity label, e.g. `100%`.
+    pub pin_opacity_label: &'a str,
+    pub pin_opacity_decrease_enabled: bool,
+    pub pin_opacity_increase_enabled: bool,
+    pub record_history: bool,
     pub auto_update: bool,
     /// Version shown as the update row title, e.g. `当前版本 0.1.0`.
     pub update_title: &'a str,
@@ -579,7 +654,7 @@ const HOTKEY_ORDER: [MainControl; 12] = [
     MainControl::Hotkey(HotkeyControl::RestoreDefaults),
 ];
 
-const SETTINGS_ORDER: [MainControl; 14] = [
+const SETTINGS_ORDER: [MainControl; 21] = [
     MainControl::Tab(MainTab::Home),
     MainControl::Tab(MainTab::Hotkey),
     MainControl::Tab(MainTab::Settings),
@@ -590,6 +665,13 @@ const SETTINGS_ORDER: [MainControl; 14] = [
     MainControl::Setting(SettingsControl::HideUi),
     MainControl::Setting(SettingsControl::LoupeZoomDecrease),
     MainControl::Setting(SettingsControl::LoupeZoomIncrease),
+    MainControl::Setting(SettingsControl::AnnotationColorPrev),
+    MainControl::Setting(SettingsControl::AnnotationColorNext),
+    MainControl::Setting(SettingsControl::AnnotationWidthDecrease),
+    MainControl::Setting(SettingsControl::AnnotationWidthIncrease),
+    MainControl::Setting(SettingsControl::PinOpacityDecrease),
+    MainControl::Setting(SettingsControl::PinOpacityIncrease),
+    MainControl::Setting(SettingsControl::RecordHistory),
     MainControl::Setting(SettingsControl::DisableNotifications),
     MainControl::Setting(SettingsControl::ExitProgram),
     MainControl::Setting(SettingsControl::ExitToTray),
@@ -694,10 +776,10 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
     let label_gap = dip_px(CARD_LABEL_GAP_DIP, dpi);
     let keycap_width = dip_px(KEYCAP_WIDTH_DIP, dpi);
     let keycap_height = dip_px(KEYCAP_HEIGHT_DIP, dpi);
-    let mut cards = [RectI::new(left, row_top, left, row_top); 5];
-    let mut keys = [RectI::new(left, row_top, left, row_top); 5];
-    let mut titles = [RectI::new(left, row_top, left, row_top); 5];
-    for index in 0..5 {
+    let mut cards = [RectI::new(left, row_top, left, row_top); 6];
+    let mut keys = [RectI::new(left, row_top, left, row_top); 6];
+    let mut titles = [RectI::new(left, row_top, left, row_top); 6];
+    for index in 0..6 {
         let top = row_top + index as i32 * row_height;
         let card = RectI::new(left, top, right, top + row_height);
         cards[index] = card;
@@ -720,6 +802,7 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
         history_hotkey,
         toggle_main_hotkey,
         close_pins_hotkey,
+        open_settings_hotkey,
     ] = keys;
     let [
         hotkey_title,
@@ -727,8 +810,9 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
         history_hotkey_title,
         toggle_main_hotkey_title,
         close_pins_hotkey_title,
+        open_settings_hotkey_title,
     ] = titles;
-    let group_card = RectI::new(left, row_top, right, row_top + 5 * row_height);
+    let group_card = RectI::new(left, row_top, right, row_top + 6 * row_height);
     let footer_top = footer_top(height, dpi);
     let button_height = dip_px(FOOTER_BUTTON_HEIGHT_DIP, dpi);
     // Footer entries (ADR-0048): native shortcut reference on the left,
@@ -756,6 +840,8 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
         toggle_main_hotkey_title,
         close_pins_hotkey,
         close_pins_hotkey_title,
+        open_settings_hotkey,
+        open_settings_hotkey_title,
         shortcuts,
         restore_defaults,
         group_card,
@@ -763,18 +849,31 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
     }
 }
 
-pub fn settings_layout(width: u32, _height: u32, dpi: u32) -> SettingsLayout {
+/// Maximum vertical scroll offset of the settings content at `dpi` (ADR-0053).
+pub fn settings_max_scroll_px(dpi: u32) -> i32 {
+    let dpi = dpi.max(96);
+    let content_height = CONTENT_TOP_DIP
+        + SETTINGS_ROW_COUNT as i32 * SETTINGS_ROW_HEIGHT_DIP
+        + (SETTINGS_GROUP_COUNT as i32 - 1) * SETTINGS_GROUP_GAP_DIP
+        + SETTINGS_BOTTOM_MARGIN_DIP;
+    (dip_px(content_height, dpi) - dip_px(MAIN_CLIENT_HEIGHT_DIP, dpi)).max(0)
+}
+
+pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> SettingsLayout {
     let dpi = dpi.max(96);
     let width_i = i32::try_from(width).unwrap_or(0).max(0);
+    let height_i = i32::try_from(height).unwrap_or(0).max(0);
+    let scroll_px = scroll_px.clamp(0, settings_max_scroll_px(dpi));
     let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
     let left = margin;
     let right = (width_i - margin).max(left);
-    let row_top = dip_px(CONTENT_TOP_DIP, dpi);
+    let viewport_top = dip_px(CONTENT_TOP_DIP, dpi);
+    let row_top = viewport_top - scroll_px;
     let row_height = dip_px(SETTINGS_ROW_HEIGHT_DIP, dpi);
     let group_gap = dip_px(SETTINGS_GROUP_GAP_DIP, dpi);
     let control_inset = dip_px(CARD_CONTROL_INSET_DIP, dpi);
-    let mut rows = [RectI::new(left, row_top, right, row_top); 7];
-    let mut groups = [RectI::new(left, row_top, right, row_top); 4];
+    let mut rows = [RectI::new(left, row_top, right, row_top); SETTINGS_ROW_COUNT];
+    let mut groups = [RectI::new(left, row_top, right, row_top); SETTINGS_GROUP_COUNT];
     let mut top = row_top;
     for (group_index, (start, end)) in SETTINGS_GROUP_RANGES.into_iter().enumerate() {
         if group_index > 0 {
@@ -787,13 +886,17 @@ pub fn settings_layout(width: u32, _height: u32, dpi: u32) -> SettingsLayout {
         }
         groups[group_index] = RectI::new(left, group_top, right, top);
     }
-    // Rows are ordered by setting category: startup, screenshot,
-    // window/notifications, update.
+    // Rows are ordered by setting category: startup, screenshot/annotation,
+    // pin/history, window/notifications, update (ADR-0053).
     let [
         autostart,
         auto_update,
         hide_ui,
         loupe_zoom,
+        annotation_color,
+        annotation_width,
+        pin_opacity,
+        record_history,
         disable_notifications,
         exit_action,
         update,
@@ -819,19 +922,39 @@ pub fn settings_layout(width: u32, _height: u32, dpi: u32) -> SettingsLayout {
         option_top + option_height,
     );
 
-    let step_height = dip_px(28, dpi);
-    let step_top = loupe_zoom.top + (row_height - step_height).max(0) / 2;
-    let step_width = dip_px(28, dpi);
-    let step_value_width = dip_px(40, dpi);
-    let step_gap = dip_px(3, dpi);
-    let step_right = (loupe_zoom.right - control_inset).max(loupe_zoom.left);
-    let raise = |width: i32, right: i32| {
-        let left = (right - width).max(loupe_zoom.left);
-        RectI::new(left, step_top, right, step_top + step_height)
+    let stepper = |row: RectI| -> (RectI, RectI, RectI) {
+        let step_height = dip_px(28, dpi);
+        let step_top = row.top + (row_height - step_height).max(0) / 2;
+        let step_width = dip_px(28, dpi);
+        let step_value_width = dip_px(40, dpi);
+        let step_gap = dip_px(3, dpi);
+        let step_right = (row.right - control_inset).max(row.left);
+        let increase = RectI::new(
+            (step_right - step_width).max(row.left),
+            step_top,
+            step_right,
+            step_top + step_height,
+        );
+        let value = RectI::new(
+            (increase.left - step_gap - step_value_width).max(row.left),
+            step_top,
+            (increase.left - step_gap).max(row.left),
+            step_top + step_height,
+        );
+        let decrease = RectI::new(
+            (value.left - step_gap - step_width).max(row.left),
+            step_top,
+            (value.left - step_gap).max(row.left),
+            step_top + step_height,
+        );
+        (decrease, value, increase)
     };
-    let loupe_zoom_increase = raise(step_width, step_right);
-    let loupe_zoom_value = raise(step_value_width, loupe_zoom_increase.left - step_gap);
-    let loupe_zoom_decrease = raise(step_width, loupe_zoom_value.left - step_gap);
+    let (loupe_zoom_decrease, loupe_zoom_value, loupe_zoom_increase) = stepper(loupe_zoom);
+    let (annotation_color_prev, annotation_color_value, annotation_color_next) =
+        stepper(annotation_color);
+    let (annotation_width_decrease, annotation_width_value, annotation_width_increase) =
+        stepper(annotation_width);
+    let (pin_opacity_decrease, pin_opacity_value, pin_opacity_increase) = stepper(pin_opacity);
 
     SettingsLayout {
         autostart,
@@ -844,9 +967,24 @@ pub fn settings_layout(width: u32, _height: u32, dpi: u32) -> SettingsLayout {
         loupe_zoom_decrease,
         loupe_zoom_increase,
         loupe_zoom_value,
+        annotation_color,
+        annotation_color_prev,
+        annotation_color_next,
+        annotation_color_value,
+        annotation_width,
+        annotation_width_decrease,
+        annotation_width_increase,
+        annotation_width_value,
+        pin_opacity,
+        pin_opacity_decrease,
+        pin_opacity_increase,
+        pin_opacity_value,
+        record_history,
         update,
         auto_update,
         groups,
+        viewport: RectI::new(0, viewport_top, width_i, height_i),
+        scroll_px,
     }
 }
 
@@ -1767,7 +1905,7 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
 
     draw_window_header(dc, surface.width, dpi, unit, &fonts, &surface.header)?;
 
-    // Five hotkey rows, each its own list card (ADR-0044).
+    // Six hotkey rows grouped in one card (ADR-0044, ADR-0053).
     let hotkey_rows = [
         (
             "截图热键",
@@ -1828,6 +1966,18 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
             surface.close_pins_value,
             surface.close_pins_recording,
             surface.close_pins_conflict,
+        ),
+        (
+            "设置热键",
+            "打开设置页",
+            HotkeyControl::OpenSettingsHotkey,
+            RowGlyph::Settings,
+            TINT_GREEN,
+            layout.open_settings_hotkey,
+            surface.open_settings_caption,
+            surface.open_settings_value,
+            surface.open_settings_recording,
+            surface.open_settings_conflict,
         ),
     ];
     let gap = dip_px(CARD_LABEL_GAP_DIP, dpi);
@@ -1914,15 +2064,36 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
     let dc = canvas.memory.hdc;
     let unit = dpi as f32 / 96.0 * SS as f32;
     let fonts = Fonts::new(unit)?;
-    let layout = settings_layout(surface.width, surface.height, dpi);
+    let layout = settings_layout(surface.width, surface.height, dpi, surface.scroll_px);
 
     draw_window_header(dc, surface.width, dpi, unit, &fonts, &surface.header)?;
 
-    // Seven option rows grouped into four category-based phone-style cards
-    // (startup, screenshot, window/notifications, update; ADR-0047)
+    // Page content scrolls below the header (ADR-0053): clip every card, row
+    // and control to the viewport, then draw the scrollbar above the clip.
+    // SAFETY: `dc` is a live memory DC; SaveDC saves its current clip region.
+    let saved_dc = unsafe { SaveDC(dc) };
+    if saved_dc != 0 {
+        let viewport = layout.viewport;
+        // SAFETY: `dc` is a live memory DC and the rectangle is in its
+        // supersampled device coordinates.
+        unsafe {
+            IntersectClipRect(
+                dc,
+                ss(viewport.left),
+                ss(viewport.top),
+                ss(viewport.right),
+                ss(viewport.bottom),
+            );
+        }
+    }
+
+    // Five category-based phone-style groups with eleven rows (ADR-0047,
+    // ADR-0053): startup, screenshot/annotation, pin/history,
+    // window/notifications, update.
     for group in layout.groups {
         draw_group_card(dc, group, unit)?;
     }
+    let gap = dip_px(CARD_LABEL_GAP_DIP, dpi);
     let autostart_hovered = surface.hovered == Some(SettingsControl::Autostart);
     let autostart_pressed =
         surface.pressed == Some(SettingsControl::Autostart) && autostart_hovered;
@@ -1939,6 +2110,22 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         autostart_pressed,
         surface.focused == Some(SettingsControl::Autostart),
     )?;
+    let auto_update_hovered = surface.hovered == Some(SettingsControl::AutoUpdate);
+    let auto_update_pressed =
+        surface.pressed == Some(SettingsControl::AutoUpdate) && auto_update_hovered;
+    draw_option_row(
+        dc,
+        layout.auto_update,
+        unit,
+        &fonts,
+        RowGlyph::Update,
+        TINT_TEAL,
+        "启动时检查更新",
+        surface.auto_update,
+        auto_update_hovered,
+        auto_update_pressed,
+        surface.focused == Some(SettingsControl::AutoUpdate),
+    )?;
     let hide_ui_hovered = surface.hovered == Some(SettingsControl::HideUi);
     let hide_ui_pressed = surface.pressed == Some(SettingsControl::HideUi) && hide_ui_hovered;
     draw_option_row(
@@ -1954,6 +2141,180 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         hide_ui_pressed,
         surface.focused == Some(SettingsControl::HideUi),
     )?;
+
+    // Magnifier zoom row: shared row card plus the -/value/+ stepper.
+    let zoom_focused = matches!(
+        surface.focused,
+        Some(SettingsControl::LoupeZoomDecrease | SettingsControl::LoupeZoomIncrease)
+    );
+    draw_list_row(
+        dc,
+        layout.loupe_zoom,
+        layout.loupe_zoom_decrease.left - gap,
+        unit,
+        &fonts,
+        RowGlyph::Loupe,
+        TINT_VIOLET,
+        "放大镜倍数",
+        &fonts.row_title,
+        "",
+        col!(text_secondary),
+        false,
+        false,
+        zoom_focused,
+    )?;
+    draw_stepper_row(
+        dc,
+        layout.loupe_zoom_value,
+        layout.loupe_zoom_decrease,
+        layout.loupe_zoom_increase,
+        unit,
+        surface.loupe_zoom_label,
+        None,
+        surface.loupe_zoom_decrease_enabled,
+        surface.loupe_zoom_increase_enabled,
+        SettingsControl::LoupeZoomDecrease,
+        SettingsControl::LoupeZoomIncrease,
+        surface.hovered,
+        surface.pressed,
+        surface.focused,
+        &fonts,
+    )?;
+
+    // Default annotation color: shared row card plus a swatch stepper.
+    let color_focused = matches!(
+        surface.focused,
+        Some(SettingsControl::AnnotationColorPrev | SettingsControl::AnnotationColorNext)
+    );
+    draw_list_row(
+        dc,
+        layout.annotation_color,
+        layout.annotation_color_prev.left - gap,
+        unit,
+        &fonts,
+        RowGlyph::Palette,
+        TINT_RED,
+        "默认标注颜色",
+        &fonts.row_title,
+        "",
+        col!(text_secondary),
+        false,
+        false,
+        color_focused,
+    )?;
+    draw_stepper_row(
+        dc,
+        layout.annotation_color_value,
+        layout.annotation_color_prev,
+        layout.annotation_color_next,
+        unit,
+        "",
+        Some(surface.annotation_color),
+        true,
+        true,
+        SettingsControl::AnnotationColorPrev,
+        SettingsControl::AnnotationColorNext,
+        surface.hovered,
+        surface.pressed,
+        surface.focused,
+        &fonts,
+    )?;
+
+    // Default annotation stroke width.
+    let width_focused = matches!(
+        surface.focused,
+        Some(SettingsControl::AnnotationWidthDecrease | SettingsControl::AnnotationWidthIncrease)
+    );
+    draw_list_row(
+        dc,
+        layout.annotation_width,
+        layout.annotation_width_decrease.left - gap,
+        unit,
+        &fonts,
+        RowGlyph::Pen,
+        TINT_BLUE,
+        "默认标注线宽",
+        &fonts.row_title,
+        "",
+        col!(text_secondary),
+        false,
+        false,
+        width_focused,
+    )?;
+    draw_stepper_row(
+        dc,
+        layout.annotation_width_value,
+        layout.annotation_width_decrease,
+        layout.annotation_width_increase,
+        unit,
+        surface.annotation_width_label,
+        None,
+        surface.annotation_width_decrease_enabled,
+        surface.annotation_width_increase_enabled,
+        SettingsControl::AnnotationWidthDecrease,
+        SettingsControl::AnnotationWidthIncrease,
+        surface.hovered,
+        surface.pressed,
+        surface.focused,
+        &fonts,
+    )?;
+
+    // Default pin opacity for newly created pins.
+    let opacity_focused = matches!(
+        surface.focused,
+        Some(SettingsControl::PinOpacityDecrease | SettingsControl::PinOpacityIncrease)
+    );
+    draw_list_row(
+        dc,
+        layout.pin_opacity,
+        layout.pin_opacity_decrease.left - gap,
+        unit,
+        &fonts,
+        RowGlyph::Pin,
+        TINT_VIOLET,
+        "贴图默认透明度",
+        &fonts.row_title,
+        "",
+        col!(text_secondary),
+        false,
+        false,
+        opacity_focused,
+    )?;
+    draw_stepper_row(
+        dc,
+        layout.pin_opacity_value,
+        layout.pin_opacity_decrease,
+        layout.pin_opacity_increase,
+        unit,
+        surface.pin_opacity_label,
+        None,
+        surface.pin_opacity_decrease_enabled,
+        surface.pin_opacity_increase_enabled,
+        SettingsControl::PinOpacityDecrease,
+        SettingsControl::PinOpacityIncrease,
+        surface.hovered,
+        surface.pressed,
+        surface.focused,
+        &fonts,
+    )?;
+
+    let record_history_hovered = surface.hovered == Some(SettingsControl::RecordHistory);
+    let record_history_pressed =
+        surface.pressed == Some(SettingsControl::RecordHistory) && record_history_hovered;
+    draw_option_row(
+        dc,
+        layout.record_history,
+        unit,
+        &fonts,
+        RowGlyph::History,
+        TINT_TEAL,
+        "记录复制历史",
+        surface.record_history,
+        record_history_hovered,
+        record_history_pressed,
+        surface.focused == Some(SettingsControl::RecordHistory),
+    )?;
+
     let disable_notifications_hovered =
         surface.hovered == Some(SettingsControl::DisableNotifications);
     let disable_notifications_pressed = surface.pressed
@@ -1980,7 +2341,6 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
     let exit_tray_hovered = surface.hovered == Some(SettingsControl::ExitToTray);
     let exit_tray_pressed =
         surface.pressed == Some(SettingsControl::ExitToTray) && exit_tray_hovered;
-    let gap = dip_px(CARD_LABEL_GAP_DIP, dpi);
     draw_list_row(
         dc,
         layout.exit_action,
@@ -2041,40 +2401,6 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         )?;
     }
 
-    // Magnifier zoom row: shared row card plus the -/value/+ stepper.
-    let zoom_focused = matches!(
-        surface.focused,
-        Some(SettingsControl::LoupeZoomDecrease | SettingsControl::LoupeZoomIncrease)
-    );
-    draw_list_row(
-        dc,
-        layout.loupe_zoom,
-        layout.loupe_zoom_decrease.left - gap,
-        unit,
-        &fonts,
-        RowGlyph::Loupe,
-        TINT_VIOLET,
-        "放大镜倍数",
-        &fonts.row_title,
-        "",
-        col!(text_secondary),
-        false,
-        false,
-        zoom_focused,
-    )?;
-    draw_loupe_zoom_row(
-        dc,
-        &layout,
-        unit,
-        surface.loupe_zoom_label,
-        surface.loupe_zoom_decrease_enabled,
-        surface.loupe_zoom_increase_enabled,
-        surface.hovered,
-        surface.pressed,
-        surface.focused,
-        &fonts,
-    )?;
-
     // Update rows (ADR-0024)
     let update_hovered = surface.hovered == Some(SettingsControl::Update);
     let update_pressed = surface.pressed == Some(SettingsControl::Update) && update_hovered;
@@ -2092,24 +2418,79 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         update_pressed,
         surface.focused == Some(SettingsControl::Update),
     )?;
-    let auto_update_hovered = surface.hovered == Some(SettingsControl::AutoUpdate);
-    let auto_update_pressed =
-        surface.pressed == Some(SettingsControl::AutoUpdate) && auto_update_hovered;
-    draw_option_row(
-        dc,
-        layout.auto_update,
-        unit,
-        &fonts,
-        RowGlyph::Update,
-        TINT_TEAL,
-        "启动时检查更新",
-        surface.auto_update,
-        auto_update_hovered,
-        auto_update_pressed,
-        surface.focused == Some(SettingsControl::AutoUpdate),
-    )?;
+
+    if saved_dc != 0 {
+        // SAFETY: Restores the clip region saved before page content.
+        unsafe {
+            let _ = RestoreDC(dc, saved_dc);
+        }
+    }
+    draw_settings_scrollbar(dc, &layout, surface.width, dpi)?;
 
     downsample_canvas(&mut canvas, surface.width, surface.height)
+}
+
+/// Thin right-edge scrollbar shown while the settings page overflows.
+fn draw_settings_scrollbar(
+    dc: HDC,
+    layout: &SettingsLayout,
+    width: u32,
+    dpi: u32,
+) -> Result<(), WinError> {
+    let dpi = dpi.max(96);
+    let max_scroll = settings_max_scroll_px(dpi);
+    if max_scroll <= 0 {
+        return Ok(());
+    }
+    let width_i = i32::try_from(width).unwrap_or(0).max(0);
+    let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
+    let bar_width = dip_px(SCROLLBAR_WIDTH_DIP, dpi).max(1);
+    let center = width_i - margin / 2;
+    let left = (center - bar_width / 2).max(0);
+    let right = (left + bar_width).min(width_i);
+    let inset = dip_px(6, dpi);
+    let track_top = layout.viewport.top + inset;
+    let track_bottom = (layout.viewport.bottom - inset).max(track_top);
+    let track_height = track_bottom - track_top;
+    if track_height <= 0 || right <= left {
+        return Ok(());
+    }
+    let radius = bar_width as f32 * 0.5;
+    fill_round_rect_ss(
+        dc,
+        ss(left),
+        ss(track_top),
+        ss(right),
+        ss(track_bottom),
+        radius,
+        col!(divider),
+    )?;
+    let content_height = dip_px(
+        CONTENT_TOP_DIP
+            + SETTINGS_ROW_COUNT as i32 * SETTINGS_ROW_HEIGHT_DIP
+            + (SETTINGS_GROUP_COUNT as i32 - 1) * SETTINGS_GROUP_GAP_DIP
+            + SETTINGS_BOTTOM_MARGIN_DIP,
+        dpi,
+    );
+    let content_below_header = (content_height - layout.viewport.top).max(1);
+    let thumb_height =
+        ((track_height as i64 * track_height as i64) / i64::from(content_below_header)).clamp(
+            i64::from(dip_px(SCROLLBAR_MIN_THUMB_DIP, dpi).max(1)),
+            i64::from(track_height.max(1)),
+        ) as i32;
+    let travel = (track_height - thumb_height).max(0);
+    let thumb_top =
+        track_top + ((travel as i64 * i64::from(layout.scroll_px)) / i64::from(max_scroll)) as i32;
+    fill_round_rect_ss(
+        dc,
+        ss(left),
+        ss(thumb_top),
+        ss(right),
+        ss(thumb_top + thumb_height),
+        radius,
+        col!(checkbox_border),
+    )?;
+    Ok(())
 }
 
 mod header;
@@ -2121,8 +2502,8 @@ pub use header::{
     tab_bar_layout,
 };
 use rows::{
-    RowGlyph, draw_action_row, draw_group_card, draw_hotkey_keycap, draw_list_row,
-    draw_loupe_zoom_row, draw_option_row,
+    RowGlyph, draw_action_row, draw_group_card, draw_hotkey_keycap, draw_list_row, draw_option_row,
+    draw_stepper_row,
 };
 
 pub use history::{

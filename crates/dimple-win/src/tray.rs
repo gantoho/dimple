@@ -168,6 +168,7 @@ pub struct TrayHotkeys<'a> {
     pub history: Option<&'a str>,
     pub toggle_main: Option<&'a str>,
     pub close_pins: Option<&'a str>,
+    pub open_settings: Option<&'a str>,
 }
 
 fn menu_entries(hotkeys: &TrayHotkeys<'_>) -> Vec<MenuEntry> {
@@ -176,6 +177,7 @@ fn menu_entries(hotkeys: &TrayHotkeys<'_>) -> Vec<MenuEntry> {
     let history = hotkey_suffix(hotkeys.history);
     let toggle_main = hotkey_suffix(hotkeys.toggle_main).unwrap_or("未设置");
     let close_pins = hotkey_suffix(hotkeys.close_pins).unwrap_or("未设置");
+    let open_settings = hotkey_suffix(hotkeys.open_settings).unwrap_or("未设置");
     let pin_label = match pin {
         Some(hotkey) => format!("将剪贴板内容贴图\t{hotkey}"),
         None => "将剪贴板内容贴图".to_owned(),
@@ -202,6 +204,9 @@ fn menu_entries(hotkeys: &TrayHotkeys<'_>) -> Vec<MenuEntry> {
         },
         MenuEntry::Info {
             label: format!("关闭全部贴图\t{close_pins}"),
+        },
+        MenuEntry::Info {
+            label: format!("打开设置\t{open_settings}"),
         },
     ];
     for group in shortcuts::FIXED_SHORTCUT_GROUPS {
@@ -622,6 +627,7 @@ mod tests {
             history: None,
             toggle_main: Some("Alt+W"),
             close_pins: None,
+            open_settings: Some("Alt+S"),
         };
         let entries = menu_entries(&hotkeys);
         assert_eq!(
@@ -669,13 +675,13 @@ mod tests {
         );
         assert_eq!(
             children.len(),
-            6 + shortcuts::FIXED_SHORTCUT_GROUPS
+            7 + shortcuts::FIXED_SHORTCUT_GROUPS
                 .iter()
                 .map(|group| 1 + group.items.len())
                 .sum::<usize>()
         );
         assert_eq!(
-            &children[..6],
+            &children[..7],
             &[
                 MenuEntry::Info {
                     label: "全局热键".to_owned(),
@@ -694,6 +700,9 @@ mod tests {
                 },
                 MenuEntry::Info {
                     label: "关闭全部贴图\t未设置".to_owned(),
+                },
+                MenuEntry::Info {
+                    label: "打开设置\tAlt+S".to_owned(),
                 },
             ]
         );
@@ -754,6 +763,9 @@ mod tests {
             },
             MenuEntry::Info {
                 label: format!("关闭全部贴图\t{}", hotkeys.close_pins.unwrap_or("未设置")),
+            },
+            MenuEntry::Info {
+                label: format!("打开设置\t{}", hotkeys.open_settings.unwrap_or("未设置")),
             },
         ];
         for group in shortcuts::FIXED_SHORTCUT_GROUPS {

@@ -9,10 +9,10 @@ use dimple_render::clear_text_raster_cache;
 use dimple_render::overlay::{normalize_loupe_zoom, stepped_loupe_zoom};
 use dimple_win::app_ui::{
     HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
-    MAIN_CLIENT_WIDTH_DIP, MainAction, MainControl, MainTab, MainWindowSurface, SettingsControl,
-    SettingsWindowSurface, WindowAction, header_actions_layout, hotkey_layout, main_layout,
-    render_hotkey_window, render_main_window, render_settings_window, settings_layout,
-    tab_bar_layout,
+    MAIN_CLIENT_WIDTH_DIP, MainAction, MainControl, MainTab, MainWindowSurface,
+    SETTINGS_SCROLL_STEP_DIP, SettingsControl, SettingsWindowSurface, WindowAction,
+    header_actions_layout, hotkey_layout, main_layout, render_hotkey_window, render_main_window,
+    render_settings_window, settings_layout, settings_max_scroll_px, tab_bar_layout,
 };
 use dimple_win::client::present_window_frame;
 use dimple_win::dialog::{self, DialogIcon};
@@ -65,6 +65,10 @@ pub(in crate::app) const HOTKEY_TOGGLE_MAIN_ALT: i32 = 9;
 pub(in crate::app) const HOTKEY_CLOSE_PINS: i32 = 8;
 
 pub(in crate::app) const HOTKEY_CLOSE_PINS_ALT: i32 = 10;
+
+pub(in crate::app) const HOTKEY_OPEN_SETTINGS: i32 = 11;
+
+pub(in crate::app) const HOTKEY_OPEN_SETTINGS_ALT: i32 = 12;
 
 impl App {
     pub(in crate::app) fn create_ui(&mut self, show_main: bool) -> Result<(), StartupError> {
@@ -176,6 +180,29 @@ impl App {
         if close_pins_config_error.is_some() {
             self.context.config.hotkeys.close_pins = close_pins_text.clone();
         }
+        let configured_open_settings = self.context.config.hotkeys.open_settings.clone();
+        let default_open_settings =
+            HotkeyBinding::parse(crate::config::DEFAULT_OPEN_SETTINGS_HOTKEY).ok();
+        let (open_settings_hotkey, open_settings_config_error) = match configured_open_settings
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("") => (None, None),
+            Some(text) => match HotkeyBinding::parse(text) {
+                Ok(binding) => (Some(binding), None),
+                Err(error) => {
+                    log::warn!(
+                        "invalid configured open-settings hotkey; falling back to {default_open_settings:?}: {error}"
+                    );
+                    (default_open_settings, Some(error))
+                }
+            },
+        };
+        self.open_settings_hotkey = open_settings_hotkey;
+        let open_settings_text = open_settings_hotkey.map(|binding| binding.to_string());
+        if open_settings_config_error.is_some() {
+            self.context.config.hotkeys.open_settings = open_settings_text.clone();
+        }
 
         let bounds = main_window_bounds();
         let weak = self.this.clone();
@@ -236,6 +263,10 @@ impl App {
                 "配置中的关闭贴图热键无效，已回退到{fallback}：{error}"
             ));
         }
+        if let Some(error) = open_settings_config_error {
+            let fallback = open_settings_text.as_deref().unwrap_or("未设置");
+            setup_errors.push(format!("配置中的设置热键无效，已回退到{fallback}：{error}"));
+        }
         match capture_hotkey.register(handle, HOTKEY_CAPTURE) {
             Ok(()) => {
                 self.capture_hotkey_id = Some(HOTKEY_CAPTURE);
@@ -291,6 +322,18 @@ impl App {
                 Err(error) => {
                     log::warn!("failed to register close-pins hotkey {binding}: {error}");
                     setup_errors.push(format!("关闭贴图热键 {binding} 注册失败：{error}"));
+                }
+            }
+        }
+        if let Some(binding) = open_settings_hotkey {
+            match binding.register(handle, HOTKEY_OPEN_SETTINGS) {
+                Ok(()) => {
+                    self.open_settings_hotkey_id = Some(HOTKEY_OPEN_SETTINGS);
+                    log::info!("registered open-settings hotkey {binding}");
+                }
+                Err(error) => {
+                    log::warn!("failed to register open-settings hotkey {binding}: {error}");
+                    setup_errors.push(format!("设置热键 {binding} 注册失败：{error}"));
                 }
             }
         }
@@ -417,6 +460,8 @@ impl App {
                     self.toggle_main_window();
                 } else if Some(id) == self.close_pins_hotkey_id {
                     self.close_all_pins();
+                } else if Some(id) == self.open_settings_hotkey_id {
+                    self.open_settings();
                 }
                 return;
             }
@@ -433,6 +478,7 @@ impl App {
             }
             WindowEventKind::DpiChanged { .. } => {
                 self.reposition_main_bottom_right();
+                self.clamp_settings_scroll();
                 self.invalidate_main();
                 return;
             }
@@ -499,7 +545,72 @@ impl App {
                 virtual_key,
                 modifiers,
             } => self.on_main_key(virtual_key, modifiers),
+            WindowEventKind::MouseWheel { delta, .. }
+                if self.active_tab == MainTab::Settings && self.settings.is_some() =>
+            {
+                self.scroll_settings_by_wheel(delta);
+            }
             _ => {}
+        }
+    }
+
+    /// Scrolls the settings page with the mouse wheel (64 DIP per notch) when
+    /// the page is active (ADR-0053).
+    pub(in crate::app) fn scroll_settings_by_wheel(&mut self, delta: i32) {
+        let steps = delta / 120;
+        if steps == 0 {
+            return;
+        }
+        let Some(handle) = self.main_handle else {
+            return;
+        };
+        let dpi = handle.dpi();
+        let max_scroll = settings_max_scroll_px(dpi);
+        let step_px = scale_dip(SETTINGS_SCROLL_STEP_DIP, dpi);
+        let next = (self.settings_scroll - steps * step_px).clamp(0, max_scroll);
+        if next != self.settings_scroll {
+            self.settings_scroll = next;
+            self.main_hovered = None;
+            self.main_pressed = None;
+            self.invalidate_main();
+        }
+    }
+
+    fn clamp_settings_scroll(&mut self) {
+        let Some(handle) = self.main_handle else {
+            return;
+        };
+        let max_scroll = settings_max_scroll_px(handle.dpi());
+        self.settings_scroll = self.settings_scroll.clamp(0, max_scroll);
+    }
+
+    /// Adjusts the settings scroll offset so the focused row is fully visible
+    /// inside the settings viewport (ADR-0053).
+    fn ensure_settings_focus_visible(&mut self, control: MainControl) {
+        let MainControl::Setting(control) = control else {
+            return;
+        };
+        let Some(handle) = self.main_handle else {
+            return;
+        };
+        let Ok(size) = handle.client_size() else {
+            return;
+        };
+        let dpi = handle.dpi();
+        let max_scroll = settings_max_scroll_px(dpi);
+        let current = self.settings_scroll.clamp(0, max_scroll);
+        let layout = settings_layout(size.width, size.height, dpi, current);
+        let rect = layout.rect(control);
+        let viewport = layout.viewport;
+        let mut next = current;
+        if rect.top < viewport.top {
+            next -= viewport.top - rect.top;
+        } else if rect.bottom > viewport.bottom {
+            next += rect.bottom - viewport.bottom;
+        }
+        let next = next.clamp(0, max_scroll);
+        if next != self.settings_scroll {
+            self.settings_scroll = next;
         }
     }
 
@@ -591,6 +702,9 @@ impl App {
             None => MainControl::first_for_tab(self.active_tab),
         };
         self.main_focused = Some(next);
+        if self.active_tab == MainTab::Settings && self.settings.is_some() {
+            self.ensure_settings_focus_visible(next);
+        }
         self.invalidate_main();
     }
 
@@ -645,6 +759,7 @@ impl App {
             self.history_hotkey.is_some(),
             self.toggle_main_hotkey.is_some(),
             self.close_pins_hotkey.is_some(),
+            self.open_settings_hotkey.is_some(),
         ]
         .into_iter()
         .filter(|configured| *configured)
@@ -725,7 +840,8 @@ impl App {
             }
             MainTab::Settings => {
                 self.settings.as_ref()?;
-                settings_layout(size.width, size.height, dpi)
+                let scroll = self.settings_scroll.clamp(0, settings_max_scroll_px(dpi));
+                settings_layout(size.width, size.height, dpi, scroll)
                     .hit_test(point)
                     .map(MainControl::Setting)
             }
@@ -812,6 +928,8 @@ impl App {
                     describe(HotkeyField::ToggleMain, self.toggle_main_hotkey);
                 let (close_pins_caption, close_pins_value, close_pins_conflict) =
                     describe(HotkeyField::ClosePins, self.close_pins_hotkey);
+                let (open_settings_caption, open_settings_value, open_settings_conflict) =
+                    describe(HotkeyField::OpenSettings, self.open_settings_hotkey);
                 let surface = HotkeyWindowSurface {
                     width: size.width,
                     height: size.height,
@@ -843,6 +961,11 @@ impl App {
                     close_pins_recording: settings.recording
                         && settings.recording_target == Some(HotkeyField::ClosePins),
                     close_pins_conflict,
+                    open_settings_caption: &open_settings_caption,
+                    open_settings_value: &open_settings_value,
+                    open_settings_recording: settings.recording
+                        && settings.recording_target == Some(HotkeyField::OpenSettings),
+                    open_settings_conflict,
                     hovered: hotkey_control_of(self.main_hovered),
                     pressed: hotkey_control_of(self.main_pressed),
                     focused: hotkey_control_of(self.main_focused),
@@ -853,22 +976,42 @@ impl App {
                 let Some(settings) = self.settings.as_ref() else {
                     return;
                 };
-                let zoom = normalize_loupe_zoom(self.context.config.loupe_zoom);
+                let config = &self.context.config;
+                let zoom = normalize_loupe_zoom(config.loupe_zoom);
                 let loupe_zoom_label = format!("{zoom}×");
+                let annotation_color =
+                    crate::config::normalize_annotation_color(config.annotation_color);
+                let annotation_width =
+                    crate::config::normalize_annotation_width(config.annotation_width);
+                let pin_opacity = crate::config::normalize_pin_opacity(config.pin_opacity);
+                let annotation_width_label = format!("{annotation_width} px");
+                let pin_opacity_label = format!("{pin_opacity}%");
+                let scroll = self.settings_scroll.clamp(0, settings_max_scroll_px(dpi));
                 let surface = SettingsWindowSurface {
                     width: size.width,
                     height: size.height,
                     dpi,
                     theme: self.theme,
                     header,
-                    autostart: self.context.config.autostart,
-                    hide_ui: self.context.config.hide_ui_on_capture,
-                    disable_notifications: self.context.config.disable_notifications,
-                    exit_hides_to_tray: self.context.config.exit_button_hides_to_tray,
+                    scroll_px: scroll,
+                    autostart: config.autostart,
+                    hide_ui: config.hide_ui_on_capture,
+                    disable_notifications: config.disable_notifications,
+                    exit_hides_to_tray: config.exit_button_hides_to_tray,
                     loupe_zoom_label: &loupe_zoom_label,
                     loupe_zoom_decrease_enabled: stepped_loupe_zoom(zoom, -1) != zoom,
                     loupe_zoom_increase_enabled: stepped_loupe_zoom(zoom, 1) != zoom,
-                    auto_update: self.context.config.check_updates_on_start,
+                    annotation_color,
+                    annotation_width_label: &annotation_width_label,
+                    annotation_width_decrease_enabled: annotation_width
+                        > crate::config::ANNOTATION_WIDTH_MIN_DIP,
+                    annotation_width_increase_enabled: annotation_width
+                        < crate::config::ANNOTATION_WIDTH_MAX_DIP,
+                    pin_opacity_label: &pin_opacity_label,
+                    pin_opacity_decrease_enabled: pin_opacity > crate::config::PIN_OPACITY_MIN,
+                    pin_opacity_increase_enabled: pin_opacity < crate::config::PIN_OPACITY_MAX,
+                    record_history: config.record_copy_history,
+                    auto_update: config.check_updates_on_start,
                     update_title: &settings.update_title,
                     update_label: &settings.update_label,
                     hovered: setting_control_of(self.main_hovered),
@@ -1239,6 +1382,7 @@ impl App {
             self.history_hotkey_id = None;
             self.toggle_main_hotkey_id = None;
             self.close_pins_hotkey_id = None;
+            self.open_settings_hotkey_id = None;
             return;
         };
         if let Some(id) = self.capture_hotkey_id.take() {
@@ -1273,6 +1417,13 @@ impl App {
             if let Err(error) = hotkey::unregister(handle, id) {
                 if log_errors {
                     log::warn!("failed to unregister close-pins hotkey: {error}");
+                }
+            }
+        }
+        if let Some(id) = self.open_settings_hotkey_id.take() {
+            if let Err(error) = hotkey::unregister(handle, id) {
+                if log_errors {
+                    log::warn!("failed to unregister open-settings hotkey: {error}");
                 }
             }
         }
@@ -1395,6 +1546,9 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                                 state.history_hotkey.map(|binding| binding.to_string()),
                                 state.toggle_main_hotkey.map(|binding| binding.to_string()),
                                 state.close_pins_hotkey.map(|binding| binding.to_string()),
+                                state
+                                    .open_settings_hotkey
+                                    .map(|binding| binding.to_string()),
                             )
                         })
                 }
@@ -1406,6 +1560,7 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 history_hotkey,
                 toggle_main_hotkey,
                 close_pins_hotkey,
+                open_settings_hotkey,
             )) = prepared
             else {
                 return;
@@ -1418,6 +1573,7 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                     history: history_hotkey.as_deref(),
                     toggle_main: toggle_main_hotkey.as_deref(),
                     close_pins: close_pins_hotkey.as_deref(),
+                    open_settings: open_settings_hotkey.as_deref(),
                 };
                 tray::show_menu(owner, anchor, &hotkeys)
             };

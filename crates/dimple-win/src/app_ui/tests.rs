@@ -130,11 +130,13 @@ fn hotkey_layout_hit_tests_every_control() {
     assert_eq!(layout.row_card(0).bottom, 150);
     assert_eq!(layout.row_card(4).top, 294);
     assert_eq!(layout.row_card(4).bottom, 342);
+    assert_eq!(layout.row_card(5).top, 342);
+    assert_eq!(layout.row_card(5).bottom, 390);
     assert_eq!(layout.group_card.left, 16);
     assert_eq!(layout.group_card.right, MAIN_CLIENT_WIDTH_DIP - 16);
     assert_eq!(layout.group_card.top, 102);
-    assert_eq!(layout.group_card.bottom, 342);
-    for index in 1..5 {
+    assert_eq!(layout.group_card.bottom, 390);
+    for index in 1..6 {
         assert_eq!(
             layout.row_card(index).top,
             layout.row_card(index - 1).bottom
@@ -146,6 +148,7 @@ fn hotkey_layout_hit_tests_every_control() {
     assert_eq!(layout.history_hotkey_title.left, 72);
     assert_eq!(layout.toggle_main_hotkey_title.left, 72);
     assert_eq!(layout.close_pins_hotkey_title.left, 72);
+    assert_eq!(layout.open_settings_hotkey_title.left, 72);
     assert_eq!(layout.hotkey.left, MAIN_CLIENT_WIDTH_DIP - 162);
     assert_eq!(layout.hotkey.right, MAIN_CLIENT_WIDTH_DIP - 30);
     assert_eq!(layout.hotkey.width(), 132);
@@ -156,12 +159,15 @@ fn hotkey_layout_hit_tests_every_control() {
     assert_eq!(layout.history_hotkey.top, 206);
     assert_eq!(layout.toggle_main_hotkey.top, 254);
     assert_eq!(layout.close_pins_hotkey.top, 302);
+    assert_eq!(layout.open_settings_hotkey.top, 350);
+    assert_eq!(layout.open_settings_hotkey.bottom, 382);
     for control in [
         HotkeyControl::Hotkey,
         HotkeyControl::PinHotkey,
         HotkeyControl::HistoryHotkey,
         HotkeyControl::ToggleMainHotkey,
         HotkeyControl::ClosePinsHotkey,
+        HotkeyControl::OpenSettingsHotkey,
     ] {
         let rect = layout.rect(control);
         assert_eq!(rect.left, 238);
@@ -179,8 +185,8 @@ fn hotkey_layout_hit_tests_every_control() {
     assert_eq!(layout.restore_defaults.bottom, MAIN_CLIENT_HEIGHT_DIP - 10);
     assert!(layout.hotkey.left > layout.row_card(0).left);
     assert!(layout.hotkey.right < layout.row_card(0).right);
-    assert!(layout.shortcuts.top > layout.row_card(4).bottom);
-    assert!(layout.restore_defaults.top > layout.row_card(4).bottom);
+    assert!(layout.shortcuts.top > layout.row_card(5).bottom);
+    assert!(layout.restore_defaults.top > layout.row_card(5).bottom);
     for control in HotkeyControl::TAB_ORDER {
         let rect = layout.rect(control);
         assert!(rect.width() > 0 && rect.height() > 0);
@@ -204,10 +210,13 @@ fn hotkey_layout_hit_tests_every_control() {
 
 #[test]
 fn settings_layout_hit_tests_every_control() {
+    assert_eq!(settings_max_scroll_px(96), 200);
+    assert_eq!(settings_max_scroll_px(144), 300);
     let layout = settings_layout(
         SETTINGS_CLIENT_WIDTH_DIP as u32,
         SETTINGS_CLIENT_HEIGHT_DIP as u32,
         96,
+        0,
     );
     assert_eq!(layout.autostart.left, 16);
     assert_eq!(layout.autostart.right, MAIN_CLIENT_WIDTH_DIP - 16);
@@ -216,39 +225,54 @@ fn settings_layout_hit_tests_every_control() {
     // Startup group.
     assert_eq!(layout.auto_update.top, 150);
     assert_eq!(layout.auto_update.bottom, 198);
-    // Screenshot group.
+    // Screenshot/annotation group.
     assert_eq!(layout.hide_ui.top, 206);
     assert_eq!(layout.hide_ui.bottom, 254);
     assert_eq!(layout.loupe_zoom.top, 254);
     assert_eq!(layout.loupe_zoom.bottom, 302);
+    assert_eq!(layout.annotation_color.top, 302);
+    assert_eq!(layout.annotation_color.bottom, 350);
+    assert_eq!(layout.annotation_width.top, 350);
+    assert_eq!(layout.annotation_width.bottom, 398);
+    // Pin/history group.
+    assert_eq!(layout.pin_opacity.top, 406);
+    assert_eq!(layout.pin_opacity.bottom, 454);
+    assert_eq!(layout.record_history.top, 454);
+    assert_eq!(layout.record_history.bottom, 502);
     // Window/notifications group.
-    assert_eq!(layout.disable_notifications.top, 310);
-    assert_eq!(layout.disable_notifications.bottom, 358);
-    assert_eq!(layout.exit_action.top, 358);
-    assert_eq!(layout.exit_action.bottom, 406);
+    assert_eq!(layout.disable_notifications.top, 510);
+    assert_eq!(layout.disable_notifications.bottom, 558);
+    assert_eq!(layout.exit_action.top, 558);
+    assert_eq!(layout.exit_action.bottom, 606);
     // Update group.
-    assert_eq!(layout.update.top, 414);
-    assert_eq!(layout.update.bottom, 462);
+    assert_eq!(layout.update.top, 614);
+    assert_eq!(layout.update.bottom, 662);
     for row in [
         layout.autostart,
         layout.auto_update,
         layout.hide_ui,
         layout.loupe_zoom,
+        layout.annotation_color,
+        layout.annotation_width,
+        layout.pin_opacity,
+        layout.record_history,
         layout.disable_notifications,
         layout.exit_action,
         layout.update,
     ] {
         assert_eq!(row.height(), 48);
     }
-    // Four category section cards; rows stack without gaps inside a card.
+    // Five category section cards; rows stack without gaps inside a card.
     assert_eq!(layout.groups[0].top, 102);
     assert_eq!(layout.groups[0].bottom, 198);
     assert_eq!(layout.groups[1].top, 206);
-    assert_eq!(layout.groups[1].bottom, 302);
-    assert_eq!(layout.groups[2].top, 310);
-    assert_eq!(layout.groups[2].bottom, 406);
-    assert_eq!(layout.groups[3].top, 414);
-    assert_eq!(layout.groups[3].bottom, 462);
+    assert_eq!(layout.groups[1].bottom, 398);
+    assert_eq!(layout.groups[2].top, 406);
+    assert_eq!(layout.groups[2].bottom, 502);
+    assert_eq!(layout.groups[3].top, 510);
+    assert_eq!(layout.groups[3].bottom, 606);
+    assert_eq!(layout.groups[4].top, 614);
+    assert_eq!(layout.groups[4].bottom, 662);
     for group in layout.groups {
         assert_eq!(group.left, 16);
         assert_eq!(group.right, MAIN_CLIENT_WIDTH_DIP - 16);
@@ -259,8 +283,8 @@ fn settings_layout_hit_tests_every_control() {
     assert_eq!(layout.exit_tray.left, 258);
     assert_eq!(layout.exit_tray.right, 370);
     assert_eq!(layout.exit_program.height(), 30);
-    assert_eq!(layout.exit_program.top, 367);
-    assert_eq!(layout.exit_tray.top, 367);
+    assert_eq!(layout.exit_program.top, 567);
+    assert_eq!(layout.exit_tray.top, 567);
     assert_eq!(layout.exit_tray.right, layout.exit_action.right - 14);
     assert_eq!(layout.loupe_zoom_decrease.left, 268);
     assert_eq!(layout.loupe_zoom_decrease.right, 296);
@@ -271,22 +295,61 @@ fn settings_layout_hit_tests_every_control() {
     assert_eq!(layout.loupe_zoom_increase.right, 370);
     assert_eq!(layout.loupe_zoom_value.top, 264);
     assert!(layout.loupe_zoom_increase.right < layout.loupe_zoom.right);
-    // Settings apply immediately and the footer is gone (ADR-0048): the last
-    // group ends at 462 DIP with an 18 DIP bottom margin inside the 480 DIP
-    // shared window height.
+    assert_eq!(layout.annotation_color_prev.left, 268);
+    assert_eq!(layout.annotation_color_next.right, 370);
+    assert_eq!(layout.annotation_width_decrease.left, 268);
+    assert_eq!(layout.annotation_width_increase.right, 370);
+    assert_eq!(layout.pin_opacity_decrease.left, 268);
+    assert_eq!(layout.pin_opacity_increase.right, 370);
+    // The content scrolls below the 102 DIP header inside the fixed 480 DIP
+    // window (ADR-0053).
     assert_eq!(MAIN_CLIENT_HEIGHT_DIP, 480);
-    assert_eq!(layout.groups[3].bottom, 462);
-    assert_eq!(MAIN_CLIENT_HEIGHT_DIP - layout.groups[3].bottom, 18);
-    for control in SettingsControl::TAB_ORDER {
-        let rect = layout.rect(control);
-        assert!(rect.width() > 0 && rect.height() > 0);
-        let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
-        assert_eq!(layout.hit_test(center), Some(control));
+    assert_eq!(layout.viewport.top, 102);
+    assert_eq!(layout.viewport.bottom, 480);
+    assert_eq!(layout.scroll_px, 0);
+    let mut seen = [false; 16];
+    for scroll in [0, 200] {
+        let scrolled = settings_layout(
+            SETTINGS_CLIENT_WIDTH_DIP as u32,
+            SETTINGS_CLIENT_HEIGHT_DIP as u32,
+            96,
+            scroll,
+        );
+        assert_eq!(scrolled.scroll_px, scroll);
+        for (index, control) in SettingsControl::TAB_ORDER.into_iter().enumerate() {
+            let rect = scrolled.rect(control);
+            assert!(rect.width() > 0 && rect.height() > 0);
+            let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
+            if scrolled.viewport.contains_point(center) {
+                assert_eq!(scrolled.hit_test(center), Some(control));
+                seen[index] = true;
+            }
+        }
+        // Rows scrolled above the viewport are not hit-testable.
+        let above = scrolled.rect(SettingsControl::Autostart);
+        if scroll > 0 {
+            assert!(above.bottom <= scrolled.viewport.top);
+            let above_center = PointI::new(
+                above.left + above.width() / 2,
+                above.top + above.height() / 2,
+            );
+            assert_eq!(scrolled.hit_test(above_center), None);
+        }
     }
+    assert!(seen.iter().all(|hit| *hit));
     assert_eq!(layout.hit_test(PointI::new(4, 4)), None);
-    assert_eq!(layout.hit_test(PointI::new(300, 470)), None);
+    assert_eq!(layout.hit_test(PointI::new(300, 500)), None);
     assert!(layout.autostart.bottom < layout.hide_ui.top);
-    let scaled = settings_layout(780, 450, 144);
+    // The scroll offset is clamped to the maximum.
+    let clamped = settings_layout(
+        SETTINGS_CLIENT_WIDTH_DIP as u32,
+        SETTINGS_CLIENT_HEIGHT_DIP as u32,
+        96,
+        9999,
+    );
+    assert_eq!(clamped.scroll_px, 200);
+    assert_eq!(clamped.autostart.bottom, layout.autostart.bottom - 200);
+    let scaled = settings_layout(780, 450, 144, 0);
     assert_eq!(scaled.autostart.left, 24);
     assert_eq!(scaled.autostart.right, 780 - 24);
     assert_eq!(scaled.autostart.height(), 72);
@@ -315,7 +378,15 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         HotkeyControl::ClosePinsHotkey.next(false),
+        HotkeyControl::OpenSettingsHotkey
+    );
+    assert_eq!(
+        HotkeyControl::OpenSettingsHotkey.next(false),
         HotkeyControl::ShowShortcuts
+    );
+    assert_eq!(
+        HotkeyControl::OpenSettingsHotkey.next(true),
+        HotkeyControl::ClosePinsHotkey
     );
     assert_eq!(
         HotkeyControl::ShowShortcuts.next(false),
@@ -332,6 +403,18 @@ fn control_tab_orders_cycle_both_ways() {
     assert_eq!(
         SettingsControl::AutoUpdate.next(false),
         SettingsControl::HideUi
+    );
+    assert_eq!(
+        SettingsControl::LoupeZoomIncrease.next(false),
+        SettingsControl::AnnotationColorPrev
+    );
+    assert_eq!(
+        SettingsControl::AnnotationWidthIncrease.next(false),
+        SettingsControl::PinOpacityDecrease
+    );
+    assert_eq!(
+        SettingsControl::RecordHistory.next(false),
+        SettingsControl::DisableNotifications
     );
     assert_eq!(
         SettingsControl::Autostart.next(true),
@@ -546,6 +629,10 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         close_pins_value: "Alt+X",
         close_pins_recording: false,
         close_pins_conflict: false,
+        open_settings_caption: "当前热键",
+        open_settings_value: "Alt+S",
+        open_settings_recording: false,
+        open_settings_conflict: false,
         hovered: Some(HotkeyControl::RestoreDefaults),
         pressed: None,
         focused: Some(HotkeyControl::Hotkey),
@@ -573,12 +660,13 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         hotkey.data()[page_index..page_index + 3]
     );
 
-    let settings_surface = SettingsWindowSurface {
+    let mut settings_surface = SettingsWindowSurface {
         width: SETTINGS_CLIENT_WIDTH_DIP as u32,
         height: SETTINGS_CLIENT_HEIGHT_DIP as u32,
         dpi: 96,
         theme: Theme::Light,
         header: sample_header(MainTab::Settings),
+        scroll_px: 0,
         autostart: true,
         hide_ui: false,
         disable_notifications: false,
@@ -586,6 +674,14 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         loupe_zoom_label: "8×",
         loupe_zoom_decrease_enabled: true,
         loupe_zoom_increase_enabled: false,
+        annotation_color: 0xFFFF3B30,
+        annotation_width_label: "3 px",
+        annotation_width_decrease_enabled: true,
+        annotation_width_increase_enabled: true,
+        pin_opacity_label: "100%",
+        pin_opacity_decrease_enabled: true,
+        pin_opacity_increase_enabled: false,
+        record_history: true,
         auto_update: false,
         update_title: "当前版本 0.1.0",
         update_label: "检查更新",
@@ -604,20 +700,41 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         MAIN_CLIENT_WIDTH_DIP as u32,
         MAIN_CLIENT_HEIGHT_DIP as u32,
         96,
+        0,
     );
-    // Default exit-button choice (exit the program) is the filled option.
-    assert_accent_at(&settings, settings_geometry.exit_program);
-    // With the footer removed (ADR-0048), the bottom margin shows the page
-    // background rather than any button or status card.
+    // At scroll 0 the bottom of the window still shows the pin/history card
+    // (clipped by the viewport), not the page background.
     let bottom_pixel = &settings.data()[(470 * settings.width() as usize + 200) * 4..][..3];
     let margin_pixel = &settings.data()[(470 * settings.width() as usize + 8) * 4..][..3];
+    assert_ne!(bottom_pixel, margin_pixel);
+    // Scrolled to the bottom, the exit options and update group are visible
+    // and the 18 DIP bottom margin shows the page background again.
+    settings_surface.scroll_px = settings_max_scroll_px(96);
+    let scrolled = render_settings_window(&settings_surface).expect("render scrolled settings");
+    assert_active_tab_pill(&scrolled, tabs.settings);
+    let scrolled_geometry = settings_layout(
+        MAIN_CLIENT_WIDTH_DIP as u32,
+        MAIN_CLIENT_HEIGHT_DIP as u32,
+        96,
+        settings_max_scroll_px(96),
+    );
+    assert_accent_at(&scrolled, scrolled_geometry.exit_program);
+    let bottom_pixel = &scrolled.data()[(470 * scrolled.width() as usize + 200) * 4..][..3];
+    let margin_pixel = &scrolled.data()[(470 * scrolled.width() as usize + 8) * 4..][..3];
     assert_eq!(bottom_pixel, margin_pixel);
+    // The scrollbar track/thumb is drawn in the right margin.
+    let bar_index = (300 * scrolled.width() as usize + 392) * 4;
+    let page_index = (300 * scrolled.width() as usize + 396) * 4;
+    assert_ne!(
+        scrolled.data()[bar_index..bar_index + 3],
+        scrolled.data()[page_index..page_index + 3]
+    );
 
     let mut tray_surface = settings_surface;
     tray_surface.exit_hides_to_tray = true;
     let tray_settings = render_settings_window(&tray_surface).expect("render tray settings");
-    assert_ne!(tray_settings.data(), settings.data());
-    assert_accent_at(&tray_settings, settings_geometry.exit_tray);
+    assert_ne!(tray_settings.data(), scrolled.data());
+    assert_accent_at(&tray_settings, scrolled_geometry.exit_tray);
     assert_eq!(
         settings_geometry.exit_action.width(),
         MAIN_CLIENT_WIDTH_DIP - 32

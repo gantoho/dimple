@@ -29,14 +29,14 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_CONTROL, VK_F4, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW, GetShellWindow,
     GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HTCLIENT, IDC_ARROW,
     IDI_APPLICATION, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, LoadIconW, MSG,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_MINIMIZE,
+    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_CLOSE, SC_MINIMIZE,
     SHOW_WINDOW_CMD, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
@@ -1056,6 +1056,12 @@ unsafe extern "system" fn window_proc(
             if (wparam.0 & 0xFFF0) == SC_MINIMIZE as usize {
                 queue_event(event(WindowEventKind::Minimize));
                 LRESULT(0)
+            } else if stored_window_kind(hwnd) == Some(StoredWindowKind::Pin)
+                && (wparam.0 & 0xFFF0) == SC_CLOSE as usize
+            {
+                // Pins close via Alt+Shift+D, double-click, or the context
+                // menu; Alt+F4 / SC_CLOSE is ignored (ADR-0054).
+                LRESULT(0)
             } else {
                 default_proc(hwnd, message, wparam, lparam)
             }
@@ -1105,9 +1111,18 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_SYSKEYDOWN => {
+            let virtual_key = wparam.0 as u32;
+            let modifiers = current_key_modifiers();
+            if stored_window_kind(hwnd) == Some(StoredWindowKind::Pin)
+                && virtual_key == VK_F4.0 as u32
+                && modifiers.alt
+            {
+                // Alt+F4 must not close pins (ADR-0054).
+                return LRESULT(0);
+            }
             queue_event(event(WindowEventKind::KeyDown {
-                virtual_key: wparam.0 as u32,
-                modifiers: current_key_modifiers(),
+                virtual_key,
+                modifiers,
             }));
             default_proc(hwnd, message, wparam, lparam)
         }

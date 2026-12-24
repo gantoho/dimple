@@ -17,13 +17,53 @@ use thiserror::Error;
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 /// Default clipboard-pin hotkey; an empty (`null`) configuration disables it.
-pub const DEFAULT_PIN_CLIPBOARD_HOTKEY: &str = "Alt+P";
+pub const DEFAULT_PIN_CLIPBOARD_HOTKEY: &str = "Alt+E";
 /// Default copy-history panel hotkey; an empty (`null`) configuration disables it.
-pub const DEFAULT_HISTORY_HOTKEY: &str = "Alt+H";
+pub const DEFAULT_HISTORY_HOTKEY: &str = "Alt+V";
 /// Default main-window show/hide hotkey; an empty (`null`) configuration disables it.
 pub const DEFAULT_TOGGLE_MAIN_HOTKEY: &str = "Alt+W";
 /// Default close-all-pins hotkey; an empty (`null`) configuration disables it.
-pub const DEFAULT_CLOSE_PINS_HOTKEY: &str = "Alt+X";
+pub const DEFAULT_CLOSE_PINS_HOTKEY: &str = "Alt+D";
+/// Default open-settings hotkey; an empty (`null`) configuration disables it.
+pub const DEFAULT_OPEN_SETTINGS_HOTKEY: &str = "Alt+S";
+
+/// Preset annotation colors shared by the toolbar palette and settings page.
+pub const ANNOTATION_COLOR_PRESETS: [u32; 5] =
+    [0xFFFF3B30, 0xFFFFCC00, 0xFF34C759, 0xFF0A84FF, 0xFF111111];
+/// Default annotation color used by new sessions (ADR-0053).
+pub const DEFAULT_ANNOTATION_COLOR: u32 = 0xFFFF3B30;
+/// Annotation stroke width bounds in DIP (ADR-0053).
+pub const ANNOTATION_WIDTH_MIN_DIP: i32 = 1;
+pub const ANNOTATION_WIDTH_MAX_DIP: i32 = 24;
+pub const DEFAULT_ANNOTATION_WIDTH_DIP: i32 = 3;
+/// Pin opacity bounds in percent (interaction spec 5, ADR-0053).
+pub const PIN_OPACITY_MIN: i32 = 20;
+pub const PIN_OPACITY_MAX: i32 = 100;
+pub const PIN_OPACITY_STEP: i32 = 10;
+/// Default opacity for newly created pins (ADR-0053).
+pub const DEFAULT_PIN_OPACITY: i32 = 100;
+
+/// Normalizes a configured annotation color to one of the presets.
+pub fn normalize_annotation_color(value: u32) -> u32 {
+    if ANNOTATION_COLOR_PRESETS.contains(&value) {
+        value
+    } else {
+        DEFAULT_ANNOTATION_COLOR
+    }
+}
+
+/// Normalizes a configured annotation width into the supported range.
+pub fn normalize_annotation_width(value: i32) -> i32 {
+    value.clamp(ANNOTATION_WIDTH_MIN_DIP, ANNOTATION_WIDTH_MAX_DIP)
+}
+
+/// Normalizes a configured pin opacity into the supported range and snaps it
+/// to the 10% step used by Ctrl+wheel and the settings stepper.
+pub fn normalize_pin_opacity(value: i32) -> i32 {
+    let clamped = value.clamp(PIN_OPACITY_MIN, PIN_OPACITY_MAX);
+    let stepped = ((clamped + PIN_OPACITY_STEP / 2) / PIN_OPACITY_STEP) * PIN_OPACITY_STEP;
+    stepped.clamp(PIN_OPACITY_MIN, PIN_OPACITY_MAX)
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -71,6 +111,15 @@ pub struct AppConfig {
     /// exiting the process (ADR-0046). Off by default so the button keeps
     /// exiting the program; the tray menu "退出" always exits.
     pub exit_button_hides_to_tray: bool,
+    /// Default annotation color and stroke width for capture/edit sessions
+    /// (ADR-0053). Changes apply immediately to the current style and persist.
+    pub annotation_color: u32,
+    pub annotation_width: i32,
+    /// Opacity applied to newly created pins (ADR-0053).
+    pub pin_opacity: i32,
+    /// When false, new copies are not appended to the in-memory copy history
+    /// (existing entries remain available; ADR-0053).
+    pub record_copy_history: bool,
 }
 
 impl Default for AppConfig {
@@ -86,6 +135,10 @@ impl Default for AppConfig {
             disable_notifications: false,
             loupe_zoom: LOUPE_DEFAULT_ZOOM,
             exit_button_hides_to_tray: false,
+            annotation_color: DEFAULT_ANNOTATION_COLOR,
+            annotation_width: DEFAULT_ANNOTATION_WIDTH_DIP,
+            pin_opacity: DEFAULT_PIN_OPACITY,
+            record_copy_history: true,
         }
     }
 }
@@ -98,6 +151,7 @@ pub struct HotkeyConfig {
     pub history: Option<String>,
     pub toggle_main: Option<String>,
     pub close_pins: Option<String>,
+    pub open_settings: Option<String>,
 }
 
 impl Default for HotkeyConfig {
@@ -108,6 +162,7 @@ impl Default for HotkeyConfig {
             history: Some(DEFAULT_HISTORY_HOTKEY.to_owned()),
             toggle_main: Some(DEFAULT_TOGGLE_MAIN_HOTKEY.to_owned()),
             close_pins: Some(DEFAULT_CLOSE_PINS_HOTKEY.to_owned()),
+            open_settings: Some(DEFAULT_OPEN_SETTINGS_HOTKEY.to_owned()),
         }
     }
 }
@@ -181,6 +236,9 @@ impl AppConfig {
                     });
                 }
                 config.loupe_zoom = normalize_loupe_zoom(config.loupe_zoom);
+                config.annotation_color = normalize_annotation_color(config.annotation_color);
+                config.annotation_width = normalize_annotation_width(config.annotation_width);
+                config.pin_opacity = normalize_pin_opacity(config.pin_opacity);
                 Ok(LoadedConfig {
                     config,
                     source: ConfigSource::Loaded,
@@ -279,11 +337,11 @@ mod tests {
     fn defaults_match_the_interaction_contract() {
         let config = AppConfig::default();
         assert_eq!(config.schema_version, CONFIG_SCHEMA_VERSION);
-        assert_eq!(config.hotkeys.capture, "Alt+D");
-        assert_eq!(config.hotkeys.pin_clipboard.as_deref(), Some("Alt+P"));
-        assert_eq!(config.hotkeys.history.as_deref(), Some("Alt+H"));
+        assert_eq!(config.hotkeys.capture, "Alt+Q");
+        assert_eq!(config.hotkeys.pin_clipboard.as_deref(), Some("Alt+E"));
+        assert_eq!(config.hotkeys.history.as_deref(), Some("Alt+V"));
         assert_eq!(config.hotkeys.toggle_main.as_deref(), Some("Alt+W"));
-        assert_eq!(config.hotkeys.close_pins.as_deref(), Some("Alt+X"));
+        assert_eq!(config.hotkeys.close_pins.as_deref(), Some("Alt+D"));
         assert!(!config.autostart);
         assert!(config.hide_ui_on_capture);
         assert!(!config.exit_button_hides_to_tray);
@@ -347,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_history_hotkey_defaults_to_alt_h() {
+    fn missing_history_hotkey_defaults_to_alt_v() {
         let dir = test_dir("history-default");
         let path = dir.join("settings.json");
         fs::write(
@@ -463,6 +521,86 @@ mod tests {
         assert_eq!(loaded.config, AppConfig::default());
         assert_eq!(loaded.source, ConfigSource::Unsupported { found: 99 });
         assert_eq!(fs::read(&path).expect("original still exists"), original);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_defaults_and_normalization_follow_adr_0053() {
+        let config = AppConfig::default();
+        assert_eq!(
+            config.hotkeys.open_settings.as_deref(),
+            Some(DEFAULT_OPEN_SETTINGS_HOTKEY)
+        );
+        assert_eq!(config.annotation_color, DEFAULT_ANNOTATION_COLOR);
+        assert_eq!(config.annotation_width, DEFAULT_ANNOTATION_WIDTH_DIP);
+        assert_eq!(config.pin_opacity, DEFAULT_PIN_OPACITY);
+        assert!(config.record_copy_history);
+
+        assert_eq!(normalize_annotation_color(0xFFFFCC00), 0xFFFFCC00);
+        assert_eq!(
+            normalize_annotation_color(0xFF123456),
+            DEFAULT_ANNOTATION_COLOR
+        );
+        assert_eq!(normalize_annotation_width(0), ANNOTATION_WIDTH_MIN_DIP);
+        assert_eq!(normalize_annotation_width(99), ANNOTATION_WIDTH_MAX_DIP);
+        assert_eq!(normalize_annotation_width(7), 7);
+        assert_eq!(normalize_pin_opacity(5), PIN_OPACITY_MIN);
+        assert_eq!(normalize_pin_opacity(24), 20);
+        assert_eq!(normalize_pin_opacity(26), 30);
+        assert_eq!(normalize_pin_opacity(150), PIN_OPACITY_MAX);
+
+        let dir = test_dir("adr-0053-normalize");
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            br#"{
+                "schema_version": 1,
+                "hotkeys": { "capture": "Alt+D", "pin_clipboard": "Alt+P" },
+                "annotation_color": 305419896,
+                "annotation_width": 99,
+                "pin_opacity": 26,
+                "record_copy_history": false
+            }"#,
+        )
+        .expect("write config with new fields");
+        let loaded = AppConfig::load(&path).expect("load config");
+        assert_eq!(loaded.source, ConfigSource::Loaded);
+        assert_eq!(
+            loaded.config.hotkeys.open_settings.as_deref(),
+            Some("Alt+S")
+        );
+        assert_eq!(loaded.config.annotation_color, DEFAULT_ANNOTATION_COLOR);
+        assert_eq!(loaded.config.annotation_width, ANNOTATION_WIDTH_MAX_DIP);
+        assert_eq!(loaded.config.pin_opacity, 30);
+        assert!(!loaded.config.record_copy_history);
+
+        // Missing new fields fall back to their defaults.
+        fs::write(
+            &path,
+            br#"{
+                "schema_version": 1,
+                "hotkeys": { "capture": "Alt+D", "pin_clipboard": "Alt+P" }
+            }"#,
+        )
+        .expect("write legacy config");
+        let loaded = AppConfig::load(&path).expect("load legacy config");
+        assert_eq!(loaded.config.annotation_color, DEFAULT_ANNOTATION_COLOR);
+        assert_eq!(loaded.config.annotation_width, DEFAULT_ANNOTATION_WIDTH_DIP);
+        assert_eq!(loaded.config.pin_opacity, DEFAULT_PIN_OPACITY);
+        assert!(loaded.config.record_copy_history);
+
+        // Round-trip preserves every new field.
+        let config = AppConfig {
+            annotation_color: ANNOTATION_COLOR_PRESETS[2],
+            annotation_width: 9,
+            pin_opacity: 60,
+            record_copy_history: false,
+            ..AppConfig::default()
+        };
+        config.save(&path).expect("save config");
+        let loaded = AppConfig::load(&path).expect("reload config");
+        assert_eq!(loaded.config, config);
 
         let _ = fs::remove_dir_all(dir);
     }

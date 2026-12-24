@@ -22,8 +22,8 @@ use dimple_win::window::{KeyModifiers, Window, WindowEvent, WindowEventKind};
 
 use crate::app::{
     App, Effect, MSG_HISTORY_BACKDROP_READY, MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY,
-    MSG_HISTORY_THUMBNAIL_READY, Phase, VK_C, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
-    scale_dip,
+    MSG_HISTORY_THUMBNAIL_READY, Phase, VK_C, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_RETURN, VK_UP, scale_dip,
 };
 use crate::jobs;
 use crate::jobs::JobHandle;
@@ -1248,6 +1248,9 @@ impl App {
     }
 
     pub(in crate::app) fn record_copy_history(&mut self, entry: CopyHistoryEntry) {
+        if !self.context.config.record_copy_history {
+            return;
+        }
         self.copy_history.record(entry);
         if self.history_visible {
             let previous = self.history_selected.clone();
@@ -1464,6 +1467,25 @@ impl App {
             VK_OEM_PLUS | VK_ADD => self.zoom_history_preview_by(1),
             VK_OEM_MINUS | VK_SUBTRACT => self.zoom_history_preview_by(-1),
             VK_0 | VK_NUMPAD0 => self.reset_history_preview_zoom(),
+            VK_HOME => {
+                let len = self.copy_history.len();
+                if len == 0 {
+                    return;
+                }
+                self.select_history_entry(0);
+                self.ensure_history_index_visible(0);
+                self.invalidate_history_panel();
+            }
+            VK_END => {
+                let len = self.copy_history.len();
+                if len == 0 {
+                    return;
+                }
+                let index = len - 1;
+                self.select_history_entry(index);
+                self.ensure_history_index_visible(index);
+                self.invalidate_history_panel();
+            }
             VK_UP => {
                 let len = self.copy_history.len();
                 if len == 0 {

@@ -5,26 +5,26 @@ use std::fmt;
 use thiserror::Error;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    UnregisterHotKey, VK_D,
+    UnregisterHotKey, VK_Q,
 };
 
 use crate::error::{WinError, WinResultExt};
 use crate::window::{KeyModifiers, WindowHandle};
 
 /// Default capture hotkey used when configuration is missing or invalid.
-pub const DEFAULT_CAPTURE_HOTKEY: &str = "Alt+D";
+pub const DEFAULT_CAPTURE_HOTKEY: &str = "Alt+Q";
 
 /// Default clipboard-pin hotkey; the binding itself remains optional.
-pub const DEFAULT_PIN_HOTKEY: &str = "Alt+P";
+pub const DEFAULT_PIN_HOTKEY: &str = "Alt+E";
 
 /// Default copy-history panel hotkey; the binding itself remains optional.
-pub const DEFAULT_HISTORY_HOTKEY: &str = "Alt+H";
+pub const DEFAULT_HISTORY_HOTKEY: &str = "Alt+V";
 
 /// Default main-window show/hide hotkey; the binding itself remains optional.
 pub const DEFAULT_TOGGLE_MAIN_HOTKEY: &str = "Alt+W";
 
 /// Default close-all-pins hotkey; the binding itself remains optional.
-pub const DEFAULT_CLOSE_PINS_HOTKEY: &str = "Alt+X";
+pub const DEFAULT_CLOSE_PINS_HOTKEY: &str = "Alt+D";
 
 const MOD_ALT_CODE: u32 = MOD_ALT.0;
 const MOD_CONTROL_CODE: u32 = MOD_CONTROL.0;
@@ -42,7 +42,7 @@ impl Default for HotkeyBinding {
     fn default() -> Self {
         Self {
             modifiers: MOD_ALT_CODE,
-            virtual_key: VK_D.0 as u32,
+            virtual_key: VK_Q.0 as u32,
         }
     }
 }
@@ -312,13 +312,13 @@ mod tests {
     fn default_is_a_two_key_chord() {
         let default = HotkeyBinding::default();
         assert_eq!(default.to_string(), DEFAULT_CAPTURE_HOTKEY);
-        assert_eq!(default.to_string(), "Alt+D");
+        assert_eq!(default.to_string(), "Alt+Q");
     }
 
     #[test]
-    fn history_default_is_an_alt_h_chord() {
+    fn history_default_is_an_alt_v_chord() {
         let binding = HotkeyBinding::parse(DEFAULT_HISTORY_HOTKEY).expect("history hotkey");
-        assert_eq!(binding.to_string(), "Alt+H");
+        assert_eq!(binding.to_string(), "Alt+V");
     }
 
     #[test]

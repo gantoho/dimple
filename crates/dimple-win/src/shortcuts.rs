@@ -92,6 +92,10 @@ pub const FIXED_SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 keys: "↑ / ↓",
             },
             ShortcutItem {
+                action: "跳到首/尾条目",
+                keys: "Home / End",
+            },
+            ShortcutItem {
                 action: "贴图 / 删除",
                 keys: "Enter / Delete",
             },
@@ -109,8 +113,24 @@ pub const FIXED_SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 keys: "滚轮 / Ctrl+滚轮",
             },
             ShortcutItem {
+                action: "复制",
+                keys: "Ctrl+C",
+            },
+            ShortcutItem {
+                action: "另存为",
+                keys: "Ctrl+S",
+            },
+            ShortcutItem {
+                action: "编辑图片贴图",
+                keys: "Ctrl+E",
+            },
+            ShortcutItem {
+                action: "重置 100% 缩放",
+                keys: "Ctrl+0",
+            },
+            ShortcutItem {
                 action: "关闭当前贴图",
-                keys: "Alt+F4",
+                keys: "Alt+Shift+D",
             },
         ],
     },
@@ -210,7 +230,11 @@ mod tests {
             "Ctrl+A",
             "Ctrl+滚轮 / Shift+滚轮",
             "↑ / ↓",
-            "Alt+F4",
+            "Home / End",
+            "Ctrl+C",
+            "Ctrl+E",
+            "Ctrl+0",
+            "Alt+Shift+D",
             "Tab / Shift+Tab",
             "Backspace / Delete",
         ] {

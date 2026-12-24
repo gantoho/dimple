@@ -16,6 +16,7 @@ use dimple_win::window::{KeyModifiers, WindowEvent, WindowEventKind};
 use dimple_win::window_regions::{WindowRegion, WindowRegionKind};
 
 use crate::AppContext;
+use crate::config::DEFAULT_ANNOTATION_COLOR;
 
 use super::features::capture::*;
 use super::features::editor::*;
@@ -2276,7 +2277,7 @@ fn pin_wheel_steps_stay_within_bounds() {
         PIN_OPACITY_MAX
     );
     // Constant alpha mirrors the percentage onto 0–255.
-    assert_eq!(pin_constant_alpha(PIN_OPACITY_DEFAULT), 255);
+    assert_eq!(pin_constant_alpha(crate::config::DEFAULT_PIN_OPACITY), 255);
     assert_eq!(pin_constant_alpha(PIN_OPACITY_MIN), 51);
     assert_eq!(pin_constant_alpha(50), 128);
 }
@@ -2791,7 +2792,7 @@ fn pending_hotkey_conflicts_allow_swapping_before_save() {
                    history: Option<HotkeyBinding>,
                    toggle_main: Option<HotkeyBinding>,
                    close_pins: Option<HotkeyBinding>| {
-        [Some(capture), pin, history, toggle_main, close_pins]
+        [Some(capture), pin, history, toggle_main, close_pins, None]
     };
     let mut pending_capture = capture;
     let mut pending_pin = Some(pin);
@@ -2945,6 +2946,40 @@ fn pending_hotkey_conflicts_allow_swapping_before_save() {
     assert_eq!(pending_capture, history);
     assert_eq!(pending_pin, Some(capture));
     assert_eq!(pending_history, Some(pin));
+}
+
+#[test]
+fn record_copy_history_switch_and_annotation_defaults_follow_config() {
+    let dir = test_dir("adr-0053-config-behavior");
+    let mut config = crate::AppConfig::default();
+    config.record_copy_history = false;
+    config.annotation_color = crate::config::ANNOTATION_COLOR_PRESETS[2];
+    config.annotation_width = 7;
+    let paths = crate::AppPaths {
+        data_dir: dir.clone(),
+        settings_file: dir.join("settings.json"),
+        logs_dir: dir.join("logs"),
+        log_file: dir.join("logs").join("dimple.log"),
+    };
+    let context = AppContext {
+        paths,
+        config,
+        config_source: crate::ConfigSource::Defaults,
+        logging_error: None,
+        _com: ComApartment::initialize().expect("initialize COM"),
+    };
+    let mut app = App::new(context).expect("create app");
+    assert_eq!(
+        app.annotation_color,
+        crate::config::ANNOTATION_COLOR_PRESETS[2]
+    );
+    assert_eq!(app.annotation_width_dip, 7);
+    app.record_copy_history(CopyHistoryEntry::Text(Arc::new("hello".to_owned())));
+    assert_eq!(app.copy_history.len(), 0);
+    app.context.config.record_copy_history = true;
+    app.record_copy_history(CopyHistoryEntry::Text(Arc::new("hello".to_owned())));
+    assert_eq!(app.copy_history.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
