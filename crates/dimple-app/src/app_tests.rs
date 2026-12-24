@@ -2983,6 +2983,50 @@ fn record_copy_history_switch_and_annotation_defaults_follow_config() {
 }
 
 #[test]
+fn hotkey_conflict_marker_persists_and_reminds_once() {
+    let dir = test_dir("adr-0055-hotkey-conflict");
+    let paths = crate::AppPaths {
+        data_dir: dir.clone(),
+        settings_file: dir.join("settings.json"),
+        logs_dir: dir.join("logs"),
+        log_file: dir.join("logs").join("dimple.log"),
+    };
+    let context = AppContext {
+        paths,
+        config: crate::AppConfig::default(),
+        config_source: crate::ConfigSource::Defaults,
+        logging_error: None,
+        _com: ComApartment::initialize().expect("initialize COM"),
+    };
+    let mut app = App::new(context).expect("create app");
+    let binding = HotkeyBinding::parse("Alt+Q").expect("parse hotkey");
+    app.record_registration_conflict(
+        HotkeyField::History,
+        binding,
+        "与“截图热键”相同".to_owned(),
+        false,
+    );
+    assert!(app.hotkey_conflict(HotkeyField::History).is_some());
+    app.warn_pending_hotkey_conflicts();
+    assert!(
+        app.hotkey_conflict(HotkeyField::History)
+            .is_some_and(|conflict| conflict.reminded)
+    );
+    let effects = app.take_effects();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Alert { title, .. } if title.contains("冲突")))
+    );
+    app.warn_pending_hotkey_conflicts();
+    assert!(app.take_effects().is_empty());
+    assert!(app.hotkey_conflict(HotkeyField::History).is_some());
+    app.set_hotkey_conflict(HotkeyField::History, None);
+    assert!(app.hotkey_conflict(HotkeyField::History).is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 #[ignore = "requires an interactive Windows desktop session"]
 fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
     let dir = test_dir("hotkey-immediate-ui");
@@ -3064,7 +3108,7 @@ fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
         let state = app.borrow();
         let settings = state.settings.as_ref().expect("settings");
         assert!(!settings.recording);
-        assert!(settings.conflicts.iter().all(Option::is_none));
+        assert!(state.hotkey_conflicts.iter().all(Option::is_none));
         assert_eq!(state.capture_hotkey, new_capture);
         assert!(state.capture_hotkey_id.is_some());
     }
@@ -3072,7 +3116,8 @@ fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
     assert_eq!(loaded.config.hotkeys.capture, "Ctrl+Alt+Shift+F8");
 
     // Recording a chord already used by another action does not change the
-    // active binding; the conflict is only reminded when leaving the page.
+    // active binding; the conflict is reminded once when leaving the page and
+    // stays visible while the conflict persists (ADR-0055).
     click(layout.history_hotkey);
     press_hotkey(new_capture);
     {
@@ -3080,7 +3125,7 @@ fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
         assert!(state.take_effects().is_empty());
         let settings = state.settings.as_ref().expect("settings");
         assert!(!settings.recording);
-        assert!(settings.conflict(HotkeyField::History).is_some());
+        assert!(state.hotkey_conflict(HotkeyField::History).is_some());
         assert_eq!(state.history_hotkey, Some(old_history));
         assert_eq!(state.capture_hotkey, new_capture);
     }
@@ -3088,12 +3133,24 @@ fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
     {
         let mut state = app.borrow_mut();
         assert_eq!(state.active_tab, MainTab::Home);
+        assert!(state.hotkey_conflict(HotkeyField::History).is_some());
         let effects = state.take_effects();
         assert!(
             effects.iter().any(
                 |effect| matches!(effect, Effect::Alert { title, .. } if title.contains("冲突"))
             )
         );
+        // The marker stays and the same reminder is not repeated on every leave.
+        state.hotkey_conflicts.iter().for_each(|conflict| {
+            if let Some(conflict) = conflict {
+                assert!(conflict.reminded);
+            }
+        });
+    }
+    click(tab_bar_layout(size.width, dpi).hotkey);
+    {
+        let state = app.borrow();
+        assert!(state.hotkey_conflict(HotkeyField::History).is_some());
     }
     let loaded = crate::AppConfig::load(&dir.join("settings.json")).expect("load saved config");
     assert_eq!(loaded.config.hotkeys.capture, "Ctrl+Alt+Shift+F8");

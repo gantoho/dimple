@@ -275,6 +275,12 @@ impl App {
             Err(error) => {
                 log::warn!("failed to register capture hotkey {hotkey_text}: {error}");
                 setup_errors.push(format!("截图热键 {hotkey_text} 注册失败：{error}"));
+                self.record_registration_conflict(
+                    HotkeyField::Capture,
+                    capture_hotkey,
+                    format!("注册失败，可能已被其他程序占用：{error}"),
+                    true,
+                );
             }
         }
         if let Some(binding) = pin_hotkey {
@@ -286,6 +292,12 @@ impl App {
                 Err(error) => {
                     log::warn!("failed to register pin hotkey {binding}: {error}");
                     setup_errors.push(format!("贴图热键 {binding} 注册失败：{error}"));
+                    self.record_registration_conflict(
+                        HotkeyField::Pin,
+                        binding,
+                        format!("注册失败，可能已被其他程序占用：{error}"),
+                        true,
+                    );
                 }
             }
         }
@@ -298,6 +310,12 @@ impl App {
                 Err(error) => {
                     log::warn!("failed to register history hotkey {binding}: {error}");
                     setup_errors.push(format!("历史热键 {binding} 注册失败：{error}"));
+                    self.record_registration_conflict(
+                        HotkeyField::History,
+                        binding,
+                        format!("注册失败，可能已被其他程序占用：{error}"),
+                        true,
+                    );
                 }
             }
         }
@@ -310,6 +328,12 @@ impl App {
                 Err(error) => {
                     log::warn!("failed to register toggle-main hotkey {binding}: {error}");
                     setup_errors.push(format!("窗口热键 {binding} 注册失败：{error}"));
+                    self.record_registration_conflict(
+                        HotkeyField::ToggleMain,
+                        binding,
+                        format!("注册失败，可能已被其他程序占用：{error}"),
+                        true,
+                    );
                 }
             }
         }
@@ -322,6 +346,12 @@ impl App {
                 Err(error) => {
                     log::warn!("failed to register close-pins hotkey {binding}: {error}");
                     setup_errors.push(format!("关闭贴图热键 {binding} 注册失败：{error}"));
+                    self.record_registration_conflict(
+                        HotkeyField::ClosePins,
+                        binding,
+                        format!("注册失败，可能已被其他程序占用：{error}"),
+                        true,
+                    );
                 }
             }
         }
@@ -334,6 +364,12 @@ impl App {
                 Err(error) => {
                     log::warn!("failed to register open-settings hotkey {binding}: {error}");
                     setup_errors.push(format!("设置热键 {binding} 注册失败：{error}"));
+                    self.record_registration_conflict(
+                        HotkeyField::OpenSettings,
+                        binding,
+                        format!("注册失败，可能已被其他程序占用：{error}"),
+                        true,
+                    );
                 }
             }
         }
@@ -500,6 +536,10 @@ impl App {
             }
             WindowEventKind::Activated { active: false } => {
                 self.on_main_deactivated();
+                return;
+            }
+            WindowEventKind::Activated { active: true } => {
+                self.refresh_hotkey_conflicts();
                 return;
             }
             _ => {}
@@ -746,6 +786,9 @@ impl App {
                 self.active_tab = tab;
                 self.main_hovered = None;
                 self.main_pressed = None;
+                if tab == MainTab::Hotkey {
+                    self.refresh_hotkey_conflicts();
+                }
                 self.invalidate_main();
                 log::info!("main tab switched to {}", tab.label());
             }
@@ -902,7 +945,7 @@ impl App {
                                     _ => "请按下快捷键，Backspace/Delete 清空。".to_owned(),
                                 });
                         ("正在录制".to_owned(), value, false)
-                    } else if let Some(conflict) = settings.conflict(field) {
+                    } else if let Some(conflict) = self.hotkey_conflict(field) {
                         (
                             "快捷键冲突".to_owned(),
                             conflict.attempted.to_string(),
@@ -1280,6 +1323,7 @@ impl App {
             self.main_pressed = None;
             self.invalidate_main();
         }
+        self.refresh_hotkey_conflicts();
     }
 
     /// Shows the fixed shortcut reference in a native system message dialog

@@ -22,6 +22,10 @@ use super::shell::{
 /// Number of configurable global hotkeys (ADR-0041, ADR-0053).
 pub(in crate::app) const HOTKEY_FIELD_COUNT: usize = 6;
 
+/// Temporary registration id used to probe whether a rejected chord is still
+/// owned by another application (never routed to an action).
+const HOTKEY_PROBE_ID: i32 = 100;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum HotkeyField {
     Capture,
@@ -84,13 +88,15 @@ impl HotkeyField {
     }
 }
 
-/// A rejected hotkey attempt (duplicate existing action or OS registration
-/// failure) that was not saved and is reminded when leaving the hotkey page or
-/// closing the program window (ADR-0048).
+/// A hotkey conflict (duplicate action or cross-application registration
+/// failure) shown continuously on the hotkey page while it lasts (ADR-0055).
+/// `reminded` tracks whether the native reminder was already shown so the
+/// marker stays visible without repeating the same dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::app) struct HotkeyConflict {
     pub(in crate::app) attempted: HotkeyBinding,
     pub(in crate::app) reason: String,
+    pub(in crate::app) reminded: bool,
 }
 
 pub(in crate::app) struct SettingsUi {
@@ -100,25 +106,156 @@ pub(in crate::app) struct SettingsUi {
     pub(in crate::app) recording_target: Option<HotkeyField>,
     /// Short in-keycap hint for an unusable chord while recording.
     pub(in crate::app) recording_hint: Option<String>,
-    pub(in crate::app) conflicts: [Option<HotkeyConflict>; HOTKEY_FIELD_COUNT],
     pub(in crate::app) recording_restore: [bool; HOTKEY_FIELD_COUNT],
 }
 
-impl SettingsUi {
-    pub(in crate::app) fn conflict(&self, field: HotkeyField) -> Option<&HotkeyConflict> {
-        self.conflicts[field.index()].as_ref()
+impl App {
+    pub(in crate::app) fn hotkey_conflict(&self, field: HotkeyField) -> Option<&HotkeyConflict> {
+        self.hotkey_conflicts[field.index()].as_ref()
     }
 
-    pub(in crate::app) fn set_conflict(
+    pub(in crate::app) fn set_hotkey_conflict(
         &mut self,
         field: HotkeyField,
         conflict: Option<HotkeyConflict>,
     ) {
-        self.conflicts[field.index()] = conflict;
+        let changed = self.hotkey_conflicts[field.index()] != conflict;
+        self.hotkey_conflicts[field.index()] = conflict;
+        if changed {
+            self.invalidate_main();
+        }
     }
-}
 
-impl App {
+    pub(in crate::app) fn record_registration_conflict(
+        &mut self,
+        target: HotkeyField,
+        attempted: HotkeyBinding,
+        reason: String,
+        reminded: bool,
+    ) {
+        log::info!("hotkey conflict for {target:?} {attempted}: {reason} (reminded={reminded})");
+        let same = self.hotkey_conflicts[target.index()]
+            .as_ref()
+            .is_some_and(|conflict| conflict.attempted == attempted && conflict.reason == reason);
+        let reminded = reminded
+            || (same
+                && self.hotkey_conflicts[target.index()]
+                    .as_ref()
+                    .is_some_and(|conflict| conflict.reminded));
+        self.hotkey_conflicts[target.index()] = Some(HotkeyConflict {
+            attempted,
+            reason,
+            reminded,
+        });
+        self.invalidate_main();
+    }
+
+    /// Re-checks persistent hotkey conflicts: retries effective bindings that
+    /// failed to register and probes rejected chords so cross-application
+    /// conflicts disappear once the chord becomes available again (ADR-0055).
+    pub(in crate::app) fn refresh_hotkey_conflicts(&mut self) {
+        if self.phase != Phase::Idle
+            || self
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.recording)
+        {
+            return;
+        }
+        let Some(handle) = self.main_handle else {
+            return;
+        };
+        let mut changed = false;
+        let bindings = self.hotkey_bindings();
+        let ids = self.hotkey_ids();
+        for field in HotkeyField::ALL {
+            let index = field.index();
+            let Some(binding) = bindings[index] else {
+                continue;
+            };
+            if ids[index].is_some() {
+                continue;
+            }
+            let (primary, _) = field.slot_ids();
+            match binding.register(handle, primary) {
+                Ok(()) => {
+                    self.set_hotkey_id(index, Some(primary));
+                    if self.hotkey_conflicts[index]
+                        .as_ref()
+                        .is_some_and(|conflict| conflict.attempted == binding)
+                    {
+                        self.hotkey_conflicts[index] = None;
+                        changed = true;
+                    }
+                }
+                Err(error) => {
+                    let reason = format!("注册失败，可能已被其他程序占用：{error}");
+                    let reminded = self.hotkey_conflicts[index]
+                        .as_ref()
+                        .is_some_and(|conflict| conflict.attempted == binding && conflict.reminded);
+                    let conflict = HotkeyConflict {
+                        attempted: binding,
+                        reason,
+                        reminded,
+                    };
+                    if self.hotkey_conflicts[index].as_ref() != Some(&conflict) {
+                        self.hotkey_conflicts[index] = Some(conflict);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let bindings = self.hotkey_bindings();
+        let ids = self.hotkey_ids();
+        for field in HotkeyField::ALL {
+            let index = field.index();
+            let Some(conflict) = self.hotkey_conflicts[index].clone() else {
+                continue;
+            };
+            let effective = bindings[index];
+            if effective == Some(conflict.attempted) {
+                if ids[index].is_some() {
+                    self.hotkey_conflicts[index] = None;
+                    changed = true;
+                }
+                continue;
+            }
+            if let Some(other) = duplicate_hotkey_field(field, conflict.attempted, bindings) {
+                let reason = format!("与“{}”相同", other.label());
+                let next = HotkeyConflict {
+                    attempted: conflict.attempted,
+                    reason,
+                    reminded: conflict.reminded,
+                };
+                if self.hotkey_conflicts[index].as_ref() != Some(&next) {
+                    self.hotkey_conflicts[index] = Some(next);
+                    changed = true;
+                }
+                continue;
+            }
+            if let Err(error) = conflict.attempted.register(handle, HOTKEY_PROBE_ID) {
+                let reason = format!("注册失败，可能已被其他程序占用：{error}");
+                let next = HotkeyConflict {
+                    attempted: conflict.attempted,
+                    reason,
+                    reminded: conflict.reminded,
+                };
+                if self.hotkey_conflicts[index].as_ref() != Some(&next) {
+                    self.hotkey_conflicts[index] = Some(next);
+                    changed = true;
+                }
+            } else {
+                if let Err(error) = hotkey::unregister(handle, HOTKEY_PROBE_ID) {
+                    log::warn!("failed to release hotkey probe registration: {error}");
+                }
+                self.hotkey_conflicts[index] = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_main();
+        }
+    }
     pub(in crate::app) fn open_settings(&mut self) {
         if self.exiting || self.phase != Phase::Idle || self.main_handle.is_none() {
             return;
@@ -157,7 +294,6 @@ impl App {
             recording: false,
             recording_target: None,
             recording_hint: None,
-            conflicts: std::array::from_fn(|_| None),
             recording_restore: [false; HOTKEY_FIELD_COUNT],
         }
     }
@@ -386,6 +522,13 @@ impl App {
                                 "failed to restore {} after recording pause failed: {error}",
                                 hotkey_action_label(restore_index)
                             );
+                            let reason = format!("注册失败，可能已被其他程序占用：{error}");
+                            self.record_registration_conflict(
+                                HotkeyField::from_index(restore_index),
+                                binding,
+                                reason,
+                                true,
+                            );
                             if restore_error.is_none() {
                                 restore_error = Some(error.to_string());
                             }
@@ -485,6 +628,7 @@ impl App {
             }
             return Ok(());
         };
+        let mut first_error = None;
         for index in 0..count {
             if !restore[index] || ids[index].is_some() {
                 continue;
@@ -494,12 +638,34 @@ impl App {
             };
             let (primary, alternate) = HotkeyField::from_index(index).slot_ids();
             let id = free_hotkey_id(primary, alternate, ids[index]);
-            binding
-                .register(handle, id)
-                .map_err(|error| error.to_string())?;
-            self.set_hotkey_id(index, Some(id));
+            match binding.register(handle, id) {
+                Ok(()) => {
+                    self.set_hotkey_id(index, Some(id));
+                    if self.hotkey_conflicts[index]
+                        .as_ref()
+                        .is_some_and(|conflict| conflict.attempted == binding)
+                    {
+                        self.hotkey_conflicts[index] = None;
+                    }
+                }
+                Err(error) => {
+                    let reason = format!("注册失败，可能已被其他程序占用：{error}");
+                    self.record_registration_conflict(
+                        HotkeyField::from_index(index),
+                        binding,
+                        reason,
+                        true,
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error.to_string());
+                    }
+                }
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Applies a complete set of hotkeys in one transaction (ADR-0048): the
@@ -683,9 +849,7 @@ impl App {
         ];
         match self.apply_hotkey_candidates(candidates, true) {
             Ok(()) => {
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.conflicts = std::array::from_fn(|_| None);
-                }
+                self.hotkey_conflicts = std::array::from_fn(|_| None);
                 self.invalidate_main();
                 log::info!("hotkeys restored to defaults");
             }
@@ -714,6 +878,13 @@ impl App {
                     "failed to restore old {} hotkey: {error}",
                     hotkey_action_label(slot)
                 );
+                let reason = format!("注册失败，可能已被其他程序占用：{error}");
+                self.record_registration_conflict(
+                    HotkeyField::from_index(slot),
+                    binding,
+                    reason,
+                    true,
+                );
                 if failure.is_none() {
                     failure = Some(error.to_string());
                 }
@@ -737,37 +908,36 @@ impl App {
         log::info!("settings closed");
     }
 
-    /// Reminds the user about unsaved conflicting hotkey attempts when leaving
-    /// the hotkey page or closing the program window, then clears them.
+    /// Reminds the user once about newly detected hotkey conflicts when leaving
+    /// the hotkey page or closing the program window. The conflict markers stay
+    /// on the hotkey page while the conflict persists (ADR-0055).
     pub(in crate::app) fn warn_pending_hotkey_conflicts(&mut self) {
-        let lines: Vec<String> = {
-            let Some(settings) = self.settings.as_ref() else {
-                return;
-            };
-            HotkeyField::ALL
-                .into_iter()
-                .filter_map(|field| {
-                    settings.conflict(field).map(|conflict| {
-                        format!(
-                            "· {} {}：{}",
-                            field.label(),
-                            conflict.attempted,
-                            conflict.reason
-                        )
-                    })
-                })
-                .collect()
-        };
+        self.refresh_hotkey_conflicts();
+        let mut fields = Vec::new();
+        let mut lines = Vec::new();
+        for field in HotkeyField::ALL {
+            if let Some(conflict) = self.hotkey_conflicts[field.index()].as_ref() {
+                if conflict.reminded {
+                    continue;
+                }
+                fields.push(field);
+                lines.push(format!(
+                    "· {} {}：{}",
+                    field.label(),
+                    conflict.attempted,
+                    conflict.reason
+                ));
+            }
+        }
         if lines.is_empty() {
             return;
         }
-        if let Some(settings) = self.settings.as_mut() {
-            settings.conflicts = std::array::from_fn(|_| None);
+        for field in fields {
+            if let Some(conflict) = self.hotkey_conflicts[field.index()].as_mut() {
+                conflict.reminded = true;
+            }
         }
-        let message = format!(
-            "以下快捷键更改存在冲突，未保存（仍使用原热键）：\n\n{}",
-            lines.join("\n")
-        );
+        let message = format!("以下快捷键存在冲突：\n\n{}", lines.join("\n"));
         self.queue_alert("Dimple 快捷键冲突", &message);
     }
 
@@ -820,9 +990,8 @@ impl App {
             candidates[target.index()] = None;
             match self.apply_hotkey_candidates(candidates, true) {
                 Ok(()) => {
-                    if let Some(settings) = self.settings.as_mut() {
-                        settings.set_conflict(target, None);
-                    }
+                    self.set_hotkey_conflict(target, None);
+                    self.refresh_hotkey_conflicts();
                     self.invalidate_main();
                     log::info!("cleared {target:?} hotkey");
                 }
@@ -864,9 +1033,8 @@ impl App {
         candidates[target.index()] = Some(candidate);
         match self.apply_hotkey_candidates(candidates, true) {
             Ok(()) => {
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.set_conflict(target, None);
-                }
+                self.set_hotkey_conflict(target, None);
+                self.refresh_hotkey_conflicts();
                 self.invalidate_main();
                 log::info!("applied {target:?} hotkey {candidate}");
             }
@@ -892,17 +1060,10 @@ impl App {
         attempted: Option<HotkeyBinding>,
         reason: String,
     ) {
-        log::info!(
-            "hotkey conflict for {target:?} {:?}: {reason}",
-            attempted.map(|binding| binding.to_string())
-        );
-        let Some(settings) = self.settings.as_mut() else {
+        let Some(attempted) = attempted else {
             return;
         };
-        if let Some(attempted) = attempted {
-            settings.set_conflict(target, Some(HotkeyConflict { attempted, reason }));
-        }
-        self.invalidate_main();
+        self.record_registration_conflict(target, attempted, reason, false);
     }
 
     pub(in crate::app) fn cancel_recording_if_active(&mut self) {

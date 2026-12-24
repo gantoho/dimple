@@ -5,7 +5,7 @@
 | 状态 | v1 视觉基线 |
 | 更新日期 | 2026-12-24 |
 | 上游文档 | [交互规范](INTERACTION_SPEC.md)、[架构设计](ARCHITECTURE.md) |
-| 关联决定 | [ADR-0004](adr/0004-toolbar-visual-interaction-redesign.md)、[ADR-0005](adr/0005-style-panel-slider-and-expanded-palette.md)、[ADR-0006](adr/0006-style-panel-presets-and-color-picker.md)、[ADR-0007](adr/0007-annotation-reediting.md)、[ADR-0008](adr/0008-self-drawn-control-and-settings-windows.md)、[ADR-0009](adr/0009-merged-settings-view-in-main-window.md)、[ADR-0010](adr/0010-global-tabs-home-hotkey-settings.md)、[ADR-0011](adr/0011-window-actions-in-global-header.md)、[ADR-0012](adr/0012-app-logo-resource-and-header-cleanup.md)、[ADR-0013](adr/0013-compact-main-window-layout.md)、[ADR-0014](adr/0014-minimal-main-window-visual.md)、[ADR-0015](adr/0015-strip-main-window-extra-content.md)、[ADR-0016](adr/0016-narrow-main-window-and-center-card-content.md)、[ADR-0017](adr/0017-compact-row-card-layout.md)、[ADR-0018](adr/0018-main-window-dark-theme-and-dual-hotkey-layout.md)、[ADR-0019](adr/0019-pin-desktop-sticker.md)、[ADR-0033](adr/0033-history-side-panel.md)、[ADR-0035](adr/0035-fullscreen-history-overlay.md)、[ADR-0036](adr/0036-history-overlay-blur-and-thumbnails.md)、[ADR-0040](adr/0040-compact-main-window-spacing.md)、[ADR-0041](adr/0041-more-configurable-global-hotkeys.md)、[ADR-0044](adr/0044-toolbox-style-list-main-window.md)、[ADR-0045](adr/0045-slim-header-and-shortcuts-dialog.md)、[ADR-0046](adr/0046-exit-button-action-setting.md)、[ADR-0047](adr/0047-mobile-os-style-main-window.md)、[ADR-0051](adr/0051-toolbar-follows-system-theme.md)、[ADR-0052](adr/0052-contrast-selection-border-and-pin-shadow.md)、[ADR-0053](adr/0053-more-settings-scroll-and-hotkey-extensions.md) |
+| 关联决定 | [ADR-0004](adr/0004-toolbar-visual-interaction-redesign.md)、[ADR-0005](adr/0005-style-panel-slider-and-expanded-palette.md)、[ADR-0006](adr/0006-style-panel-presets-and-color-picker.md)、[ADR-0007](adr/0007-annotation-reediting.md)、[ADR-0008](adr/0008-self-drawn-control-and-settings-windows.md)、[ADR-0009](adr/0009-merged-settings-view-in-main-window.md)、[ADR-0010](adr/0010-global-tabs-home-hotkey-settings.md)、[ADR-0011](adr/0011-window-actions-in-global-header.md)、[ADR-0012](adr/0012-app-logo-resource-and-header-cleanup.md)、[ADR-0013](adr/0013-compact-main-window-layout.md)、[ADR-0014](adr/0014-minimal-main-window-visual.md)、[ADR-0015](adr/0015-strip-main-window-extra-content.md)、[ADR-0016](adr/0016-narrow-main-window-and-center-card-content.md)、[ADR-0017](adr/0017-compact-row-card-layout.md)、[ADR-0018](adr/0018-main-window-dark-theme-and-dual-hotkey-layout.md)、[ADR-0019](adr/0019-pin-desktop-sticker.md)、[ADR-0033](adr/0033-history-side-panel.md)、[ADR-0035](adr/0035-fullscreen-history-overlay.md)、[ADR-0036](adr/0036-history-overlay-blur-and-thumbnails.md)、[ADR-0040](adr/0040-compact-main-window-spacing.md)、[ADR-0041](adr/0041-more-configurable-global-hotkeys.md)、[ADR-0044](adr/0044-toolbox-style-list-main-window.md)、[ADR-0045](adr/0045-slim-header-and-shortcuts-dialog.md)、[ADR-0046](adr/0046-exit-button-action-setting.md)、[ADR-0047](adr/0047-mobile-os-style-main-window.md)、[ADR-0051](adr/0051-toolbar-follows-system-theme.md)、[ADR-0052](adr/0052-contrast-selection-border-and-pin-shadow.md)、[ADR-0053](adr/0053-more-settings-scroll-and-hotkey-extensions.md)、[ADR-0054](adr/0054-default-hotkeys-and-pin-close-shortcut.md)、[ADR-0055](adr/0055-persistent-and-cross-app-hotkey-conflicts.md) |
 
 本文档规定工具栏、主窗口（首页、快捷键、设置三个 Tab 页）、复制历史浮层及截图界面、贴图窗口的视觉表现。本文不改变[交互规范](INTERACTION_SPEC.md)中的状态机、默认热键、数据生效时机和错误语义；凡涉及“能否操作/何时生效”的规则以交互规范为准。
 
@@ -52,7 +52,7 @@
 ## 2. 主窗口（自绘客户区，ADR-0008、ADR-0009、ADR-0010、ADR-0011、ADR-0012、ADR-0017、ADR-0018、ADR-0026、ADR-0044、ADR-0047）
 
 - **形态**：单一固定尺寸**无边框窗口**（`WS_POPUP`，无系统标题栏与系统按钮，不可拖动，ADR-0026）；窗口文本仍为“Dimple”用于任务栏与 Alt-Tab 识别；默认停靠**主工作区右下角**（避开任务栏），工作区或分辨率变化后重新贴到右下角；Win11 下由 DWM 提供圆角（Win10 直角降级），系统不保证提供窗口阴影。默认客户区 `400 × 480` DIP，**尺寸只在 `MAIN_CLIENT_WIDTH_DIP` / `MAIN_CLIENT_HEIGHT_DIP` 两处常量定义**，布局与测试全部由其推导（ADR-0047、ADR-0048）。窗口内常驻全局 Tab：“首页”“快捷键”“设置”三个页面；切换只替换客户区内容，不改变窗口尺寸、不新建或隐藏窗口。三个页面共用纯色背景（浅色 `#F2F3F6`，深色 `#0C0D0F`），左右边距 16 DIP（96 DPI 下内容区 `16 – 384` DIP）；常量单点定义于 `CONTENT_MARGIN_DIP`/`FOOTER_BOTTOM_DIP`。
-- **切换**：点击全局 Tab（或键盘聚焦后按 `Enter`/`Space`）切换页面，切换时清除上一页面的悬停与按下状态。页面修改立即生效，没有保存/取消按钮；在非录制时按 `Esc` 返回首页，离开快捷键页时如有未生效的冲突记录用原生弹窗提醒并清除；窗口保持显示，三个页面使用相同键盘焦点与悬停/按下反馈规则。
+- **切换**：点击全局 Tab（或键盘聚焦后按 `Enter`/`Space`）切换页面，切换时清除上一页面的悬停与按下状态。页面修改立即生效，没有保存/取消按钮；在非录制时按 `Esc` 返回首页，离开快捷键页时如有尚未提醒过的冲突记录用原生弹窗提醒一次并保留键帽冲突标记（ADR-0055）；窗口保持显示，三个页面使用相同键盘焦点与悬停/按下反馈规则。
 
 ### 2.0 全局头部
 
@@ -85,13 +85,13 @@
    - 色块右侧 12 DIP 起为标题区（起点 `72` DIP，右至键帽左侧 12 DIP）：第一行 14 DIP 较粗主文本，依次为“截图热键”“贴图热键”“历史热键”“窗口热键”“关闭贴图”“设置热键”；第二行 11 DIP 次文本固定说明，依次为“截取屏幕区域”“把剪贴板内容贴到屏幕上”“打开复制历史浮层”“显示或隐藏主窗口”“关闭全部贴图窗口”“打开设置页”。
    - 右侧为键帽式热键按钮（`132 × 32` DIP，圆角 12 DIP，右内缩 14 DIP，96 DPI 下 `238–370` DIP，行内垂直居中），内部为上下两行：上方 10.5 DIP 小字（“当前热键 / 快捷键冲突 / 正在录制”），下方 13 DIP 较粗键值。
      - 普通状态：键帽底/边框，小字弱文本色、键值主文本色（未配置的可空热键显示“未设置”）；
-     - 冲突：1.5 DIP 强调色边框，小字强调文字色并显示“快捷键冲突”，键值显示尝试的组合；该组合未保存，当前生效热键保持不变；
+     - 冲突：1.5 DIP 强调色边框，小字强调文字色并显示“快捷键冲突”，键值显示尝试/生效的组合；该组合未保存，当前生效热键保持不变；冲突标记在冲突持续期间始终显示（含跨程序占用），离开页面或重新打开设置页不消失，直到冲突解除或该字段成功修改/清空/恢复默认（ADR-0055）；
      - 录制状态：整块强调色实心底、白字，小字“正在录制”（`#E3EEFF`），键值显示“请按下快捷键…”（显示/隐藏主窗口、贴图、历史、关闭全部贴图或打开设置热键录制时为“请按下快捷键，Backspace/Delete 清空…”）；不可用组合在键值内显示短提示并保持录制；
      - 悬停/按下使用更深一档键帽底/边框（见 1.1）；录制中悬停/按下使用强调色悬停/按下色；焦点使用焦点外圈，不改变尺寸。
 2. **底部动作区**（胶囊按钮高 36 DIP，距窗口底部 10 DIP；96 DPI 下 `434–470` DIP）：左侧为次级胶囊“快捷键一览”（`96 × 36` DIP，`16–112` DIP），激活后打开原生快捷键参考弹窗（见 2.4）；右侧为次级胶囊“恢复默认”（`96 × 36` DIP，右缘 = `宽度 - 16`，`288–384` DIP）。按钮带悬停、按下与焦点反馈；无“取消 / 保存”按钮与状态条（ADR-0048）。
 
 - **键盘可达**：`Tab`/`Shift+Tab` 在全局 Tab、头部窗口动作、截图热键字段、贴图热键字段、历史热键字段、窗口热键字段、关闭贴图热键字段、设置热键字段、快捷键一览按钮、恢复默认按钮间循环（首次进入页面时焦点落在截图热键字段）；`Enter`/`Space` 激活焦点控件。`Esc` 在非录制时离开快捷键页并返回首页（存在冲突记录时先原生弹窗提醒），录制时只取消录制（恢复当前生效热键）。录制中失去窗口激活、最小化、关闭到托盘或切换全局 Tab 也取消录制。快捷键参考列表位于原生弹窗内，不参与主窗口键盘焦点循环。
-- **语义保持**：六个热键字段录制到无冲突的合法组合后立即生效并写入配置；冲突只标记键帽并在离开页面或关闭/最小化窗口时原生提醒。窗口隐藏（关闭/最小化/抓屏自动隐藏）时保留当前页面与冲突记录。
+- **语义保持**：六个热键字段录制到无冲突的合法组合后立即生效并写入配置；冲突持续标记键帽，仅在首次离开页面或关闭/最小化窗口时原生提醒，跨程序占用在启动失败或注册失败时同样显示同一冲突样式；冲突解除后标记自动消失。窗口隐藏（关闭/最小化/抓屏自动隐藏）时保留当前页面与冲突记录。
 
 ### 2.3 设置页
 

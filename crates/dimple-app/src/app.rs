@@ -38,7 +38,7 @@ use crate::app::features::history::{
 use crate::app::features::pin::{
     PendingPinRequest, PendingPinSave, PendingPinZoom, PinCopyState, PinState,
 };
-use crate::app::features::preferences::SettingsUi;
+use crate::app::features::preferences::{HOTKEY_FIELD_COUNT, HotkeyConflict, SettingsUi};
 use crate::app::features::update::{PreparedUpdate, UpdateOutcome};
 use crate::app::ui::toolbar::argb_to_hsv;
 use crate::cli::StartupCommand;
@@ -207,6 +207,10 @@ struct App {
     close_pins_hotkey_id: Option<i32>,
     open_settings_hotkey: Option<HotkeyBinding>,
     open_settings_hotkey_id: Option<i32>,
+    /// Persistent hotkey conflict state shown on the hotkey page while the
+    /// conflict lasts, including cross-application registration failures
+    /// (ADR-0055).
+    hotkey_conflicts: [Option<HotkeyConflict>; HOTKEY_FIELD_COUNT],
     /// Vertical scroll offset of the settings page in physical pixels.
     settings_scroll: i32,
     phase: Phase,
@@ -319,6 +323,7 @@ impl App {
             close_pins_hotkey_id: None,
             open_settings_hotkey: None,
             open_settings_hotkey_id: None,
+            hotkey_conflicts: std::array::from_fn(|_| None),
             settings_scroll: 0,
             phase: Phase::Idle,
             editing_pin_id: None,
