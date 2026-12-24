@@ -87,6 +87,33 @@ const MSG_PIN_ZOOM_READY: u32 = APP_MESSAGE_BASE + 32;
 const MSG_HISTORY_COPY_READY: u32 = APP_MESSAGE_BASE + 33;
 const MSG_CLIPBOARD_HISTORY_READY: u32 = APP_MESSAGE_BASE + 34;
 
+/// Pointer-drag state shared by the history and settings scrollbars.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app) struct ScrollbarDrag {
+    pub(in crate::app) track: RectI,
+    pub(in crate::app) thumb_height: i32,
+    pub(in crate::app) grab_offset: i32,
+    pub(in crate::app) max_scroll: usize,
+}
+
+impl ScrollbarDrag {
+    /// Maps a pointer client Y coordinate to a scroll offset within
+    /// `0..=max_scroll`, preserving the initial grab offset inside the thumb.
+    pub(in crate::app) fn offset_for_pointer(&self, pointer_y: i32) -> usize {
+        let travel = self.track.height().saturating_sub(self.thumb_height);
+        if travel <= 0 || self.max_scroll == 0 {
+            return 0;
+        }
+        let thumb_top = pointer_y
+            .saturating_sub(self.grab_offset)
+            .clamp(self.track.top, self.track.top + travel);
+        let distance = i64::from(thumb_top - self.track.top);
+        let max = self.max_scroll as i64;
+        let offset = (distance * max + i64::from(travel) / 2) / i64::from(travel);
+        offset.clamp(0, max) as usize
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,
@@ -251,6 +278,16 @@ struct App {
     _history_window: Option<Window>,
     history_handle: Option<WindowHandle>,
     history_visible: bool,
+    /// True while the history window is showing the compact clipboard panel
+    /// (ADR-0057).
+    history_compact: bool,
+    /// Compact mode closes after a row-triggered copy completes.
+    history_close_after_copy: bool,
+    history_scroll_drag: Option<ScrollbarDrag>,
+    settings_scroll_drag: Option<ScrollbarDrag>,
+    /// Previously foreground external window that receives Ctrl+V after a
+    /// compact clipboard activation copies an entry (ADR-0058).
+    history_paste_target: Option<WindowHandle>,
     history_selected: Option<HistoryKey>,
     history_scroll: usize,
     history_hovered: Option<HistoryAction>,
@@ -358,6 +395,11 @@ impl App {
             _history_window: None,
             history_handle: None,
             history_visible: false,
+            history_compact: false,
+            history_close_after_copy: false,
+            history_scroll_drag: None,
+            settings_scroll_drag: None,
+            history_paste_target: None,
             history_selected: None,
             history_scroll: 0,
             history_hovered: None,

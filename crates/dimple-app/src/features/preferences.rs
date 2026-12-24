@@ -415,6 +415,12 @@ impl App {
                     config.record_copy_history = target
                 });
             }
+            SettingsControl::ClipboardOnlyMode => {
+                let target = !self.context.config.clipboard_only_mode;
+                self.apply_setting_change("纯剪贴板模式", |config| {
+                    config.clipboard_only_mode = target
+                });
+            }
         }
     }
 

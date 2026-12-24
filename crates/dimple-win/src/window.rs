@@ -27,16 +27,19 @@ use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_F4, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+    ReleaseCapture, SendInput, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VIRTUAL_KEY, VK_CONTROL, VK_F4, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW, GetShellWindow,
+    GWLP_USERDATA, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetShellWindow,
     GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HTCLIENT, IDC_ARROW,
     IDI_APPLICATION, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, LoadIconW, MSG,
     PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_CLOSE, SC_MINIMIZE,
@@ -146,6 +149,71 @@ pub enum CursorShape {
 pub fn foreground_window_raw() -> isize {
     // SAFETY: Side-effect-free query; the handle is only compared by value.
     unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// Returns the current foreground window when it belongs to another process
+/// and is a normal app window suitable for receiving a paste shortcut.
+///
+/// Shell surfaces (tray, desktop, worker windows) and Dimple's own windows
+/// are excluded so compact clipboard activation never injects Ctrl+V into
+/// Dimple or the taskbar (ADR-0058).
+pub fn foreground_paste_target() -> Option<WindowHandle> {
+    // SAFETY: All calls are side-effect-free queries on the foreground handle.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() || !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let mut process_id = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+        if process_id == 0 || process_id == GetCurrentProcessId() {
+            return None;
+        }
+        if hwnd == GetShellWindow() {
+            return None;
+        }
+        let mut class_name = [0u16; 64];
+        let length = GetClassNameW(hwnd, &mut class_name);
+        if length > 0 {
+            let class = String::from_utf16_lossy(&class_name[..length as usize]);
+            if matches!(
+                class.as_str(),
+                "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+            ) {
+                return None;
+            }
+        }
+        Some(WindowHandle::from_hwnd(hwnd))
+    }
+}
+
+/// Synthesizes a Ctrl+V key chord into the current foreground window.
+pub fn send_paste_shortcut() -> Result<(), WinError> {
+    let key = |virtual_key: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: virtual_key,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [
+        key(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+        key(VK_V, KEYBD_EVENT_FLAGS(0)),
+        key(VK_V, KEYEVENTF_KEYUP),
+        key(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
+    // SAFETY: The input array is valid for its length and SendInput copies it.
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize == inputs.len() {
+        Ok(())
+    } else {
+        Err(WinError::last_os_error("SendInput(Ctrl+V)"))
+    }
 }
 
 /// Returns the raw owner handle of the window behind `raw` (0 when none).

@@ -210,8 +210,8 @@ fn hotkey_layout_hit_tests_every_control() {
 
 #[test]
 fn settings_layout_hit_tests_every_control() {
-    assert_eq!(settings_max_scroll_px(96), 200);
-    assert_eq!(settings_max_scroll_px(144), 300);
+    assert_eq!(settings_max_scroll_px(96), 248);
+    assert_eq!(settings_max_scroll_px(144), 372);
     let layout = settings_layout(
         SETTINGS_CLIENT_WIDTH_DIP as u32,
         SETTINGS_CLIENT_HEIGHT_DIP as u32,
@@ -239,14 +239,16 @@ fn settings_layout_hit_tests_every_control() {
     assert_eq!(layout.pin_opacity.bottom, 454);
     assert_eq!(layout.record_history.top, 454);
     assert_eq!(layout.record_history.bottom, 502);
+    assert_eq!(layout.clipboard_only_mode.top, 502);
+    assert_eq!(layout.clipboard_only_mode.bottom, 550);
     // Window/notifications group.
-    assert_eq!(layout.disable_notifications.top, 510);
-    assert_eq!(layout.disable_notifications.bottom, 558);
-    assert_eq!(layout.exit_action.top, 558);
-    assert_eq!(layout.exit_action.bottom, 606);
+    assert_eq!(layout.disable_notifications.top, 558);
+    assert_eq!(layout.disable_notifications.bottom, 606);
+    assert_eq!(layout.exit_action.top, 606);
+    assert_eq!(layout.exit_action.bottom, 654);
     // Update group.
-    assert_eq!(layout.update.top, 614);
-    assert_eq!(layout.update.bottom, 662);
+    assert_eq!(layout.update.top, 662);
+    assert_eq!(layout.update.bottom, 710);
     for row in [
         layout.autostart,
         layout.auto_update,
@@ -256,6 +258,7 @@ fn settings_layout_hit_tests_every_control() {
         layout.annotation_width,
         layout.pin_opacity,
         layout.record_history,
+        layout.clipboard_only_mode,
         layout.disable_notifications,
         layout.exit_action,
         layout.update,
@@ -268,11 +271,11 @@ fn settings_layout_hit_tests_every_control() {
     assert_eq!(layout.groups[1].top, 206);
     assert_eq!(layout.groups[1].bottom, 398);
     assert_eq!(layout.groups[2].top, 406);
-    assert_eq!(layout.groups[2].bottom, 502);
-    assert_eq!(layout.groups[3].top, 510);
-    assert_eq!(layout.groups[3].bottom, 606);
-    assert_eq!(layout.groups[4].top, 614);
-    assert_eq!(layout.groups[4].bottom, 662);
+    assert_eq!(layout.groups[2].bottom, 550);
+    assert_eq!(layout.groups[3].top, 558);
+    assert_eq!(layout.groups[3].bottom, 654);
+    assert_eq!(layout.groups[4].top, 662);
+    assert_eq!(layout.groups[4].bottom, 710);
     for group in layout.groups {
         assert_eq!(group.left, 16);
         assert_eq!(group.right, MAIN_CLIENT_WIDTH_DIP - 16);
@@ -283,8 +286,8 @@ fn settings_layout_hit_tests_every_control() {
     assert_eq!(layout.exit_tray.left, 258);
     assert_eq!(layout.exit_tray.right, 370);
     assert_eq!(layout.exit_program.height(), 30);
-    assert_eq!(layout.exit_program.top, 567);
-    assert_eq!(layout.exit_tray.top, 567);
+    assert_eq!(layout.exit_program.top, 615);
+    assert_eq!(layout.exit_tray.top, 615);
     assert_eq!(layout.exit_tray.right, layout.exit_action.right - 14);
     assert_eq!(layout.loupe_zoom_decrease.left, 268);
     assert_eq!(layout.loupe_zoom_decrease.right, 296);
@@ -307,8 +310,8 @@ fn settings_layout_hit_tests_every_control() {
     assert_eq!(layout.viewport.top, 102);
     assert_eq!(layout.viewport.bottom, 480);
     assert_eq!(layout.scroll_px, 0);
-    let mut seen = [false; 16];
-    for scroll in [0, 200] {
+    let mut seen = [false; 17];
+    for scroll in [0, 248] {
         let scrolled = settings_layout(
             SETTINGS_CLIENT_WIDTH_DIP as u32,
             SETTINGS_CLIENT_HEIGHT_DIP as u32,
@@ -347,8 +350,8 @@ fn settings_layout_hit_tests_every_control() {
         96,
         9999,
     );
-    assert_eq!(clamped.scroll_px, 200);
-    assert_eq!(clamped.autostart.bottom, layout.autostart.bottom - 200);
+    assert_eq!(clamped.scroll_px, 248);
+    assert_eq!(clamped.autostart.bottom, layout.autostart.bottom - 248);
     let scaled = settings_layout(780, 450, 144, 0);
     assert_eq!(scaled.autostart.left, 24);
     assert_eq!(scaled.autostart.right, 780 - 24);
@@ -414,6 +417,10 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         SettingsControl::RecordHistory.next(false),
+        SettingsControl::ClipboardOnlyMode
+    );
+    assert_eq!(
+        SettingsControl::ClipboardOnlyMode.next(false),
         SettingsControl::DisableNotifications
     );
     assert_eq!(
@@ -682,6 +689,7 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         pin_opacity_decrease_enabled: true,
         pin_opacity_increase_enabled: false,
         record_history: true,
+        clipboard_only_mode: false,
         auto_update: false,
         update_title: "当前版本 0.1.0",
         update_label: "检查更新",

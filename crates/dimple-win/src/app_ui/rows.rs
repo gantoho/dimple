@@ -235,6 +235,7 @@ pub(super) enum RowGlyph {
     Settings,
     Palette,
     Pen,
+    Clipboard,
 }
 
 fn draw_row_glyph(painter: &IconPainter, glyph: RowGlyph) -> Result<(), WinError> {
@@ -325,6 +326,25 @@ fn draw_row_glyph(painter: &IconPainter, glyph: RowGlyph) -> Result<(), WinError
             painter.polyline(&[(5.0, 16.0), (19.0, 16.0)], 1.0)?;
             painter.dot(9.0, 8.0, 2.0)?;
             painter.dot(15.0, 16.0, 2.0)
+        }
+        RowGlyph::Clipboard => {
+            painter.polyline(
+                &[
+                    (7.5, 7.0),
+                    (5.5, 7.0),
+                    (5.5, 19.5),
+                    (18.5, 19.5),
+                    (18.5, 7.0),
+                    (16.5, 7.0),
+                ],
+                1.0,
+            )?;
+            painter.polyline(
+                &[(9.0, 4.5), (15.0, 4.5), (15.0, 8.5), (9.0, 8.5), (9.0, 4.5)],
+                1.0,
+            )?;
+            painter.polyline(&[(8.5, 12.0), (15.5, 12.0)], 1.0)?;
+            painter.polyline(&[(8.5, 15.5), (13.5, 15.5)], 1.0)
         }
         RowGlyph::Palette => {
             painter.circle(12.0, 12.0, 7.5, 1.0)?;

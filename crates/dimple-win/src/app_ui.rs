@@ -63,16 +63,16 @@ const SETTINGS_ROW_HEIGHT_DIP: i32 = 48;
 /// Gap between settings section cards.
 const SETTINGS_GROUP_GAP_DIP: i32 = 8;
 /// Number of settings rows and section cards (ADR-0053).
-const SETTINGS_ROW_COUNT: usize = 11;
+const SETTINGS_ROW_COUNT: usize = 12;
 const SETTINGS_GROUP_COUNT: usize = 5;
 /// Bottom margin below the last settings card when fully scrolled.
 const SETTINGS_BOTTOM_MARGIN_DIP: i32 = 18;
 /// Row ranges of the five settings section cards (index ranges into the
-/// eleven settings rows, ordered by category): startup (0–2), screenshot and
-/// annotation (2–6), pin and history (6–8), window/notifications (8–10),
-/// update (10–11).
+/// twelve settings rows, ordered by category): startup (0–2), screenshot and
+/// annotation (2–6), pin and history (6–9), window/notifications (9–11),
+/// update (11–12).
 const SETTINGS_GROUP_RANGES: [(usize, usize); SETTINGS_GROUP_COUNT] =
-    [(0, 2), (2, 6), (6, 8), (8, 10), (10, 11)];
+    [(0, 2), (2, 6), (6, 9), (9, 11), (11, 12)];
 /// Scrollbar geometry and wheel step for the scrollable settings page.
 const SCROLLBAR_WIDTH_DIP: i32 = 4;
 const SCROLLBAR_MIN_THUMB_DIP: i32 = 24;
@@ -469,12 +469,13 @@ pub enum SettingsControl {
     PinOpacityDecrease,
     PinOpacityIncrease,
     RecordHistory,
+    ClipboardOnlyMode,
     Update,
     AutoUpdate,
 }
 
 impl SettingsControl {
-    pub const TAB_ORDER: [SettingsControl; 16] = [
+    pub const TAB_ORDER: [SettingsControl; 17] = [
         SettingsControl::Autostart,
         SettingsControl::AutoUpdate,
         SettingsControl::HideUi,
@@ -487,6 +488,7 @@ impl SettingsControl {
         SettingsControl::PinOpacityDecrease,
         SettingsControl::PinOpacityIncrease,
         SettingsControl::RecordHistory,
+        SettingsControl::ClipboardOnlyMode,
         SettingsControl::DisableNotifications,
         SettingsControl::ExitProgram,
         SettingsControl::ExitToTray,
@@ -539,6 +541,7 @@ pub struct SettingsLayout {
     pub pin_opacity_increase: RectI,
     pin_opacity_value: RectI,
     pub record_history: RectI,
+    pub clipboard_only_mode: RectI,
     pub update: RectI,
     pub auto_update: RectI,
     pub groups: [RectI; SETTINGS_GROUP_COUNT],
@@ -564,6 +567,7 @@ impl SettingsLayout {
             SettingsControl::PinOpacityDecrease => self.pin_opacity_decrease,
             SettingsControl::PinOpacityIncrease => self.pin_opacity_increase,
             SettingsControl::RecordHistory => self.record_history,
+            SettingsControl::ClipboardOnlyMode => self.clipboard_only_mode,
             SettingsControl::Update => self.update,
             SettingsControl::AutoUpdate => self.auto_update,
         }
@@ -609,6 +613,7 @@ pub struct SettingsWindowSurface<'a> {
     pub pin_opacity_decrease_enabled: bool,
     pub pin_opacity_increase_enabled: bool,
     pub record_history: bool,
+    pub clipboard_only_mode: bool,
     pub auto_update: bool,
     /// Version shown as the update row title, e.g. `当前版本 0.1.0`.
     pub update_title: &'a str,
@@ -654,7 +659,7 @@ const HOTKEY_ORDER: [MainControl; 12] = [
     MainControl::Hotkey(HotkeyControl::RestoreDefaults),
 ];
 
-const SETTINGS_ORDER: [MainControl; 21] = [
+const SETTINGS_ORDER: [MainControl; 22] = [
     MainControl::Tab(MainTab::Home),
     MainControl::Tab(MainTab::Hotkey),
     MainControl::Tab(MainTab::Settings),
@@ -672,6 +677,7 @@ const SETTINGS_ORDER: [MainControl; 21] = [
     MainControl::Setting(SettingsControl::PinOpacityDecrease),
     MainControl::Setting(SettingsControl::PinOpacityIncrease),
     MainControl::Setting(SettingsControl::RecordHistory),
+    MainControl::Setting(SettingsControl::ClipboardOnlyMode),
     MainControl::Setting(SettingsControl::DisableNotifications),
     MainControl::Setting(SettingsControl::ExitProgram),
     MainControl::Setting(SettingsControl::ExitToTray),
@@ -897,6 +903,7 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
         annotation_width,
         pin_opacity,
         record_history,
+        clipboard_only_mode,
         disable_notifications,
         exit_action,
         update,
@@ -980,6 +987,7 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
         pin_opacity_increase,
         pin_opacity_value,
         record_history,
+        clipboard_only_mode,
         update,
         auto_update,
         groups,
@@ -1187,21 +1195,17 @@ impl DibCanvas {
     }
 
     fn fill_solid_color(&mut self, color: COLORREF) {
-        let byte_count = (self.ss_width as usize)
-            .saturating_mul(self.ss_height as usize)
-            .saturating_mul(4);
-        // SAFETY: The DIB owns exactly ss_width * ss_height * 4 writable bytes
-        // and no GDI drawing has started yet.
-        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, byte_count) };
-        let pixel = [
+        let pixel_count = (self.ss_width as usize).saturating_mul(self.ss_height as usize);
+        let word = u32::from_le_bytes([
             (color.0 & 0xFF) as u8,
             ((color.0 >> 8) & 0xFF) as u8,
             ((color.0 >> 16) & 0xFF) as u8,
             255,
-        ];
-        for chunk in pixels.chunks_exact_mut(4) {
-            chunk.copy_from_slice(&pixel);
-        }
+        ]);
+        // SAFETY: The DIB owns exactly ss_width * ss_height 32-bit pixels and
+        // no GDI drawing has started yet.
+        let words = unsafe { std::slice::from_raw_parts_mut(self.bits.cast::<u32>(), pixel_count) };
+        words.fill(word);
     }
 
     fn downsample(&self, width: u32, height: u32) -> Vec<u8> {
@@ -1244,9 +1248,70 @@ impl DibCanvas {
         let total = (ss * ss) as u32;
         let backdrop_alpha = u32::from(backdrop_alpha);
         let backdrop_bitmap = backdrop.filter(|bitmap| !bitmap.is_empty());
-        let mut output = Vec::with_capacity(width as usize * height as usize * 4);
+        let direct_backdrop =
+            backdrop_bitmap.filter(|bitmap| bitmap.width() == width && bitmap.height() == height);
+        let scaled_backdrop =
+            backdrop_bitmap.filter(|bitmap| bitmap.width() != width || bitmap.height() != height);
+        let dim = 255u32.saturating_sub(backdrop_alpha);
+        let denominator = 255u32 * 255u32;
+        let mut output = vec![0u8; width as usize * height as usize * 4];
         let dark = self.pixels();
         let light = white.pixels();
+
+        if ss == 1 {
+            // Common case after the supersample threshold change: one sample
+            // per output pixel, avoiding sums and inner loops entirely.
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let index = (y * self.ss_width as usize + x) * 4;
+                    let blue = u32::from(dark[index]);
+                    let green = u32::from(dark[index + 1]);
+                    let red = u32::from(dark[index + 2]);
+                    let diff_b = u32::from(light[index].saturating_sub(dark[index]));
+                    let diff_g = u32::from(light[index + 1].saturating_sub(dark[index + 1]));
+                    let diff_r = u32::from(light[index + 2].saturating_sub(dark[index + 2]));
+                    let coverage = 255 - ((diff_b + diff_g + diff_r + 1) / 3).min(255);
+                    let out_index = (y * width as usize + x) * 4;
+                    if let Some(backdrop) = direct_backdrop {
+                        let backdrop_index = out_index;
+                        let weight = dim * (255 - coverage);
+                        let backdrop_pixels = backdrop.data();
+                        let backdrop_b = u32::from(backdrop_pixels[backdrop_index]);
+                        let backdrop_g = u32::from(backdrop_pixels[backdrop_index + 1]);
+                        let backdrop_r = u32::from(backdrop_pixels[backdrop_index + 2]);
+                        output[out_index] =
+                            (blue + (backdrop_b * weight + denominator / 2) / denominator) as u8;
+                        output[out_index + 1] =
+                            (green + (backdrop_g * weight + denominator / 2) / denominator) as u8;
+                        output[out_index + 2] =
+                            (red + (backdrop_r * weight + denominator / 2) / denominator) as u8;
+                        output[out_index + 3] = 255;
+                    } else if let Some(backdrop) = scaled_backdrop {
+                        let remaining = 255 - coverage;
+                        let [backdrop_b, backdrop_g, backdrop_r] =
+                            sample_backdrop_rgb(backdrop, x as u32, y as u32, width, height);
+                        let dim = (255 - backdrop_alpha) as f32 / 255.0;
+                        let background_weight = dim * remaining as f32 / 255.0;
+                        output[out_index] =
+                            quantize_rgb(blue as f32 + backdrop_b * background_weight);
+                        output[out_index + 1] =
+                            quantize_rgb(green as f32 + backdrop_g * background_weight);
+                        output[out_index + 2] =
+                            quantize_rgb(red as f32 + backdrop_r * background_weight);
+                        output[out_index + 3] = 255;
+                    } else {
+                        let alpha =
+                            (coverage + ((255 - coverage) * backdrop_alpha + 127) / 255) as u8;
+                        output[out_index] = (blue as u8).min(alpha);
+                        output[out_index + 1] = (green as u8).min(alpha);
+                        output[out_index + 2] = (red as u8).min(alpha);
+                        output[out_index + 3] = alpha;
+                    }
+                }
+            }
+            return output;
+        }
+
         for y in 0..height as usize {
             for x in 0..width as usize {
                 let mut sum_b = 0u32;
@@ -1277,27 +1342,40 @@ impl DibCanvas {
                 let blue = (sum_b + total / 2) / total;
                 let green = (sum_g + total / 2) / total;
                 let red = (sum_r + total / 2) / total;
-                if let Some(backdrop) = backdrop_bitmap {
+                let out_index = (y * width as usize + x) * 4;
+                if let Some(backdrop) = direct_backdrop {
+                    let coverage = (sum_coverage + total / 2) / total;
+                    let weight = dim * (255 - coverage);
+                    let backdrop_pixels = backdrop.data();
+                    let backdrop_b = u32::from(backdrop_pixels[out_index]);
+                    let backdrop_g = u32::from(backdrop_pixels[out_index + 1]);
+                    let backdrop_r = u32::from(backdrop_pixels[out_index + 2]);
+                    output[out_index] =
+                        (blue + (backdrop_b * weight + denominator / 2) / denominator) as u8;
+                    output[out_index + 1] =
+                        (green + (backdrop_g * weight + denominator / 2) / denominator) as u8;
+                    output[out_index + 2] =
+                        (red + (backdrop_r * weight + denominator / 2) / denominator) as u8;
+                    output[out_index + 3] = 255;
+                } else if let Some(backdrop) = scaled_backdrop {
                     let coverage = (sum_coverage + total / 2) / total;
                     let remaining = 255 - coverage;
                     let [backdrop_b, backdrop_g, backdrop_r] =
                         sample_backdrop_rgb(backdrop, x as u32, y as u32, width, height);
                     let dim = (255 - backdrop_alpha) as f32 / 255.0;
                     let background_weight = dim * remaining as f32 / 255.0;
-                    output.extend_from_slice(&[
-                        quantize_rgb(blue as f32 + backdrop_b * background_weight),
-                        quantize_rgb(green as f32 + backdrop_g * background_weight),
-                        quantize_rgb(red as f32 + backdrop_r * background_weight),
-                        255,
-                    ]);
+                    output[out_index] = quantize_rgb(blue as f32 + backdrop_b * background_weight);
+                    output[out_index + 1] =
+                        quantize_rgb(green as f32 + backdrop_g * background_weight);
+                    output[out_index + 2] =
+                        quantize_rgb(red as f32 + backdrop_r * background_weight);
+                    output[out_index + 3] = 255;
                 } else {
                     let alpha = ((sum_alpha + total / 2) / total) as u8;
-                    output.extend_from_slice(&[
-                        (blue as u8).min(alpha),
-                        (green as u8).min(alpha),
-                        (red as u8).min(alpha),
-                        alpha,
-                    ]);
+                    output[out_index] = (blue as u8).min(alpha);
+                    output[out_index + 1] = (green as u8).min(alpha);
+                    output[out_index + 2] = (red as u8).min(alpha);
+                    output[out_index + 3] = alpha;
                 }
             }
         }
@@ -2315,6 +2393,23 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         surface.focused == Some(SettingsControl::RecordHistory),
     )?;
 
+    let clipboard_only_hovered = surface.hovered == Some(SettingsControl::ClipboardOnlyMode);
+    let clipboard_only_pressed =
+        surface.pressed == Some(SettingsControl::ClipboardOnlyMode) && clipboard_only_hovered;
+    draw_option_row(
+        dc,
+        layout.clipboard_only_mode,
+        unit,
+        &fonts,
+        RowGlyph::Clipboard,
+        TINT_BLUE,
+        "纯剪贴板模式",
+        surface.clipboard_only_mode,
+        clipboard_only_hovered,
+        clipboard_only_pressed,
+        surface.focused == Some(SettingsControl::ClipboardOnlyMode),
+    )?;
+
     let disable_notifications_hovered =
         surface.hovered == Some(SettingsControl::DisableNotifications);
     let disable_notifications_pressed = surface.pressed
@@ -2430,17 +2525,23 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
     downsample_canvas(&mut canvas, surface.width, surface.height)
 }
 
-/// Thin right-edge scrollbar shown while the settings page overflows.
-fn draw_settings_scrollbar(
-    dc: HDC,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsScrollbarGeometry {
+    pub track: RectI,
+    pub thumb: RectI,
+}
+
+/// Physical pixel-space geometry of the settings page scrollbar; used for
+/// drawing and pointer dragging (ADR-0053).
+pub fn settings_scrollbar_geometry(
     layout: &SettingsLayout,
     width: u32,
     dpi: u32,
-) -> Result<(), WinError> {
+) -> Option<SettingsScrollbarGeometry> {
     let dpi = dpi.max(96);
     let max_scroll = settings_max_scroll_px(dpi);
     if max_scroll <= 0 {
-        return Ok(());
+        return None;
     }
     let width_i = i32::try_from(width).unwrap_or(0).max(0);
     let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
@@ -2453,18 +2554,8 @@ fn draw_settings_scrollbar(
     let track_bottom = (layout.viewport.bottom - inset).max(track_top);
     let track_height = track_bottom - track_top;
     if track_height <= 0 || right <= left {
-        return Ok(());
+        return None;
     }
-    let radius = bar_width as f32 * 0.5;
-    fill_round_rect_ss(
-        dc,
-        ss(left),
-        ss(track_top),
-        ss(right),
-        ss(track_bottom),
-        radius,
-        col!(divider),
-    )?;
     let content_height = dip_px(
         CONTENT_TOP_DIP
             + SETTINGS_ROW_COUNT as i32 * SETTINGS_ROW_HEIGHT_DIP
@@ -2481,12 +2572,38 @@ fn draw_settings_scrollbar(
     let travel = (track_height - thumb_height).max(0);
     let thumb_top =
         track_top + ((travel as i64 * i64::from(layout.scroll_px)) / i64::from(max_scroll)) as i32;
+    Some(SettingsScrollbarGeometry {
+        track: RectI::new(left, track_top, right, track_bottom),
+        thumb: RectI::new(left, thumb_top, right, thumb_top + thumb_height),
+    })
+}
+
+/// Thin right-edge scrollbar shown while the settings page overflows.
+fn draw_settings_scrollbar(
+    dc: HDC,
+    layout: &SettingsLayout,
+    width: u32,
+    dpi: u32,
+) -> Result<(), WinError> {
+    let Some(geometry) = settings_scrollbar_geometry(layout, width, dpi) else {
+        return Ok(());
+    };
+    let radius = geometry.track.width() as f32 * 0.5;
     fill_round_rect_ss(
         dc,
-        ss(left),
-        ss(thumb_top),
-        ss(right),
-        ss(thumb_top + thumb_height),
+        ss(geometry.track.left),
+        ss(geometry.track.top),
+        ss(geometry.track.right),
+        ss(geometry.track.bottom),
+        radius,
+        col!(divider),
+    )?;
+    fill_round_rect_ss(
+        dc,
+        ss(geometry.thumb.left),
+        ss(geometry.thumb.top),
+        ss(geometry.thumb.right),
+        ss(geometry.thumb.bottom),
         radius,
         col!(checkbox_border),
     )?;
@@ -2507,11 +2624,14 @@ use rows::{
 };
 
 pub use history::{
+    COMPACT_CLIPBOARD_MARGIN_DIP, COMPACT_CLIPBOARD_WIDTH_DIP, CompactClipboardSurface,
     HISTORY_LIST_WIDTH_DIP, HISTORY_OVERLAY_BACKDROP_ALPHA, HISTORY_PREVIEW_ZOOM_MAX,
     HISTORY_PREVIEW_ZOOM_MIN, HISTORY_PREVIEW_ZOOM_STEP, HISTORY_THUMBNAIL_AREA_HEIGHT_DIP,
     HistoryAction, HistoryPanelLayout, HistoryPanelRow, HistoryPanelSurface, HistoryPreviewContent,
-    clamp_history_preview_pan, clamp_history_preview_zoom, history_panel_layout,
-    history_preview_fit_rect, history_preview_viewport, history_preview_zoom_percent,
+    HistoryScrollbarGeometry, clamp_history_preview_pan, clamp_history_preview_zoom,
+    compact_clipboard_bounds_for, compact_clipboard_height_dip, compact_clipboard_layout,
+    history_panel_layout, history_preview_fit_rect, history_preview_viewport,
+    history_preview_zoom_percent, history_scrollbar_geometry, render_compact_clipboard,
     render_history_panel,
 };
 

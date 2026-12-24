@@ -120,6 +120,9 @@ pub struct AppConfig {
     /// When false, new copies are not appended to the in-memory copy history
     /// (existing entries remain available; ADR-0053).
     pub record_copy_history: bool,
+    /// When true, the history hotkey opens a compact Windows-style clipboard
+    /// panel instead of the full-screen history overlay (ADR-0057).
+    pub clipboard_only_mode: bool,
 }
 
 impl Default for AppConfig {
@@ -139,6 +142,7 @@ impl Default for AppConfig {
             annotation_width: DEFAULT_ANNOTATION_WIDTH_DIP,
             pin_opacity: DEFAULT_PIN_OPACITY,
             record_copy_history: true,
+            clipboard_only_mode: false,
         }
     }
 }
@@ -536,6 +540,7 @@ mod tests {
         assert_eq!(config.annotation_width, DEFAULT_ANNOTATION_WIDTH_DIP);
         assert_eq!(config.pin_opacity, DEFAULT_PIN_OPACITY);
         assert!(config.record_copy_history);
+        assert!(!config.clipboard_only_mode);
 
         assert_eq!(normalize_annotation_color(0xFFFFCC00), 0xFFFFCC00);
         assert_eq!(
@@ -560,7 +565,8 @@ mod tests {
                 "annotation_color": 305419896,
                 "annotation_width": 99,
                 "pin_opacity": 26,
-                "record_copy_history": false
+                "record_copy_history": false,
+                "clipboard_only_mode": true
             }"#,
         )
         .expect("write config with new fields");
@@ -574,6 +580,7 @@ mod tests {
         assert_eq!(loaded.config.annotation_width, ANNOTATION_WIDTH_MAX_DIP);
         assert_eq!(loaded.config.pin_opacity, 30);
         assert!(!loaded.config.record_copy_history);
+        assert!(loaded.config.clipboard_only_mode);
 
         // Missing new fields fall back to their defaults.
         fs::write(
@@ -589,6 +596,7 @@ mod tests {
         assert_eq!(loaded.config.annotation_width, DEFAULT_ANNOTATION_WIDTH_DIP);
         assert_eq!(loaded.config.pin_opacity, DEFAULT_PIN_OPACITY);
         assert!(loaded.config.record_copy_history);
+        assert!(!loaded.config.clipboard_only_mode);
 
         // Round-trip preserves every new field.
         let config = AppConfig {
@@ -596,6 +604,7 @@ mod tests {
             annotation_width: 9,
             pin_opacity: 60,
             record_copy_history: false,
+            clipboard_only_mode: true,
             ..AppConfig::default()
         };
         config.save(&path).expect("save config");

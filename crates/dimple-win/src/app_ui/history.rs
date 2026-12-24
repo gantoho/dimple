@@ -17,7 +17,21 @@ pub const HISTORY_PREVIEW_ZOOM_MIN: f32 = 1.0;
 pub const HISTORY_PREVIEW_ZOOM_MAX: f32 = 8.0;
 pub const HISTORY_PREVIEW_ZOOM_STEP: f32 = 1.25;
 const HISTORY_PREVIEW_INSET_DIP: i32 = 8;
-const HISTORY_OVERLAY_SUPERSAMPLE_MAX_PIXELS: u64 = 3_000_000;
+const HISTORY_OVERLAY_SUPERSAMPLE_MAX_PIXELS: u64 = 1_200_000;
+/// Compact Windows-style clipboard panel geometry (ADR-0057).
+pub const COMPACT_CLIPBOARD_WIDTH_DIP: i32 = 360;
+pub const COMPACT_CLIPBOARD_MARGIN_DIP: i32 = 12;
+const COMPACT_CLIPBOARD_PADDING_DIP: i32 = 10;
+const COMPACT_CLIPBOARD_HEADER_HEIGHT_DIP: i32 = 32;
+const COMPACT_CLIPBOARD_HEADER_GAP_DIP: i32 = 8;
+const COMPACT_CLIPBOARD_ROW_HEIGHT_DIP: i32 = 68;
+const COMPACT_CLIPBOARD_ROW_GAP_DIP: i32 = 6;
+const COMPACT_CLIPBOARD_FOOTER_HEIGHT_DIP: i32 = 18;
+const COMPACT_CLIPBOARD_FOOTER_GAP_DIP: i32 = 6;
+const COMPACT_CLIPBOARD_MAX_VISIBLE_ROWS: usize = 5;
+const COMPACT_CLIPBOARD_EMPTY_ROWS: usize = 2;
+const COMPACT_CLIPBOARD_CLEAR_WIDTH_DIP: i32 = 60;
+const COMPACT_CLIPBOARD_CLOSE_WIDTH_DIP: i32 = 48;
 const HISTORY_OVERLAY_MARGIN_DIP: i32 = 16;
 const HISTORY_CARD_GAP_DIP: i32 = 12;
 const HISTORY_LIST_PADDING_DIP: i32 = 12;
@@ -135,6 +149,22 @@ impl HistoryPanelLayout {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CompactClipboardSurface<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub theme: Theme,
+    pub rows: &'a [HistoryPanelRow<'a>],
+    pub scroll: usize,
+    pub selected: Option<usize>,
+    pub hovered: Option<HistoryAction>,
+    pub pressed: Option<HistoryAction>,
+    pub clear_confirm: bool,
+    pub clear_enabled: bool,
+    pub status: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -325,6 +355,123 @@ pub fn history_panel_layout(
         zoom_in_button,
         delete_button,
         pin_button,
+        row_start,
+        rows,
+    }
+}
+
+/// Height of the compact clipboard panel in DIPs for `entry_count` entries.
+pub fn compact_clipboard_height_dip(entry_count: usize) -> i32 {
+    let content_rows = if entry_count == 0 {
+        COMPACT_CLIPBOARD_EMPTY_ROWS
+    } else {
+        entry_count.min(COMPACT_CLIPBOARD_MAX_VISIBLE_ROWS)
+    };
+    let rows = content_rows as i32;
+    let gaps = content_rows.saturating_sub(1) as i32;
+    2 * COMPACT_CLIPBOARD_PADDING_DIP
+        + COMPACT_CLIPBOARD_HEADER_HEIGHT_DIP
+        + COMPACT_CLIPBOARD_HEADER_GAP_DIP
+        + rows * COMPACT_CLIPBOARD_ROW_HEIGHT_DIP
+        + gaps * COMPACT_CLIPBOARD_ROW_GAP_DIP
+        + COMPACT_CLIPBOARD_FOOTER_GAP_DIP
+        + COMPACT_CLIPBOARD_FOOTER_HEIGHT_DIP
+}
+
+/// Bottom-right anchored bounds of the compact clipboard within `work_area`.
+pub fn compact_clipboard_bounds_for(work_area: RectI, dpi: u32, entry_count: usize) -> RectI {
+    let dpi = dpi.max(96);
+    let margin = dip_px(COMPACT_CLIPBOARD_MARGIN_DIP, dpi);
+    let available_width = (work_area.width() - 2 * margin).max(1);
+    let available_height = (work_area.height() - 2 * margin).max(1);
+    let width = dip_px(COMPACT_CLIPBOARD_WIDTH_DIP, dpi)
+        .min(available_width)
+        .max(1);
+    let height = dip_px(compact_clipboard_height_dip(entry_count), dpi)
+        .min(available_height)
+        .max(1);
+    let right = work_area.right - margin;
+    let bottom = work_area.bottom - margin;
+    RectI::new(right - width, bottom - height, right, bottom)
+}
+
+/// Layout of the compact clipboard panel. It reuses the full-history layout
+/// type so hit testing and row selection share the same actions (ADR-0057).
+pub fn compact_clipboard_layout(
+    width: u32,
+    height: u32,
+    dpi: u32,
+    entry_count: usize,
+    scroll: usize,
+) -> HistoryPanelLayout {
+    let dpi = dpi.max(96);
+    let width_i = i32::try_from(width).unwrap_or(0).max(0);
+    let height_i = i32::try_from(height).unwrap_or(0).max(0);
+    let list_rect = RectI::new(0, 0, width_i, height_i);
+    let padding = dip_px(COMPACT_CLIPBOARD_PADDING_DIP, dpi);
+    let header_height = dip_px(COMPACT_CLIPBOARD_HEADER_HEIGHT_DIP, dpi);
+    let header_gap = dip_px(COMPACT_CLIPBOARD_HEADER_GAP_DIP, dpi);
+    let footer_gap = dip_px(COMPACT_CLIPBOARD_FOOTER_GAP_DIP, dpi);
+    let footer_height = dip_px(COMPACT_CLIPBOARD_FOOTER_HEIGHT_DIP, dpi);
+    let action_gap = dip_px(6, dpi);
+    let close_width = dip_px(COMPACT_CLIPBOARD_CLOSE_WIDTH_DIP, dpi);
+    let clear_width = dip_px(COMPACT_CLIPBOARD_CLEAR_WIDTH_DIP, dpi);
+
+    let inner_left = (list_rect.left + padding).min(list_rect.right);
+    let inner_right = (list_rect.right - padding).max(list_rect.left);
+    let header_top = (list_rect.top + padding).min(list_rect.bottom);
+    let header_bottom = (header_top + header_height).min(list_rect.bottom);
+    let close_right = inner_right;
+    let close_left = (close_right - close_width).max(inner_left);
+    let close_button = RectI::new(close_left, header_top, close_right, header_bottom);
+    let clear_right = (close_left - action_gap).max(inner_left);
+    let clear_left = (clear_right - clear_width).max(inner_left);
+    let clear_button = RectI::new(clear_left, header_top, clear_right, header_bottom);
+
+    let footer_bottom = (list_rect.bottom - padding).max(list_rect.top);
+    let footer_top = (footer_bottom - footer_height).max(list_rect.top);
+    let rows_top = (header_bottom + header_gap).min(list_rect.bottom);
+    let rows_bottom = (footer_top - footer_gap).max(rows_top);
+    let rows_height = rows_bottom - rows_top;
+    let row_height = dip_px(COMPACT_CLIPBOARD_ROW_HEIGHT_DIP, dpi).max(1);
+    let row_gap = dip_px(COMPACT_CLIPBOARD_ROW_GAP_DIP, dpi).max(0);
+    let available_rows = if rows_height >= row_height {
+        ((rows_height + row_gap) / (row_height + row_gap)).max(1) as usize
+    } else {
+        0
+    };
+    let visible_rows = available_rows
+        .min(COMPACT_CLIPBOARD_MAX_VISIBLE_ROWS)
+        .min(entry_count);
+    let rows_rect = RectI::new(inner_left, rows_top, inner_right, rows_bottom);
+    let row_start = scroll.min(entry_count.saturating_sub(visible_rows));
+    let row_width = rows_rect.width().max(0);
+    let rows = (0..visible_rows)
+        .map(|offset| {
+            let row_top = rows_rect.top + offset as i32 * (row_height + row_gap);
+            RectI::new(
+                rows_rect.left,
+                row_top,
+                rows_rect.left + row_width,
+                row_top + row_height,
+            )
+        })
+        .collect();
+    let empty = RectI::new(0, 0, 0, 0);
+    HistoryPanelLayout {
+        list_rect,
+        preview_rect: empty,
+        preview_image_rect: empty,
+        preview_status_rect: empty,
+        rows_rect,
+        clear_button,
+        close_button,
+        copy_button: empty,
+        zoom_out_button: empty,
+        zoom_reset_button: empty,
+        zoom_in_button: empty,
+        delete_button: empty,
+        pin_button: empty,
         row_start,
         rows,
     }
@@ -704,38 +851,33 @@ fn draw_history_row(
     Ok(())
 }
 
-fn draw_history_scrollbar(
-    dc: HDC,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryScrollbarGeometry {
+    pub track: RectI,
+    pub thumb: RectI,
+}
+
+fn history_scrollbar_geometry_px(
     list_rect: RectI,
     rows_rect: RectI,
     unit: f32,
     total: usize,
     visible: usize,
     row_start: usize,
-) -> Result<(), WinError> {
+) -> Option<HistoryScrollbarGeometry> {
     if total <= visible || visible == 0 {
-        return Ok(());
+        return None;
     }
     let track_width = (4.0 * unit).round().max(2.0) as i32;
-    let track_right = ss(list_rect.right) - (5.0 * unit).round() as i32;
+    let track_right = list_rect.right - (5.0 * unit).round() as i32;
     let track_left = track_right - track_width;
     let track_inset = (2.0 * unit).round() as i32;
-    let track_top = ss(rows_rect.top) + track_inset;
-    let track_bottom = ss(rows_rect.bottom) - track_inset;
+    let track_top = rows_rect.top + track_inset;
+    let track_bottom = rows_rect.bottom - track_inset;
     let track_height = track_bottom - track_top;
-    if track_height <= 0 {
-        return Ok(());
+    if track_height <= 0 || track_right <= track_left {
+        return None;
     }
-    let radius = track_width as f32 * 0.5;
-    fill_round_rect_ss(
-        dc,
-        track_left,
-        track_top,
-        track_right,
-        track_bottom,
-        radius,
-        col!(divider),
-    )?;
     let min_thumb = ((24.0 * unit).round() as i32).min(track_height);
     let thumb_height = ((track_height as usize * visible / total) as i32)
         .max(min_thumb)
@@ -744,12 +886,65 @@ fn draw_history_scrollbar(
     let offset =
         (track_height - thumb_height) as i64 * row_start.min(total) as i64 / max_scroll.max(1);
     let thumb_top = track_top + offset as i32;
+    Some(HistoryScrollbarGeometry {
+        track: RectI::new(track_left, track_top, track_right, track_bottom),
+        thumb: RectI::new(track_left, thumb_top, track_right, thumb_top + thumb_height),
+    })
+}
+
+/// Physical client-space geometry of the history list scrollbar; used both
+/// for drawing and pointer drag hit testing.
+pub fn history_scrollbar_geometry(
+    layout: &HistoryPanelLayout,
+    dpi: u32,
+    total: usize,
+    visible: usize,
+    row_start: usize,
+) -> Option<HistoryScrollbarGeometry> {
+    let unit = dpi.max(96) as f32 / 96.0;
+    history_scrollbar_geometry_px(
+        layout.list_rect,
+        layout.rows_rect,
+        unit,
+        total,
+        visible,
+        row_start,
+    )
+}
+
+fn draw_history_scrollbar(
+    dc: HDC,
+    list_rect: RectI,
+    rows_rect: RectI,
+    dpi: u32,
+    total: usize,
+    visible: usize,
+    row_start: usize,
+) -> Result<(), WinError> {
+    let unit = dpi.max(96) as f32 / 96.0;
+    let Some(geometry) =
+        history_scrollbar_geometry_px(list_rect, rows_rect, unit, total, visible, row_start)
+    else {
+        return Ok(());
+    };
+    let left = ss(geometry.track.left);
+    let right = ss(geometry.track.right);
+    let radius = (right - left) as f32 * 0.5;
     fill_round_rect_ss(
         dc,
-        track_left,
-        thumb_top,
-        track_right,
-        thumb_top + thumb_height,
+        left,
+        ss(geometry.track.top),
+        right,
+        ss(geometry.track.bottom),
+        radius,
+        col!(divider),
+    )?;
+    fill_round_rect_ss(
+        dc,
+        left,
+        ss(geometry.thumb.top),
+        right,
+        ss(geometry.thumb.bottom),
         radius,
         col!(checkbox_border),
     )
@@ -1068,6 +1263,340 @@ fn draw_preview_bitmap_ss(
     result
 }
 
+/// Renders the compact clipboard panel with transparent rounded corners
+/// (ADR-0057). Content follows the current light/dark theme.
+pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result<Bitmap, WinError> {
+    set_palette(surface.theme);
+    if surface.width == 0 || surface.height == 0 {
+        return Err(WinError::invalid("compact clipboard bitmap dimensions"));
+    }
+    let dpi = surface.dpi.max(1);
+    let width_i =
+        i32::try_from(surface.width).map_err(|_| WinError::invalid("compact clipboard width"))?;
+    let height_i =
+        i32::try_from(surface.height).map_err(|_| WinError::invalid("compact clipboard height"))?;
+    let scale = if u64::from(surface.width) * u64::from(surface.height)
+        <= HISTORY_OVERLAY_SUPERSAMPLE_MAX_PIXELS
+    {
+        2
+    } else {
+        1
+    };
+    let _scale_guard = RenderScaleGuard::enter(scale);
+    let mut canvas = DibCanvas::new(width_i, height_i)?;
+    let mut white_canvas = DibCanvas::new(width_i, height_i)?;
+    canvas.fill_solid_color(rgb(0x00, 0x00, 0x00));
+    white_canvas.fill_solid_color(rgb(255, 255, 255));
+    let unit = dpi as f32 / 96.0 * render_scale() as f32;
+    let fonts = Fonts::new(unit)?;
+    let layout = compact_clipboard_layout(
+        surface.width,
+        surface.height,
+        dpi,
+        surface.rows.len(),
+        surface.scroll,
+    );
+
+    let draw_contents = |dc: HDC| -> Result<(), WinError> {
+        let padding = dip_px(COMPACT_CLIPBOARD_PADDING_DIP, dpi);
+        let panel_left = ss(layout.list_rect.left);
+        let panel_top = ss(layout.list_rect.top);
+        let panel_right = ss(layout.list_rect.right);
+        let panel_bottom = ss(layout.list_rect.bottom);
+        let radius = 12.0 * unit;
+        fill_round_rect_ss(
+            dc,
+            panel_left,
+            panel_top,
+            panel_right,
+            panel_bottom,
+            radius,
+            col!(bg),
+        )?;
+        stroke_round_rect_ss(
+            dc,
+            panel_left,
+            panel_top,
+            panel_right,
+            panel_bottom,
+            radius,
+            col!(divider),
+            (1.0 * unit).round().max(1.0) as i32,
+        )?;
+
+        let header_top = layout.list_rect.top + padding;
+        let header_bottom =
+            layout.list_rect.top + padding + dip_px(COMPACT_CLIPBOARD_HEADER_HEIGHT_DIP, dpi);
+        let title_left = layout.list_rect.left + padding;
+        let title_width = dip_px(58, dpi);
+        let title_right = (title_left + title_width).min(layout.clear_button.left);
+        draw_text_px(
+            dc,
+            "剪贴板",
+            RectI::new(title_left, header_top, title_right, header_bottom),
+            &fonts.heading,
+            col!(text_primary),
+            single_left_vcenter(),
+        )?;
+        let count_text = format!("{} 条", surface.rows.len());
+        let count_left = (title_left + dip_px(66, dpi)).min(layout.clear_button.left);
+        let count_right = (layout.clear_button.left - dip_px(6, dpi)).max(count_left);
+        draw_text_px(
+            dc,
+            &count_text,
+            RectI::new(count_left, header_top, count_right, header_bottom),
+            &fonts.status,
+            col!(text_secondary),
+            single_left_vcenter(),
+        )?;
+
+        let clear_hovered = surface.hovered == Some(HistoryAction::Clear);
+        let clear_pressed = surface.pressed == Some(HistoryAction::Clear) && clear_hovered;
+        draw_history_button(
+            dc,
+            layout.rect(HistoryAction::Clear),
+            unit,
+            &fonts,
+            if surface.clear_confirm {
+                "确认清空？"
+            } else {
+                "清空"
+            },
+            surface.clear_confirm,
+            surface.clear_confirm,
+            surface.clear_enabled,
+            clear_hovered,
+            clear_pressed,
+        )?;
+        let close_hovered = surface.hovered == Some(HistoryAction::Close);
+        let close_pressed = surface.pressed == Some(HistoryAction::Close) && close_hovered;
+        draw_history_button(
+            dc,
+            layout.rect(HistoryAction::Close),
+            unit,
+            &fonts,
+            "关闭",
+            false,
+            false,
+            true,
+            close_hovered,
+            close_pressed,
+        )?;
+
+        if surface.rows.is_empty() {
+            let mid = (ss(layout.rows_rect.top) + ss(layout.rows_rect.bottom)) / 2;
+            let line = (10.0 * unit).round() as i32;
+            draw_text_ss(
+                dc,
+                "暂无复制历史",
+                ss(layout.rows_rect.left),
+                mid - line,
+                ss(layout.rows_rect.right),
+                mid + line,
+                &fonts.label,
+                col!(text_secondary),
+                single_center_vcenter(),
+            )?;
+        } else {
+            for offset in 0..layout.visible_rows() {
+                let index = layout.row_start + offset;
+                let Some(row) = surface.rows.get(index) else {
+                    continue;
+                };
+                let Some(rect) = layout.rows.get(offset).copied() else {
+                    continue;
+                };
+                let selected = surface.selected == Some(index);
+                let hovered = surface.hovered == Some(HistoryAction::Select(index));
+                let pressed = surface.pressed == Some(HistoryAction::Select(index)) && hovered;
+                draw_compact_history_row(dc, rect, unit, &fonts, row, selected, hovered, pressed)?;
+            }
+            draw_history_scrollbar(
+                dc,
+                layout.list_rect,
+                layout.rows_rect,
+                dpi,
+                surface.rows.len(),
+                layout.visible_rows(),
+                layout.row_start,
+            )?;
+        }
+
+        let footer_height = dip_px(COMPACT_CLIPBOARD_FOOTER_HEIGHT_DIP, dpi);
+        let footer_bottom = layout.list_rect.bottom - padding;
+        let footer_top = (footer_bottom - footer_height).max(layout.list_rect.top);
+        let footer_text = if !surface.status.is_empty() {
+            surface.status
+        } else if surface.rows.is_empty() {
+            "复制文字或图片后会记录在这里"
+        } else {
+            "点击粘贴 · 右键贴图/删除"
+        };
+        let footer_color = if !surface.status.is_empty() && warning_status(surface.status) {
+            col!(warning_text)
+        } else {
+            col!(text_secondary)
+        };
+        let footer_left = ss(layout.list_rect.left + padding);
+        let footer_right = ss(layout.list_rect.right - padding);
+        draw_text_ss(
+            dc,
+            footer_text,
+            footer_left,
+            ss(footer_top),
+            footer_right,
+            ss(footer_bottom),
+            &fonts.status,
+            footer_color,
+            single_left_vcenter_ellipsis(),
+        )?;
+        Ok(())
+    };
+
+    draw_contents(canvas.memory.hdc)?;
+    draw_contents(white_canvas.memory.hdc)?;
+    let output = canvas.downsample_overlay(&white_canvas, surface.width, surface.height, 0, None);
+    Bitmap::from_bgra8(surface.width, surface.height, output)
+        .map_err(|_| WinError::invalid("compact clipboard bitmap pixels"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_compact_history_row(
+    dc: HDC,
+    rect: RectI,
+    unit: f32,
+    fonts: &Fonts,
+    row: &HistoryPanelRow<'_>,
+    selected: bool,
+    hovered: bool,
+    pressed: bool,
+) -> Result<(), WinError> {
+    if rect.is_empty() || rect.width() <= 0 || rect.height() <= 0 {
+        return Ok(());
+    }
+    let left = ss(rect.left);
+    let top = ss(rect.top);
+    let right = ss(rect.right);
+    let bottom = ss(rect.bottom);
+    let radius = 10.0 * unit;
+    let background = if pressed && hovered {
+        col!(row_pressed_bg)
+    } else if selected {
+        col!(selection_bg)
+    } else if hovered {
+        col!(row_hover_bg)
+    } else {
+        col!(card_bg)
+    };
+    fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
+    stroke_round_rect_ss(
+        dc,
+        left,
+        top,
+        right,
+        bottom,
+        radius,
+        if selected {
+            col!(accent)
+        } else {
+            col!(card_border)
+        },
+        (1.0 * unit).round().max(1.0) as i32,
+    )?;
+    let inset = (8.0 * unit).round() as i32;
+    let content_left = left + inset;
+    let content_top = top + inset;
+    let content_right = right - inset;
+    let content_bottom = bottom - inset;
+    if row.is_image {
+        if let Some(thumbnail) = row.thumbnail.filter(|bitmap| !bitmap.is_empty()) {
+            let stage_width = i64::from((content_right - content_left).max(0));
+            let stage_height = i64::from((content_bottom - content_top).max(0));
+            if stage_width > 0 && stage_height > 0 {
+                let source_width = i64::from(thumbnail.width().max(1));
+                let source_height = i64::from(thumbnail.height().max(1));
+                let (dest_width, dest_height) =
+                    if stage_width * source_height <= stage_height * source_width {
+                        let height = (source_height * stage_width / source_width)
+                            .max(1)
+                            .min(stage_height) as i32;
+                        (stage_width as i32, height)
+                    } else {
+                        let width = (source_width * stage_height / source_height)
+                            .max(1)
+                            .min(stage_width) as i32;
+                        (width, stage_height as i32)
+                    };
+                let dest_left = content_left + ((content_right - content_left) - dest_width) / 2;
+                let dest_top = content_top + ((content_bottom - content_top) - dest_height) / 2;
+                draw_scaled_bitmap_ss(
+                    dc,
+                    thumbnail,
+                    RectI::new(
+                        dest_left,
+                        dest_top,
+                        dest_left + dest_width,
+                        dest_top + dest_height,
+                    ),
+                )?;
+            }
+        } else {
+            let badge = RectI::new(
+                content_left + (content_right - content_left) / 2 - (20.0 * unit) as i32,
+                content_top + (content_bottom - content_top) / 2 - (14.0 * unit) as i32,
+                content_left + (content_right - content_left) / 2 + (20.0 * unit) as i32,
+                content_top + (content_bottom - content_top) / 2 + (14.0 * unit) as i32,
+            );
+            fill_round_rect_ss(
+                dc,
+                badge.left,
+                badge.top,
+                badge.right,
+                badge.bottom,
+                7.0 * unit,
+                if selected {
+                    col!(accent)
+                } else {
+                    col!(preview_bg)
+                },
+            )?;
+            draw_text_ss(
+                dc,
+                row.badge,
+                badge.left,
+                badge.top,
+                badge.right,
+                badge.bottom,
+                &fonts.label,
+                if selected {
+                    col!(white)
+                } else {
+                    col!(text_secondary)
+                },
+                single_center_vcenter(),
+            )?;
+        }
+    } else {
+        let text = if row.preview_text.is_empty() {
+            row.title
+        } else {
+            row.preview_text
+        };
+        draw_text_ss(
+            dc,
+            text,
+            content_left,
+            content_top,
+            content_right,
+            content_bottom,
+            &fonts.label,
+            col!(text_primary),
+            wrap_left_top(),
+        )?;
+    }
+    Ok(())
+}
+
 pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap, WinError> {
     // Without card backgrounds, foreground content must stay legible on the dark mask.
     set_palette(Theme::Dark);
@@ -1218,7 +1747,7 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
                 dc,
                 layout.list_rect,
                 layout.rows_rect,
-                unit,
+                dpi,
                 surface.rows.len(),
                 layout.visible_rows(),
                 layout.row_start,
@@ -1763,6 +2292,117 @@ mod tests {
             probe[2] > probe[0] + 60,
             "expected danger confirm button, got {probe:?}"
         );
+    }
+
+    #[test]
+    fn scrollbar_geometry_covers_track_and_scroll_range() {
+        let layout = history_panel_layout(1280, 720, 96, 16, 5);
+        let geometry = history_scrollbar_geometry(&layout, 96, 16, 4, 5)
+            .expect("overflowing list has scrollbar");
+        assert!(geometry.track.left >= layout.list_rect.left);
+        assert!(geometry.track.right <= layout.list_rect.right);
+        assert!(geometry.track.top >= layout.rows_rect.top);
+        assert!(geometry.track.bottom <= layout.rows_rect.bottom);
+        assert!(geometry.track.height() > geometry.thumb.height());
+        assert_eq!(geometry.thumb.left, geometry.track.left);
+        assert_eq!(geometry.thumb.right, geometry.track.right);
+        assert!(geometry.thumb.top >= geometry.track.top);
+        assert!(geometry.thumb.bottom <= geometry.track.bottom);
+
+        let top = history_scrollbar_geometry(&layout, 96, 16, 4, 0).expect("top geometry");
+        assert_eq!(top.thumb.top, top.track.top);
+        let bottom = history_scrollbar_geometry(&layout, 96, 16, 4, 12).expect("bottom geometry");
+        assert_eq!(bottom.thumb.bottom, bottom.track.bottom);
+        assert!(history_scrollbar_geometry(&layout, 96, 4, 4, 0).is_none());
+
+        let compact =
+            compact_clipboard_layout(360, compact_clipboard_height_dip(6) as u32, 96, 6, 0);
+        let compact_geometry = history_scrollbar_geometry(&compact, 96, 6, 5, 0)
+            .expect("overflowing compact list has scrollbar");
+        assert!(compact_geometry.track.height() > compact_geometry.thumb.height());
+    }
+
+    #[test]
+    fn compact_clipboard_layout_and_render_stay_small_and_anchored() {
+        let work_area = RectI::new(0, 0, 1920, 1040);
+        let bounds = compact_clipboard_bounds_for(work_area, 96, 4);
+        assert_eq!(bounds.right, 1920 - COMPACT_CLIPBOARD_MARGIN_DIP);
+        assert_eq!(bounds.bottom, 1040 - COMPACT_CLIPBOARD_MARGIN_DIP);
+        assert_eq!(bounds.width(), COMPACT_CLIPBOARD_WIDTH_DIP);
+        assert_eq!(
+            bounds.height(),
+            compact_clipboard_height_dip(4),
+            "four rows should size the compact panel"
+        );
+        assert!(compact_clipboard_height_dip(5) > compact_clipboard_height_dip(4));
+        assert_eq!(
+            compact_clipboard_height_dip(16),
+            compact_clipboard_height_dip(5),
+            "height is capped at five rows"
+        );
+
+        let layout =
+            compact_clipboard_layout(bounds.width() as u32, bounds.height() as u32, 96, 4, 0);
+        assert_eq!(layout.visible_rows(), 4);
+        assert_eq!(layout.row_start, 0);
+        assert!(layout.preview_rect.is_empty());
+        assert_eq!(layout.rows.len(), 4);
+        let first_center = PointI::new(
+            layout.rows[0].left + 12,
+            layout.rows[0].top + layout.rows[0].height() / 2,
+        );
+        assert_eq!(
+            layout.hit_test(first_center),
+            Some(HistoryAction::Select(0))
+        );
+        let clear_center = PointI::new(
+            layout.clear_button.left + layout.clear_button.width() / 2,
+            layout.clear_button.top + layout.clear_button.height() / 2,
+        );
+        assert_eq!(layout.hit_test(clear_center), Some(HistoryAction::Clear));
+        let close_center = PointI::new(
+            layout.close_button.left + layout.close_button.width() / 2,
+            layout.close_button.top + layout.close_button.height() / 2,
+        );
+        assert_eq!(layout.hit_test(close_center), Some(HistoryAction::Close));
+
+        let rows = sample_history_rows();
+        let surface = CompactClipboardSurface {
+            width: bounds.width() as u32,
+            height: bounds.height() as u32,
+            dpi: 96,
+            theme: Theme::Light,
+            rows: &rows,
+            scroll: 0,
+            selected: Some(1),
+            hovered: Some(HistoryAction::Select(0)),
+            pressed: None,
+            clear_confirm: false,
+            clear_enabled: true,
+            status: "",
+        };
+        let frame = render_compact_clipboard(&surface).expect("render compact clipboard");
+        assert_eq!((frame.width(), frame.height()), (360, 374));
+        let corner = pixel(&frame, 0, 0);
+        assert_eq!(
+            corner[3], 0,
+            "rounded compact panel should have transparent corners"
+        );
+        let center = pixel(&frame, 180, 200);
+        assert_eq!(center[3], 255);
+        let mut dark = surface;
+        dark.theme = Theme::Dark;
+        let dark_frame = render_compact_clipboard(&dark).expect("render dark compact clipboard");
+        assert_ne!(frame.data(), dark_frame.data());
+
+        let empty_rows: Vec<HistoryPanelRow<'_>> = Vec::new();
+        let empty = CompactClipboardSurface {
+            height: compact_clipboard_height_dip(0) as u32,
+            rows: &empty_rows,
+            ..surface
+        };
+        let empty_frame = render_compact_clipboard(&empty).expect("render empty compact clipboard");
+        assert_eq!(empty_frame.height() as i32, compact_clipboard_height_dip(0));
     }
 
     #[test]

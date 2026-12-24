@@ -12,7 +12,8 @@ use dimple_win::app_ui::{
     MAIN_CLIENT_WIDTH_DIP, MainAction, MainControl, MainTab, MainWindowSurface,
     SETTINGS_SCROLL_STEP_DIP, SettingsControl, SettingsWindowSurface, WindowAction,
     header_actions_layout, hotkey_layout, main_layout, render_hotkey_window, render_main_window,
-    render_settings_window, settings_layout, settings_max_scroll_px, tab_bar_layout,
+    render_settings_window, settings_layout, settings_max_scroll_px, settings_scrollbar_geometry,
+    tab_bar_layout,
 };
 use dimple_win::client::present_window_frame;
 use dimple_win::dialog::{self, DialogIcon};
@@ -35,8 +36,8 @@ use crate::app::{
     App, Effect, MSG_CAPTURE_READY, MSG_CLIPBOARD_HISTORY_READY, MSG_COPY_READY,
     MSG_HISTORY_BACKDROP_READY, MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY,
     MSG_HISTORY_THUMBNAIL_READY, MSG_PIN_CLIPBOARD_READY, MSG_PIN_COPY_READY, MSG_PIN_SAVE_READY,
-    MSG_PIN_ZOOM_READY, MSG_SAVE_READY, MSG_UPDATE_READY, MSG_WINDOW_REFINED, Phase, VK_ESCAPE,
-    VK_RETURN, VK_SPACE, VK_TAB, scale_dip,
+    MSG_PIN_ZOOM_READY, MSG_SAVE_READY, MSG_UPDATE_READY, MSG_WINDOW_REFINED, Phase, ScrollbarDrag,
+    VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB, scale_dip,
 };
 use crate::cli::StartupCommand;
 
@@ -517,6 +518,7 @@ impl App {
                 return;
             }
             WindowEventKind::DpiChanged { .. } => {
+                self.settings_scroll_drag = None;
                 self.reposition_main_bottom_right();
                 self.clamp_settings_scroll();
                 self.invalidate_main();
@@ -554,8 +556,23 @@ impl App {
     pub(in crate::app) fn on_main_view_event(&mut self, event: WindowEvent) {
         match event.kind {
             WindowEventKind::Paint => self.paint_main_window(),
-            WindowEventKind::Size { .. } => self.invalidate_main(),
+            WindowEventKind::Size { .. } => {
+                self.settings_scroll_drag = None;
+                self.invalidate_main();
+            }
             WindowEventKind::MouseMove { x, y, .. } => {
+                if let Some(drag) = self.settings_scroll_drag {
+                    let dpi = self.main_handle.map(|handle| handle.dpi()).unwrap_or(96);
+                    let next =
+                        (drag.offset_for_pointer(y) as i32).clamp(0, settings_max_scroll_px(dpi));
+                    if next != self.settings_scroll {
+                        self.settings_scroll = next;
+                        self.main_hovered = None;
+                        self.main_pressed = None;
+                        self.invalidate_main();
+                    }
+                    return;
+                }
                 let next = self.ui_hit_test(x, y);
                 if self.main_hovered != next {
                     self.main_hovered = next;
@@ -568,6 +585,10 @@ impl App {
                 }
             }
             WindowEventKind::MouseDown { x, y, .. } => {
+                if self.start_settings_scroll_drag(x, y) {
+                    self.invalidate_main();
+                    return;
+                }
                 if let Some(control) = self.ui_hit_test(x, y) {
                     self.main_pressed = Some(control);
                     self.main_focused = Some(control);
@@ -575,6 +596,10 @@ impl App {
                 }
             }
             WindowEventKind::MouseUp { x, y, .. } => {
+                if self.settings_scroll_drag.take().is_some() {
+                    self.invalidate_main();
+                    return;
+                }
                 let pressed = self.main_pressed.take();
                 if pressed.is_some() {
                     self.invalidate_main();
@@ -596,6 +621,61 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Starts dragging the settings scrollbar thumb or jumps to the clicked
+    /// track position. Returns true when the pointer hit the scrollbar.
+    pub(in crate::app) fn start_settings_scroll_drag(&mut self, x: i32, y: i32) -> bool {
+        if self.active_tab != MainTab::Settings || self.settings.is_none() {
+            return false;
+        }
+        let Some(handle) = self.main_handle else {
+            return false;
+        };
+        let Ok(size) = handle.client_size() else {
+            return false;
+        };
+        let dpi = handle.dpi().max(96);
+        let max_scroll = settings_max_scroll_px(dpi);
+        if max_scroll <= 0 {
+            return false;
+        }
+        let layout = settings_layout(
+            size.width,
+            size.height,
+            dpi,
+            self.settings_scroll.clamp(0, max_scroll),
+        );
+        let Some(geometry) = settings_scrollbar_geometry(&layout, size.width, dpi) else {
+            return false;
+        };
+        let padding = scale_dip(6, dpi);
+        let hit_rect = RectI::new(
+            geometry.track.left - padding,
+            geometry.track.top,
+            geometry.track.right + padding,
+            geometry.track.bottom,
+        );
+        let point = PointI::new(x, y);
+        if !hit_rect.contains_point(point) {
+            return false;
+        }
+        let grab_offset = if geometry.thumb.contains_point(point) {
+            y.saturating_sub(geometry.thumb.top)
+        } else {
+            geometry.thumb.height() / 2
+        };
+        let drag = ScrollbarDrag {
+            track: geometry.track,
+            thumb_height: geometry.thumb.height(),
+            grab_offset,
+            max_scroll: max_scroll as usize,
+        };
+        self.settings_scroll = (drag.offset_for_pointer(y) as i32).clamp(0, max_scroll);
+        self.settings_scroll_drag = Some(drag);
+        self.main_hovered = None;
+        self.main_pressed = None;
+        true
     }
 
     /// Scrolls the settings page with the mouse wheel (64 DIP per notch) when
@@ -660,6 +740,7 @@ impl App {
 
     pub(in crate::app) fn on_main_deactivated(&mut self) {
         let mut changed = false;
+        self.settings_scroll_drag = None;
         if self.main_hovered.take().is_some() {
             changed = true;
         }
@@ -1058,6 +1139,7 @@ impl App {
                     pin_opacity_decrease_enabled: pin_opacity > crate::config::PIN_OPACITY_MIN,
                     pin_opacity_increase_enabled: pin_opacity < crate::config::PIN_OPACITY_MAX,
                     record_history: config.record_copy_history,
+                    clipboard_only_mode: config.clipboard_only_mode,
                     auto_update: config.check_updates_on_start,
                     update_title: &settings.update_title,
                     update_label: &settings.update_label,
