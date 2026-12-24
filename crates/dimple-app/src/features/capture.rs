@@ -10,7 +10,7 @@ use std::time::Duration;
 use dimple_core::document::Document;
 use dimple_core::{Annotation, Bitmap, PointI, RectI, SizeU};
 use dimple_render::overlay::{
-    clamp_loupe_offset, normalize_loupe_zoom, stepped_loupe_offset, stepped_loupe_zoom,
+    clamp_loupe_offset, continuous_loupe_zoom, normalize_loupe_zoom, stepped_loupe_offset,
 };
 use dimple_render::{
     GpuContext, LoupeColorFormat, OverlayRenderer, OverlayScene, PointerAssist,
@@ -148,8 +148,8 @@ pub(in crate::app) struct CaptureState {
     pub(in crate::app) loupe_color_format: LoupeColorFormat,
     pub(in crate::app) loupe_shift_down: bool,
     pub(in crate::app) loupe_shift_used: bool,
-    /// Session-only magnifier content zoom and pan offset (ADR-0032).
-    pub(in crate::app) loupe_zoom: i32,
+    /// Session-only magnifier content zoom and pan offset (ADR-0032, ADR-0048).
+    pub(in crate::app) loupe_zoom: f32,
     pub(in crate::app) loupe_offset: PointI,
     pub(in crate::app) hint: String,
     pub(in crate::app) document: Document,
@@ -437,7 +437,7 @@ impl App {
             loupe_color_format: LoupeColorFormat::Rgb,
             loupe_shift_down: false,
             loupe_shift_used: false,
-            loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom),
+            loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom) as f32,
             loupe_offset: PointI::new(0, 0),
             drag_threshold: mouse_drag_threshold(),
             hint: DEFAULT_OVERLAY_HINT.to_owned(),
@@ -692,8 +692,7 @@ impl App {
 
     pub(in crate::app) fn fail_capture_for_graphics_loss(&mut self, error: &str) {
         let message = format!("图形设备丢失且无法恢复，已结束本次截图：{error}");
-        self.report_failure(message.clone());
-        self.notify_tray("Dimple 截图", &message);
+        self.report_failure(message);
     }
 
     pub(in crate::app) fn on_overlay_event(&mut self, event: WindowEvent) {
@@ -1175,7 +1174,9 @@ impl App {
                 false
             }
         } else {
-            let next = stepped_loupe_zoom(capture.loupe_zoom, steps);
+            // Wheel zoom is continuous and does not snap to the settings
+            // presets (ADR-0048).
+            let next = continuous_loupe_zoom(capture.loupe_zoom, steps);
             if next != capture.loupe_zoom {
                 capture.loupe_zoom = next;
                 capture.loupe_offset = clamp_loupe_offset(capture.loupe_offset, next);
@@ -2118,7 +2119,7 @@ impl App {
         if restore_main || self.active_tab == MainTab::Home {
             self.show_main();
         }
-        self.set_status(&message);
+        self.queue_alert("Dimple 截图", &message);
     }
 
     pub(in crate::app) fn selection_drag_in_progress(&self) -> bool {

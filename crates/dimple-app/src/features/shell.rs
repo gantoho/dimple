@@ -6,17 +6,16 @@ use std::time::{Duration, Instant};
 
 use dimple_core::{PointI, RectI};
 use dimple_render::clear_text_raster_cache;
-use dimple_render::overlay::stepped_loupe_zoom;
+use dimple_render::overlay::{normalize_loupe_zoom, stepped_loupe_zoom};
 use dimple_win::app_ui::{
     HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
-    MAIN_CLIENT_WIDTH_DIP, MainAction, MainControl, MainTab, MainWindowSurface,
-    SHORTCUTS_CLIENT_HEIGHT_DIP, SHORTCUTS_CLIENT_WIDTH_DIP, SettingsControl,
-    SettingsWindowSurface, ShortcutsLayout, ShortcutsWindowSurface, WindowAction,
-    header_actions_layout, hotkey_layout, main_layout, render_hotkey_window, render_main_window,
-    render_settings_window, render_shortcuts_window, scroll_shortcut_rows, settings_layout,
-    shortcuts_layout, tab_bar_layout,
+    MAIN_CLIENT_WIDTH_DIP, MainAction, MainControl, MainTab, MainWindowSurface, SettingsControl,
+    SettingsWindowSurface, WindowAction, header_actions_layout, hotkey_layout, main_layout,
+    render_hotkey_window, render_main_window, render_settings_window, settings_layout,
+    tab_bar_layout,
 };
 use dimple_win::client::present_window_frame;
+use dimple_win::dialog::{self, DialogIcon};
 use dimple_win::hotkey::HotkeyBinding;
 use dimple_win::monitor::enumerate_monitors;
 use dimple_win::os::{local_file_timestamp, random_u64};
@@ -26,7 +25,9 @@ use dimple_win::window::{
     KeyModifiers, ModalScope, Window, WindowConfig, WindowEvent, WindowEventKind, WindowKind,
     offscreen_helper_bounds, outer_size_for_client, request_quit,
 };
-use dimple_win::{autostart, filedialog, hotkey, pin, single_instance, text_input, theme, tray};
+use dimple_win::{
+    autostart, filedialog, hotkey, pin, shortcuts, single_instance, text_input, theme, tray,
+};
 
 use crate::StartupError;
 use crate::app::{
@@ -65,6 +66,9 @@ pub(in crate::app) const HOTKEY_CLOSE_PINS_ALT: i32 = 10;
 
 impl App {
     pub(in crate::app) fn create_ui(&mut self, show_main: bool) -> Result<(), StartupError> {
+        // Native popup menus follow the system theme from the very first menu
+        // (ADR-0048); unsupported systems keep their default appearance.
+        theme::apply_menu_theme(self.theme);
         // Every worker wake-up carries this unguessable token. Without it a
         // same-user process could post an app-defined message id and make the
         // UI poll the wrong pending task or commit/cancel unrelated state.
@@ -372,12 +376,8 @@ impl App {
             self.main_visible = true;
         }
 
-        if !setup_errors.is_empty() && self.tray.is_some() {
-            self.notify_tray("Dimple 启动", &setup_errors.join("；"));
-        }
-
         if !setup_errors.is_empty() {
-            self.set_status(&setup_errors.join("；"));
+            self.queue_alert("Dimple 启动", &setup_errors.join("；"));
         }
         log::info!(
             "Dimple {} interactive shell ready",
@@ -512,11 +512,12 @@ impl App {
         if changed {
             self.invalidate_main();
         }
-        self.cancel_recording_if_active("窗口失去激活，已取消录制。");
+        self.cancel_recording_if_active();
     }
 
     pub(in crate::app) fn close_main_window(&mut self) {
-        self.cancel_recording_if_active("窗口关闭到托盘，已取消录制。");
+        self.cancel_recording_if_active();
+        self.warn_pending_hotkey_conflicts();
         if self.tray.is_some() {
             self.hide_main();
         } else {
@@ -525,16 +526,13 @@ impl App {
     }
 
     pub(in crate::app) fn minimize_main_window(&mut self) {
-        self.cancel_recording_if_active("窗口已最小化，已取消录制。");
+        self.cancel_recording_if_active();
+        self.warn_pending_hotkey_conflicts();
         // Minimize hides to the tray like closing does, so the window can
         // always be brought back from the tray icon. Without a tray there is
         // nowhere to hide, so it falls back to a real taskbar minimize.
         if self.tray.is_some() {
             self.hide_main();
-            let hotkey = self.capture_hotkey.to_string();
-            self.set_status(&format!(
-                "已收进托盘；按{hotkey} 截图，左键单击托盘图标重新显示窗口，右键打开菜单。"
-            ));
         } else if let Some(handle) = self.main_handle {
             handle.minimize();
         }
@@ -567,6 +565,7 @@ impl App {
             return;
         }
         self.theme = next;
+        theme::apply_menu_theme(next);
         if let Some(handle) = self.main_handle {
             theme::apply_title_bar_theme(handle, next);
         }
@@ -604,20 +603,21 @@ impl App {
         }
         match tab {
             MainTab::Home => {
-                self.cancel_recording_if_active("已取消录制。");
-                let dirty = self.settings_dirty();
+                self.cancel_recording_if_active();
+                if self.active_tab == MainTab::Hotkey {
+                    self.warn_pending_hotkey_conflicts();
+                }
                 self.close_settings_view();
                 self.main_focused = Some(MainControl::Tab(MainTab::Home));
-                if dirty {
-                    self.set_status("未保存的设置更改已取消。");
-                }
                 log::info!("main tab switched to home");
             }
             MainTab::Hotkey | MainTab::Settings => {
+                self.cancel_recording_if_active();
+                if self.active_tab == MainTab::Hotkey && tab == MainTab::Settings {
+                    self.warn_pending_hotkey_conflicts();
+                }
                 if self.settings.is_none() {
                     self.settings = Some(self.build_settings_ui());
-                } else {
-                    self.cancel_recording_if_active("已取消录制，仍使用当前生效的热键。");
                 }
                 self.active_tab = tab;
                 self.main_hovered = None;
@@ -656,20 +656,17 @@ impl App {
     pub(in crate::app) fn invoke_window_action(&mut self, action: WindowAction) {
         match action {
             WindowAction::HideToTray => {
-                self.cancel_recording_if_active("已隐藏到托盘，已取消录制。");
+                self.cancel_recording_if_active();
                 if self.tray.is_some() {
+                    self.warn_pending_hotkey_conflicts();
                     self.hide_main();
-                    let hotkey = self.capture_hotkey.to_string();
-                    self.set_status(&format!(
-                        "已隐藏到托盘；按 {hotkey} 截图，左键单击托盘图标重新显示窗口，右键打开菜单。"
-                    ));
-                } else if self.active_tab == MainTab::Home {
-                    self.set_status("托盘不可用，无法隐藏窗口。");
                 } else {
-                    self.set_settings_status("托盘不可用，无法隐藏窗口。");
+                    self.queue_alert("Dimple", "托盘不可用，无法隐藏窗口。");
                 }
             }
             WindowAction::Exit => {
+                self.cancel_recording_if_active();
+                self.warn_pending_hotkey_conflicts();
                 if self.context.config.exit_button_hides_to_tray {
                     self.minimize_to_tray_from_exit_button();
                 } else {
@@ -686,9 +683,7 @@ impl App {
             self.request_exit();
             return;
         }
-        self.cancel_recording_if_active("已最小化到托盘，已取消录制。");
         self.hide_main();
-        self.set_status("已最小化到托盘，主程序仍在运行。");
     }
 
     pub(in crate::app) fn invoke_main_action(&mut self, action: MainAction) {
@@ -709,14 +704,12 @@ impl App {
             return Some(MainControl::Window(action));
         }
         match self.active_tab {
-            MainTab::Home => {
-                main_layout(size.width, size.height, dpi, !self.main_status.is_empty())
-                    .hit_test(point)
-                    .map(MainControl::Home)
-            }
+            MainTab::Home => main_layout(size.width, size.height, dpi)
+                .hit_test(point)
+                .map(MainControl::Home),
             MainTab::Hotkey => {
-                let settings = self.settings.as_ref()?;
-                hotkey_layout(size.width, size.height, dpi, !settings.status.is_empty())
+                self.settings.as_ref()?;
+                hotkey_layout(size.width, size.height, dpi)
                     .hit_test(point)
                     .map(MainControl::Hotkey)
             }
@@ -758,7 +751,6 @@ impl App {
                     dpi,
                     theme: self.theme,
                     header,
-                    status: &self.main_status,
                     hovered: home_action_of(self.main_hovered),
                     pressed: home_action_of(self.main_pressed),
                     focused: home_action_of(self.main_focused),
@@ -769,119 +761,47 @@ impl App {
                 let Some(settings) = self.settings.as_ref() else {
                     return;
                 };
-                let capture_recording =
-                    settings.recording && settings.recording_target == Some(HotkeyField::Capture);
-                let capture_modified =
-                    !capture_recording && settings.pending_capture != self.capture_hotkey;
-                let (capture_caption, capture_value) = if capture_recording {
-                    ("正在录制".to_owned(), "请按下快捷键。".to_owned())
-                } else if capture_modified {
-                    (
-                        "待保存的新热键".to_owned(),
-                        settings.pending_capture.to_string(),
-                    )
-                } else {
-                    ("当前热键".to_owned(), self.capture_hotkey.to_string())
+                let describe = |field: HotkeyField,
+                                current: Option<HotkeyBinding>|
+                 -> (String, String, bool) {
+                    let recording_here =
+                        settings.recording && settings.recording_target == Some(field);
+                    if recording_here {
+                        let value =
+                            settings
+                                .recording_hint
+                                .clone()
+                                .unwrap_or_else(|| match field {
+                                    HotkeyField::Capture => "请按下快捷键。".to_owned(),
+                                    _ => "请按下快捷键，Backspace/Delete 清空。".to_owned(),
+                                });
+                        ("正在录制".to_owned(), value, false)
+                    } else if let Some(conflict) = settings.conflict(field) {
+                        (
+                            "快捷键冲突".to_owned(),
+                            conflict.attempted.to_string(),
+                            true,
+                        )
+                    } else {
+                        (
+                            "当前热键".to_owned(),
+                            current
+                                .map(|binding| binding.to_string())
+                                .unwrap_or_else(|| "未设置".to_owned()),
+                            false,
+                        )
+                    }
                 };
-                let pin_recording =
-                    settings.recording && settings.recording_target == Some(HotkeyField::Pin);
-                let pin_modified = !pin_recording && settings.pending_pin != self.pin_hotkey;
-                let (pin_caption, pin_value) = if pin_recording {
-                    (
-                        "正在录制".to_owned(),
-                        "请按下快捷键，Backspace/Delete 清空。".to_owned(),
-                    )
-                } else if pin_modified {
-                    (
-                        "待保存的新热键".to_owned(),
-                        settings
-                            .pending_pin
-                            .map(|binding| binding.to_string())
-                            .unwrap_or_else(|| "未设置".to_owned()),
-                    )
-                } else {
-                    (
-                        "当前热键".to_owned(),
-                        self.pin_hotkey
-                            .map(|binding| binding.to_string())
-                            .unwrap_or_else(|| "未设置".to_owned()),
-                    )
-                };
-                let history_recording =
-                    settings.recording && settings.recording_target == Some(HotkeyField::History);
-                let history_modified =
-                    !history_recording && settings.pending_history != self.history_hotkey;
-                let (history_caption, history_value) = if history_recording {
-                    (
-                        "正在录制".to_owned(),
-                        "请按下快捷键，Backspace/Delete 清空。".to_owned(),
-                    )
-                } else if history_modified {
-                    (
-                        "待保存的新热键".to_owned(),
-                        settings
-                            .pending_history
-                            .map(|binding| binding.to_string())
-                            .unwrap_or_else(|| "未设置".to_owned()),
-                    )
-                } else {
-                    (
-                        "当前热键".to_owned(),
-                        self.history_hotkey
-                            .map(|binding| binding.to_string())
-                            .unwrap_or_else(|| "未设置".to_owned()),
-                    )
-                };
-                let toggle_main_recording = settings.recording
-                    && settings.recording_target == Some(HotkeyField::ToggleMain);
-                let toggle_main_modified = !toggle_main_recording
-                    && settings.pending_toggle_main != self.toggle_main_hotkey;
-                let (toggle_main_caption, toggle_main_value) = if toggle_main_recording {
-                    (
-                        "正在录制".to_owned(),
-                        "请按下快捷键，Backspace/Delete 清空。".to_owned(),
-                    )
-                } else if toggle_main_modified {
-                    (
-                        "待保存的新热键".to_owned(),
-                        settings
-                            .pending_toggle_main
-                            .map(|binding| binding.to_string())
-                            .unwrap_or_else(|| "未设置".to_owned()),
-                    )
-                } else {
-                    (
-                        "当前热键".to_owned(),
-                        self.toggle_main_hotkey
-                            .map(|binding| binding.to_string())
-                            .unwrap_or_else(|| "未设置".to_owned()),
-                    )
-                };
-                let close_pins_recording =
-                    settings.recording && settings.recording_target == Some(HotkeyField::ClosePins);
-                let close_pins_modified =
-                    !close_pins_recording && settings.pending_close_pins != self.close_pins_hotkey;
-                let (close_pins_caption, close_pins_value) = if close_pins_recording {
-                    (
-                        "正在录制".to_owned(),
-                        "请按下快捷键，Backspace/Delete 清空。".to_owned(),
-                    )
-                } else if close_pins_modified {
-                    (
-                        "待保存的新热键".to_owned(),
-                        settings
-                            .pending_close_pins
-                            .map(|binding| binding.to_string())
-                            .unwrap_or_else(|| "未设置".to_owned()),
-                    )
-                } else {
-                    (
-                        "当前热键".to_owned(),
-                        self.close_pins_hotkey
-                            .map(|binding| binding.to_string())
-                            .unwrap_or_else(|| "未设置".to_owned()),
-                    )
-                };
+                let (capture_caption, capture_value, capture_conflict) =
+                    describe(HotkeyField::Capture, Some(self.capture_hotkey));
+                let (pin_caption, pin_value, pin_conflict) =
+                    describe(HotkeyField::Pin, self.pin_hotkey);
+                let (history_caption, history_value, history_conflict) =
+                    describe(HotkeyField::History, self.history_hotkey);
+                let (toggle_main_caption, toggle_main_value, toggle_main_conflict) =
+                    describe(HotkeyField::ToggleMain, self.toggle_main_hotkey);
+                let (close_pins_caption, close_pins_value, close_pins_conflict) =
+                    describe(HotkeyField::ClosePins, self.close_pins_hotkey);
                 let surface = HotkeyWindowSurface {
                     width: size.width,
                     height: size.height,
@@ -890,26 +810,29 @@ impl App {
                     header,
                     hotkey_caption: &capture_caption,
                     hotkey_value: &capture_value,
-                    hotkey_recording: capture_recording,
-                    hotkey_modified: capture_modified,
+                    hotkey_recording: settings.recording
+                        && settings.recording_target == Some(HotkeyField::Capture),
+                    hotkey_conflict: capture_conflict,
                     pin_caption: &pin_caption,
                     pin_value: &pin_value,
-                    pin_recording,
-                    pin_modified,
+                    pin_recording: settings.recording
+                        && settings.recording_target == Some(HotkeyField::Pin),
+                    pin_conflict,
                     history_caption: &history_caption,
                     history_value: &history_value,
-                    history_recording,
-                    history_modified,
+                    history_recording: settings.recording
+                        && settings.recording_target == Some(HotkeyField::History),
+                    history_conflict,
                     toggle_main_caption: &toggle_main_caption,
                     toggle_main_value: &toggle_main_value,
-                    toggle_main_recording,
-                    toggle_main_modified,
+                    toggle_main_recording: settings.recording
+                        && settings.recording_target == Some(HotkeyField::ToggleMain),
+                    toggle_main_conflict,
                     close_pins_caption: &close_pins_caption,
                     close_pins_value: &close_pins_value,
-                    close_pins_recording,
-                    close_pins_modified,
-                    status: &settings.status,
-                    status_tone: settings.status_tone,
+                    close_pins_recording: settings.recording
+                        && settings.recording_target == Some(HotkeyField::ClosePins),
+                    close_pins_conflict,
                     hovered: hotkey_control_of(self.main_hovered),
                     pressed: hotkey_control_of(self.main_pressed),
                     focused: hotkey_control_of(self.main_focused),
@@ -920,27 +843,24 @@ impl App {
                 let Some(settings) = self.settings.as_ref() else {
                     return;
                 };
-                let loupe_zoom_label = format!("{}×", settings.loupe_zoom);
+                let zoom = normalize_loupe_zoom(self.context.config.loupe_zoom);
+                let loupe_zoom_label = format!("{zoom}×");
                 let surface = SettingsWindowSurface {
                     width: size.width,
                     height: size.height,
                     dpi,
                     theme: self.theme,
                     header,
-                    autostart: settings.autostart,
-                    hide_ui: settings.hide_ui,
-                    disable_notifications: settings.disable_notifications,
-                    exit_hides_to_tray: settings.exit_hides_to_tray,
+                    autostart: self.context.config.autostart,
+                    hide_ui: self.context.config.hide_ui_on_capture,
+                    disable_notifications: self.context.config.disable_notifications,
+                    exit_hides_to_tray: self.context.config.exit_button_hides_to_tray,
                     loupe_zoom_label: &loupe_zoom_label,
-                    loupe_zoom_decrease_enabled: stepped_loupe_zoom(settings.loupe_zoom, -1)
-                        != settings.loupe_zoom,
-                    loupe_zoom_increase_enabled: stepped_loupe_zoom(settings.loupe_zoom, 1)
-                        != settings.loupe_zoom,
-                    auto_update: settings.auto_update,
+                    loupe_zoom_decrease_enabled: stepped_loupe_zoom(zoom, -1) != zoom,
+                    loupe_zoom_increase_enabled: stepped_loupe_zoom(zoom, 1) != zoom,
+                    auto_update: self.context.config.check_updates_on_start,
                     update_title: &settings.update_title,
                     update_label: &settings.update_label,
-                    status: &settings.status,
-                    status_tone: settings.status_tone,
                     hovered: setting_control_of(self.main_hovered),
                     pressed: setting_control_of(self.main_pressed),
                     focused: setting_control_of(self.main_focused),
@@ -1201,199 +1121,18 @@ impl App {
         }
     }
 
-    /// Opens (or focuses) the standalone shortcut-reference dialog (ADR-0045).
-    pub(in crate::app) fn open_shortcuts_dialog(&mut self) {
+    /// Shows the fixed shortcut reference in a native system message dialog
+    /// (ADR-0048), replacing the former self-drawn dialog window.
+    pub(in crate::app) fn show_shortcuts_overview(&mut self) {
         if self.exiting || self.phase != Phase::Idle {
             return;
         }
-        if let Some(handle) = self.shortcuts_handle {
-            handle.show();
-            handle.activate();
-            let _ = handle.focus();
-            return;
-        }
-        let weak = self.this.clone();
-        let window = match Window::create(
-            &WindowConfig {
-                title: "Dimple 快捷键一览",
-                bounds: shortcuts_dialog_bounds(),
-                kind: WindowKind::Canvas,
-                visible: false,
-            },
-            move |event| {
-                if let Some(app) = weak.upgrade() {
-                    let effects = {
-                        let mut state = app.borrow_mut();
-                        state.on_shortcuts_event(event);
-                        state.take_effects()
-                    };
-                    for effect in effects {
-                        run_effect(&app, effect);
-                    }
-                }
-            },
-        ) {
-            Ok(window) => window,
-            Err(error) => {
-                log::warn!("failed to create shortcut dialog: {error}");
-                self.set_status("无法打开快捷键一览窗口。");
-                return;
-            }
-        };
-        let handle = window.handle();
-        self.shortcuts_window = Some(window);
-        self.shortcuts_handle = Some(handle);
-        self.shortcuts_scroll = 0;
-        self.shortcuts_wheel_remainder = 0;
-        self.shortcuts_close_hovered = false;
-        self.shortcuts_close_pressed = false;
-        theme::apply_title_bar_theme(handle, self.theme);
-        handle.show();
-        handle.activate();
-        let _ = handle.focus();
-        log::info!("shortcut reference dialog opened");
-    }
-
-    pub(in crate::app) fn close_shortcuts_dialog(&mut self) {
-        if self.shortcuts_window.is_none() {
-            return;
-        }
-        self.shortcuts_handle = None;
-        // Dropping the window destroys its HWND on the UI thread.
-        self.shortcuts_window = None;
-        self.shortcuts_scroll = 0;
-        self.shortcuts_wheel_remainder = 0;
-        self.shortcuts_close_hovered = false;
-        self.shortcuts_close_pressed = false;
-        if self.main_visible {
-            if let Some(handle) = self.main_handle {
-                let _ = handle.focus();
-            }
-        }
-    }
-
-    fn shortcuts_layout_now(&self) -> ShortcutsLayout {
-        self.shortcuts_handle
-            .and_then(|handle| {
-                let size = handle.client_size().ok()?;
-                Some(shortcuts_layout(size.width, size.height, handle.dpi()))
-            })
-            .unwrap_or_else(|| {
-                shortcuts_layout(
-                    SHORTCUTS_CLIENT_WIDTH_DIP as u32,
-                    SHORTCUTS_CLIENT_HEIGHT_DIP as u32,
-                    96,
-                )
-            })
-    }
-
-    fn invalidate_shortcuts_dialog(&self) {
-        if let Some(handle) = self.shortcuts_handle {
-            let _ = handle.invalidate();
-        }
-    }
-
-    fn paint_shortcuts_dialog(&self) {
-        let Some(handle) = self.shortcuts_handle else {
-            return;
-        };
-        let size = match handle.client_size() {
-            Ok(size) => size,
-            Err(error) => {
-                log::warn!("failed to measure shortcut dialog: {error}");
-                return;
-            }
-        };
-        let surface = ShortcutsWindowSurface {
-            width: size.width,
-            height: size.height,
-            dpi: handle.dpi(),
-            theme: self.theme,
-            scroll: self.shortcuts_scroll,
-            close_hovered: self.shortcuts_close_hovered,
-            close_pressed: self.shortcuts_close_pressed,
-            close_focused: false,
-        };
-        match render_shortcuts_window(&surface) {
-            Ok(frame) => {
-                if let Err(error) = present_window_frame(handle, &frame) {
-                    log::warn!("failed to present shortcut dialog: {error}");
-                }
-            }
-            Err(error) => log::warn!("failed to render shortcut dialog: {error}"),
-        }
-    }
-
-    fn on_shortcuts_event(&mut self, event: WindowEvent) {
-        if self.shortcuts_handle.is_none() {
-            return;
-        }
-        match event.kind {
-            WindowEventKind::Paint => self.paint_shortcuts_dialog(),
-            WindowEventKind::Size { .. } | WindowEventKind::DpiChanged { .. } => {
-                self.invalidate_shortcuts_dialog();
-            }
-            WindowEventKind::MouseMove { x, y, .. } => {
-                let point = PointI::new(x, y);
-                let hovered = self.shortcuts_layout_now().hit_test(point);
-                if hovered != self.shortcuts_close_hovered {
-                    self.shortcuts_close_hovered = hovered;
-                    self.invalidate_shortcuts_dialog();
-                }
-            }
-            WindowEventKind::MouseLeave => {
-                if self.shortcuts_close_hovered {
-                    self.shortcuts_close_hovered = false;
-                    self.invalidate_shortcuts_dialog();
-                }
-            }
-            WindowEventKind::MouseDown { x, y, .. } => {
-                if self.shortcuts_layout_now().hit_test(PointI::new(x, y)) {
-                    self.shortcuts_close_pressed = true;
-                    self.invalidate_shortcuts_dialog();
-                }
-            }
-            WindowEventKind::MouseUp { x, y, .. } => {
-                let pressed = std::mem::take(&mut self.shortcuts_close_pressed);
-                if pressed {
-                    self.invalidate_shortcuts_dialog();
-                    if self.shortcuts_layout_now().hit_test(PointI::new(x, y)) {
-                        self.close_shortcuts_dialog();
-                    }
-                }
-            }
-            WindowEventKind::MouseWheel { delta, .. } => {
-                // Precision touchpads and smooth-scroll mice deliver deltas
-                // smaller than one notch (WHEEL_DELTA = 120); accumulate them
-                // so scrolling still works instead of being dropped.
-                const WHEEL_DELTA: i32 = 120;
-                self.shortcuts_wheel_remainder += delta;
-                let notches = self.shortcuts_wheel_remainder / WHEEL_DELTA;
-                if notches == 0 {
-                    return;
-                }
-                self.shortcuts_wheel_remainder -= notches * WHEEL_DELTA;
-                let max_scroll = self.shortcuts_layout_now().max_scroll();
-                let next =
-                    scroll_shortcut_rows(self.shortcuts_scroll, notches * WHEEL_DELTA, max_scroll);
-                if next != self.shortcuts_scroll {
-                    self.shortcuts_scroll = next;
-                    self.invalidate_shortcuts_dialog();
-                }
-            }
-            WindowEventKind::KeyDown { virtual_key, .. }
-                if virtual_key == VK_ESCAPE || virtual_key == VK_RETURN =>
-            {
-                self.close_shortcuts_dialog();
-            }
-            WindowEventKind::Close | WindowEventKind::Minimize => self.close_shortcuts_dialog(),
-            _ => {}
-        }
+        self.cancel_recording_if_active();
+        self.queue_info("快捷键一览", &shortcuts::reference_text());
+        log::info!("shortcut reference dialog requested");
     }
 
     pub(in crate::app) fn hide_main(&mut self) {
-        // The dialog belongs to the main window: hiding one hides the other.
-        self.close_shortcuts_dialog();
         if let Some(handle) = self.main_handle {
             handle.hide();
             self.main_visible = false;
@@ -1402,9 +1141,27 @@ impl App {
         }
     }
 
+    /// Former inline status messages are logged only; user-visible reminders
+    /// use native system dialogs or tray notifications (ADR-0048).
     pub(in crate::app) fn set_status(&mut self, text: &str) {
-        self.main_status = text.to_owned();
-        self.invalidate_main();
+        log::info!("status: {text}");
+    }
+
+    pub(in crate::app) fn queue_alert(&mut self, title: &str, message: &str) {
+        self.queue_dialog(title, message, DialogIcon::Warning);
+    }
+
+    pub(in crate::app) fn queue_info(&mut self, title: &str, message: &str) {
+        self.queue_dialog(title, message, DialogIcon::Info);
+    }
+
+    fn queue_dialog(&mut self, title: &str, message: &str, icon: DialogIcon) {
+        log::warn!("dialog ({title}): {message}");
+        self.effects.push(Effect::Alert {
+            title: title.to_owned(),
+            message: message.to_owned(),
+            icon,
+        });
     }
 
     pub(in crate::app) fn request_exit(&mut self) {
@@ -1455,7 +1212,6 @@ impl App {
         self.tray = None;
         self.tray_menu_host = None;
         self.release_history_panel();
-        self.close_shortcuts_dialog();
     }
 
     pub(in crate::app) fn unregister_hotkeys(&mut self, log_errors: bool) {
@@ -1580,6 +1336,28 @@ pub(in crate::app) fn setting_control_of(control: Option<MainControl>) -> Option
 
 pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
     match effect {
+        Effect::Alert {
+            title,
+            message,
+            icon,
+        } => {
+            let owner = {
+                let state = app.borrow();
+                if state.exiting {
+                    None
+                } else {
+                    state.main_handle.filter(|_| state.main_visible)
+                }
+            };
+            {
+                let _modal = ModalScope::enter();
+                dialog::show_message(owner, &title, &message, icon);
+            }
+            if let Some(handle) = owner {
+                let _ = handle.activate();
+                let _ = handle.focus();
+            }
+        }
         Effect::TrayMenu { anchor } => {
             let prepared = {
                 let state = app.borrow();
@@ -1822,28 +1600,4 @@ pub(in crate::app) fn canvas_window_bounds(client_width_dip: i32, client_height_
 
 pub(in crate::app) fn main_window_bounds() -> RectI {
     canvas_window_bounds(MAIN_CLIENT_WIDTH_DIP, MAIN_CLIENT_HEIGHT_DIP)
-}
-
-/// Shortcut dialog sits directly above the main window, right-aligned with it,
-/// clamped into the primary work area (ADR-0045).
-fn shortcuts_dialog_bounds() -> RectI {
-    let main = main_window_bounds();
-    let dialog = canvas_window_bounds(SHORTCUTS_CLIENT_WIDTH_DIP, SHORTCUTS_CLIENT_HEIGHT_DIP);
-    let gap = 12;
-    if let Ok(monitors) = enumerate_monitors() {
-        if let Some(primary) = monitors.iter().find(|monitor| monitor.is_primary) {
-            let work = primary.work_area;
-            let x = (main.right - dialog.width())
-                .clamp(work.left, (work.right - dialog.width()).max(work.left));
-            let y = (main.top - gap - dialog.height())
-                .clamp(work.top, (work.bottom - dialog.height()).max(work.top));
-            return RectI::from_xywh(x, y, dialog.width(), dialog.height());
-        }
-    }
-    RectI::from_xywh(
-        main.left,
-        (main.top - gap - dialog.height()).max(0),
-        dialog.width(),
-        dialog.height(),
-    )
 }

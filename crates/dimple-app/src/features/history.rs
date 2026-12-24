@@ -260,7 +260,7 @@ impl App {
         if !handle.is_valid() {
             return;
         }
-        self.cancel_recording_if_active("已取消录制，仍使用当前生效的热键。");
+        self.cancel_recording_if_active();
         let bounds = history_panel_bounds();
         if self.history_visible {
             self.history_backdrop_pressed = false;

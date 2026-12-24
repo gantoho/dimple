@@ -1474,7 +1474,6 @@ impl App {
                 if let Err(recovery_error) = self.rebuild_gpu_after_loss() {
                     let message = format!("图形设备丢失且无法恢复：{recovery_error}");
                     self.report_failure(message.clone());
-                    self.notify_tray("Dimple 截图", &message);
                     return Err(message);
                 }
                 match self

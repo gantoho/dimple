@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 状态 | v1 兼容性基线 |
-| 更新日期 | 2026-12-18 |
+| 更新日期 | 2026-12-24 |
 | 支持平台 | Windows 10 1809（build 17763）及以上 x64；Windows 11 x64 |
 | 构建目标 | `x86_64-pc-windows-msvc` |
 | 上游文档 | [架构设计](ARCHITECTURE.md) 第 8 节 |
@@ -76,7 +76,8 @@ API 最低版本以 Microsoft 官方文档和实机验证为准。若本文与�
 | 单实例/IPC | 命名互斥量、命名管道或受控窗口消息 | 早于基线 | 命令集合固定且校验；不传递任意路径/脚本 |
 | Unicode 路径与文本 | 以 `W` 结尾的 Win32 API；Rust `String`/`OsString` | 早于基线 | 进程不依赖系统 ANSI 代码页；`activeCodePage` 的 UTF-8 清单设置是 Windows 10 1903+，**低于 1809，不能依赖** |
 | 普通窗口圆角/标题栏 | DWM 系统行为；`DWMWA_WINDOW_CORNER_PREFERENCE` | 圆角是 Windows 11 行为；该 DWM 属性在 Windows 10 上不保证生效 | 截图遮罩和贴图自己绘制/管理外观；主窗口使用无边框自绘客户区并停靠右下角（ADR-0026），Windows 11 圆角装饰可失败回退，不能影响功能 |
-| 系统浅/深色主题 | 注册表 `AppsUseLightTheme`、`WM_SETTINGCHANGE` | 主题读取和切换在基线内；应用内不提供强制主题开关 | 主窗口跟随系统应用模式切换浅/深色自绘配色，系统主题变化时重绘；不依赖标题栏深色属性；工具栏固定深色，原生对话框使用系统默认外观（ADR-0018） |
+| 系统浅/深色主题 | 注册表 `AppsUseLightTheme`、`WM_SETTINGCHANGE` | 主题读取和切换在基线内；应用内不提供强制主题开关 | 主窗口跟随系统应用模式切换浅/深色自绘配色，系统主题变化时重绘；不依赖标题栏深色属性；工具栏固定深色；原生消息弹窗使用系统自动主题；托盘/贴图原生菜单通过动态加载 `uxtheme.dll` 的 `SetPreferredAppMode`（ordinal 135）与 `FlushMenuThemes`（ordinal 136）跟随主题，导出缺失或调用失败时回退系统默认菜单外观，不静态导入（ADR-0018、ADR-0048） |
+| 原生消息弹窗 | `MessageBoxW`（`MB_OK`、信息/警告图标） | 早于基线 | 用于快捷键一览、设置/更新结果与错误提醒，必须在 UI 线程释放状态借用后执行并受模态状态约束；不替代截图界面内的局部失败提示（ADR-0048） |
 | 窗口系统事件 | `WM_SETTINGCHANGE`、`WM_DISPLAYCHANGE`、`WM_DPICHANGED` | 早于基线 | 主窗口收到 `WM_SETTINGCHANGE` 时刷新系统主题；贴图收到 `WM_DISPLAYCHANGE` 时重算所有贴图位置，收到 `WM_DPICHANGED` 时仅更新该贴图 padding/位置；截图会话遇拓扑/DPI 变化直接取消 |
 | 窗口截屏排除 | `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` | `WDA_EXCLUDEFROMCAPTURE` 为 Windows 10 2004+ | v1 不使用；贴图默认会被截入。若未来排除贴图，必须先探测并设计回退，不能破坏 1809 |
 | 高级抓屏 | DXGI Desktop Duplication、Windows.Graphics.Capture | 前者 Windows 8+；后者 Windows 10 1803+（并受系统/策略影响） | 不在 v1；作为未来 `CaptureBackend` 方案单独 ADR，需要验证权限、隐私和失败路径 |
@@ -101,7 +102,8 @@ API 最低版本以 Microsoft 官方文档和实机验证为准。若本文与�
 ### 4.2 只在增强层分叉的行为
 
 - 系统绘制的标题栏/窗口角落外观，以及标题栏深色属性 20/19 的能力回退；
-- 文件对话框、托盘通知、主窗口各 Tab 页（首页/快捷键/设置）随系统浅/深色的视觉配色；
+- 文件对话框、原生消息弹窗、托盘通知、主窗口各 Tab 页（首页/快捷键/设置）随系统浅/深色的视觉配色；
+- 托盘与贴图原生菜单的深浅外观（依赖 uxtheme 动态导出，Windows 10 1809 等系统缺失导出时回退系统默认外观）；
 - 后续是否启用 Win11 才有的视觉属性；
 - 测试中可观察到的任务栏/通知中心 UI 差异。
 
@@ -133,7 +135,7 @@ API 最低版本以 Microsoft 官方文档和实机验证为准。若本文与�
 
 如果未来功能必须使用最低版本之后才提供的导出：
 
-1. 在 `dimple-win::os` 增加一个集中、可审查的能力入口；
+1. 在平台层增加一个集中、可审查的能力入口（版本相关放 `dimple-win::os`，外观增强如 `dimple-win::theme::apply_menu_theme`）；
 2. 通过系统模块的 `GetProcAddress` 一类机制获取地址，使用正确的调用约定和签名；
 3. 不存在或调用失败时走完整的降级路径，不能只是隐藏按钮；
 4. 用 Windows 10 1809 上的启动和主流程测试证明没有静态导入问题；

@@ -7,6 +7,7 @@ pub mod autostart;
 pub mod capture_gdi;
 pub mod client;
 pub mod clipboard;
+pub mod dialog;
 pub mod error;
 pub mod filedialog;
 mod gdi;

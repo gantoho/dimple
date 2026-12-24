@@ -1376,7 +1376,7 @@ impl App {
             loupe_color_format: LoupeColorFormat::Rgb,
             loupe_shift_down: false,
             loupe_shift_used: false,
-            loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom),
+            loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom) as f32,
             loupe_offset: PointI::new(0, 0),
             hint: selection_hint(Some(selection)),
             document: Document::default(),
@@ -1712,9 +1712,7 @@ impl App {
     }
 
     pub(in crate::app) fn pin_operation_failed(&mut self, message: &str) {
-        log::warn!("{message}");
-        self.notify_tray("Dimple 贴图", message);
-        self.set_status(message);
+        self.queue_alert("Dimple 贴图", message);
     }
 
     /// Replaces a pin's source with the edited canvas at the edit canvas origin

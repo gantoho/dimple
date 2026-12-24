@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dimple_core::{Annotation, AnnotationShape, Bitmap, PointI, RectI, SizeU};
 use dimple_render::{MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES};
-use dimple_win::app_ui::{HotkeyControl, MainTab, hotkey_layout, tab_bar_layout};
+use dimple_win::app_ui::{MainTab, hotkey_layout, tab_bar_layout};
 use dimple_win::hotkey::HotkeyBinding;
 use dimple_win::monitor::MonitorInfo;
 use dimple_win::os::ComApartment;
@@ -2930,8 +2930,8 @@ fn pending_hotkey_conflicts_allow_swapping_before_save() {
 
 #[test]
 #[ignore = "requires an interactive Windows desktop session"]
-fn hotkey_swap_through_ui_controls_rebinds_all_actions() {
-    let dir = test_dir("hotkey-swap-ui");
+fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
+    let dir = test_dir("hotkey-immediate-ui");
     let mut config = crate::AppConfig::default();
     config.hotkeys.capture = "Ctrl+Alt+Shift+F9".to_owned();
     config.hotkeys.pin_clipboard = Some("Ctrl+Alt+Shift+F10".to_owned());
@@ -2961,12 +2961,9 @@ fn hotkey_swap_through_ui_controls_rebinds_all_actions() {
     let handle = app.borrow().main_handle.expect("main handle");
     let size = handle.client_size().expect("client size");
     let dpi = handle.dpi();
-    let old_capture = app.borrow().capture_hotkey;
-    let old_pin = app.borrow().pin_hotkey.expect("initial pin hotkey");
+    let _old_capture = app.borrow().capture_hotkey;
+    let new_capture = HotkeyBinding::parse("Ctrl+Alt+Shift+F8").expect("new capture hotkey");
     let old_history = app.borrow().history_hotkey.expect("initial history hotkey");
-    let old_capture_id = app.borrow().capture_hotkey_id.expect("capture registered");
-    let old_pin_id = app.borrow().pin_hotkey_id.expect("pin registered");
-    let old_history_id = app.borrow().history_hotkey_id.expect("history registered");
 
     let click = |rect: RectI| {
         let x = rect.left + rect.width() / 2;
@@ -3005,72 +3002,50 @@ fn hotkey_swap_through_ui_controls_rebinds_all_actions() {
 
     click(tab_bar_layout(size.width, dpi).hotkey);
     assert_eq!(app.borrow().active_tab, MainTab::Hotkey);
-    let layout = hotkey_layout(size.width, size.height, dpi, false);
+    let layout = hotkey_layout(size.width, size.height, dpi);
     click(layout.hotkey);
     assert!(app.borrow().settings.as_ref().is_some_and(|s| s.recording));
-    press_hotkey(old_pin);
+    press_hotkey(new_capture);
     {
         let state = app.borrow();
         let settings = state.settings.as_ref().expect("settings");
-        assert!(!settings.recording, "first swap candidate must be accepted");
-        assert_eq!(settings.pending_capture, old_pin);
-        assert_eq!(settings.pending_pin, Some(old_pin));
-        assert!(settings.status.contains("相同"));
-    }
-
-    click(layout.pin_hotkey);
-    assert!(app.borrow().settings.as_ref().is_some_and(|s| s.recording));
-    press_hotkey(old_history);
-    {
-        let state = app.borrow();
-        let settings = state.settings.as_ref().expect("settings");
-        assert!(
-            !settings.recording,
-            "pin rotation candidate must be accepted"
-        );
-        assert_eq!(settings.pending_pin, Some(old_history));
-        assert!(settings.status.contains("相同"));
-    }
-
-    click(layout.history_hotkey);
-    assert!(app.borrow().settings.as_ref().is_some_and(|s| s.recording));
-    press_hotkey(old_capture);
-    {
-        let state = app.borrow();
-        let settings = state.settings.as_ref().expect("settings");
-        assert!(
-            !settings.recording,
-            "history rotation candidate must be accepted"
-        );
-        assert_eq!(settings.pending_history, Some(old_capture));
-        assert!(!settings.status.contains("相同"));
-    }
-
-    click(layout.rect(HotkeyControl::Save));
-    {
-        let state = app.borrow();
-        assert_eq!(state.active_tab, MainTab::Home);
-        assert!(state.settings.is_none());
-        assert_eq!(state.capture_hotkey, old_pin);
-        assert_eq!(state.pin_hotkey, Some(old_history));
-        assert_eq!(state.history_hotkey, Some(old_capture));
-        assert_ne!(state.capture_hotkey_id, Some(old_capture_id));
-        assert_ne!(state.pin_hotkey_id, Some(old_pin_id));
-        assert_ne!(state.history_hotkey_id, Some(old_history_id));
+        assert!(!settings.recording);
+        assert!(settings.conflicts.iter().all(Option::is_none));
+        assert_eq!(state.capture_hotkey, new_capture);
         assert!(state.capture_hotkey_id.is_some());
-        assert!(state.pin_hotkey_id.is_some());
-        assert!(state.history_hotkey_id.is_some());
-        assert!(state.main_status.contains("设置已保存"));
     }
     let loaded = crate::AppConfig::load(&dir.join("settings.json")).expect("load saved config");
-    assert_eq!(loaded.config.hotkeys.capture, "Ctrl+Alt+Shift+F10");
-    assert_eq!(
-        loaded.config.hotkeys.pin_clipboard.as_deref(),
-        Some("Ctrl+Alt+Shift+F11")
-    );
+    assert_eq!(loaded.config.hotkeys.capture, "Ctrl+Alt+Shift+F8");
+
+    // Recording a chord already used by another action does not change the
+    // active binding; the conflict is only reminded when leaving the page.
+    click(layout.history_hotkey);
+    press_hotkey(new_capture);
+    {
+        let mut state = app.borrow_mut();
+        assert!(state.take_effects().is_empty());
+        let settings = state.settings.as_ref().expect("settings");
+        assert!(!settings.recording);
+        assert!(settings.conflict(HotkeyField::History).is_some());
+        assert_eq!(state.history_hotkey, Some(old_history));
+        assert_eq!(state.capture_hotkey, new_capture);
+    }
+    click(tab_bar_layout(size.width, dpi).home);
+    {
+        let mut state = app.borrow_mut();
+        assert_eq!(state.active_tab, MainTab::Home);
+        let effects = state.take_effects();
+        assert!(
+            effects.iter().any(
+                |effect| matches!(effect, Effect::Alert { title, .. } if title.contains("冲突"))
+            )
+        );
+    }
+    let loaded = crate::AppConfig::load(&dir.join("settings.json")).expect("load saved config");
+    assert_eq!(loaded.config.hotkeys.capture, "Ctrl+Alt+Shift+F8");
     assert_eq!(
         loaded.config.hotkeys.history.as_deref(),
-        Some("Ctrl+Alt+Shift+F9")
+        Some("Ctrl+Alt+Shift+F11")
     );
     app.borrow_mut().shutdown();
     let _ = fs::remove_dir_all(&dir);

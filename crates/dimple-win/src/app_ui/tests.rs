@@ -4,15 +4,16 @@ use super::*;
 #[test]
 fn tab_bar_layout_hit_tests_every_tab_and_scales_with_dpi() {
     let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-    assert_eq!(tabs.bar.left, 14);
-    assert_eq!(tabs.bar.top, 8);
-    assert_eq!(tabs.bar.bottom, 42);
-    assert_eq!(tabs.home.right, 72);
-    assert_eq!(tabs.hotkey.left, 78);
-    assert_eq!(tabs.hotkey.right, 170);
-    assert_eq!(tabs.settings.left, 176);
+    assert_eq!(tabs.bar.left, 16);
+    assert_eq!(tabs.bar.top, 56);
+    assert_eq!(tabs.bar.bottom, 92);
+    assert_eq!(tabs.bar.right, MAIN_CLIENT_WIDTH_DIP - 16);
+    assert_eq!(tabs.home.left, 16);
+    assert_eq!(tabs.home.right, 138);
+    assert_eq!(tabs.hotkey.left, 138);
+    assert_eq!(tabs.hotkey.right, 261);
+    assert_eq!(tabs.settings.left, 261);
     assert_eq!(tabs.settings.right, tabs.bar.right);
-    assert_eq!(tabs.bar.right, 234);
     for tab in MainTab::ALL {
         let rect = tabs.rect(tab);
         assert!(rect.width() > 0 && rect.height() > 0);
@@ -20,15 +21,15 @@ fn tab_bar_layout_hit_tests_every_tab_and_scales_with_dpi() {
         assert_eq!(tabs.hit_test(center), Some(tab));
     }
     assert_eq!(tabs.hit_test(PointI::new(4, 4)), None);
-    assert_eq!(tabs.hit_test(PointI::new(4, 70)), None);
+    assert_eq!(tabs.hit_test(PointI::new(8, 70)), None);
 
     let scaled = tab_bar_layout(780, 144);
-    assert_eq!(scaled.bar.left, 21);
-    assert_eq!(scaled.bar.top, 12);
-    assert_eq!(scaled.bar.bottom, 63);
-    assert_eq!(scaled.home.right, scaled.hotkey.left - 9);
-    assert_eq!(scaled.hotkey.right, scaled.settings.left - 9);
-    assert_eq!(scaled.settings.right, 351);
+    assert_eq!(scaled.bar.left, 24);
+    assert_eq!(scaled.bar.top, 84);
+    assert_eq!(scaled.bar.bottom, 138);
+    assert_eq!(scaled.home.right, scaled.hotkey.left);
+    assert_eq!(scaled.hotkey.right, scaled.settings.left);
+    assert_eq!(scaled.settings.right, 780 - 24);
     for tab in MainTab::ALL {
         let rect = scaled.rect(tab);
         assert!(rect.width() > tabs.rect(tab).width());
@@ -39,23 +40,19 @@ fn tab_bar_layout_hit_tests_every_tab_and_scales_with_dpi() {
 
 #[test]
 fn header_actions_layout_places_buttons_right_aligned_and_scales_with_dpi() {
-    // Single-row header (ADR-0045): the two icon actions hug the right edge
-    // and are vertically centred on the tab row.
+    // Phone-style header (ADR-0047): the two icon actions hug the right edge
+    // of the large title row.
     let width = MAIN_CLIENT_WIDTH_DIP as u32;
     let actions = header_actions_layout(width, 96);
-    let tabs = tab_bar_layout(width, 96);
-    assert_eq!(actions.hide.left, 330);
-    assert_eq!(actions.hide.right, 356);
+    assert_eq!(actions.hide.left, 326);
+    assert_eq!(actions.hide.right, 352);
     assert_eq!(actions.hide.width(), 26);
     assert_eq!(actions.hide.height(), 26);
-    assert_eq!(actions.hide.top, 12);
-    assert_eq!(
-        actions.hide.top + actions.hide.height() / 2,
-        tabs.bar.top + tabs.bar.height() / 2
-    );
-    assert_eq!(actions.hide.right + 4, actions.exit.left);
-    assert_eq!(actions.exit.left, 360);
-    assert_eq!(actions.exit.right, MAIN_CLIENT_WIDTH_DIP - 14);
+    assert_eq!(actions.hide.top, 19);
+    assert_eq!(actions.hide.top + actions.hide.height() / 2, 32);
+    assert_eq!(actions.hide.right + 6, actions.exit.left);
+    assert_eq!(actions.exit.left, 358);
+    assert_eq!(actions.exit.right, MAIN_CLIENT_WIDTH_DIP - 16);
     for action in WindowAction::ALL {
         let rect = actions.rect(action);
         assert!(rect.width() > 0 && rect.height() > 0);
@@ -75,10 +72,10 @@ fn header_actions_layout_places_buttons_right_aligned_and_scales_with_dpi() {
     }
 
     let scaled = header_actions_layout(780, 144);
-    assert_eq!(scaled.exit.right, 780 - 21);
-    assert_eq!(scaled.hide.right, scaled.exit.left - 6);
+    assert_eq!(scaled.exit.right, 780 - 24);
+    assert_eq!(scaled.hide.right, scaled.exit.left - 9);
     assert_eq!(scaled.hide.width(), 39);
-    assert!(scaled.hide.left > tab_bar_layout(780, 144).bar.right);
+    assert_eq!(scaled.hide.height(), 39);
     for action in WindowAction::ALL {
         let rect = scaled.rect(action);
         let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
@@ -88,17 +85,18 @@ fn header_actions_layout_places_buttons_right_aligned_and_scales_with_dpi() {
 
 #[test]
 fn main_layout_hit_tests_actions_and_scales_with_dpi() {
-    let layout = main_layout(MAIN_CLIENT_WIDTH_DIP as u32, 280, 96, false);
+    let layout = main_layout(MAIN_CLIENT_WIDTH_DIP as u32, 280, 96);
     assert_eq!(layout.start.width(), 96);
-    assert_eq!(layout.start.height(), 30);
-    assert_eq!(layout.hero_title.left, 70);
-    assert_eq!(layout.start.left, MAIN_CLIENT_WIDTH_DIP - 120);
-    assert_eq!(layout.start.right, MAIN_CLIENT_WIDTH_DIP - 24);
-    assert_eq!(layout.start.top, 77);
-    assert_eq!(layout.start.bottom, 107);
-    assert_eq!(layout.hero.top, 60);
-    assert_eq!(layout.hero.bottom, 124);
-    assert!(layout.status.is_empty());
+    assert_eq!(layout.start.height(), 32);
+    assert_eq!(layout.hero_title.left, 78);
+    assert_eq!(layout.start.left, 276);
+    assert_eq!(layout.start.right, 372);
+    assert_eq!(layout.start.top, 122);
+    assert_eq!(layout.start.bottom, 154);
+    assert_eq!(layout.hero.left, 16);
+    assert_eq!(layout.hero.right, MAIN_CLIENT_WIDTH_DIP - 16);
+    assert_eq!(layout.hero.top, 102);
+    assert_eq!(layout.hero.bottom, 174);
     let center = PointI::new(
         layout.start.left + layout.start.width() / 2,
         layout.start.top + layout.start.height() / 2,
@@ -108,18 +106,14 @@ fn main_layout_hit_tests_actions_and_scales_with_dpi() {
     assert_eq!(layout.hit_test(PointI::new(100, 140)), None);
     assert_eq!(layout.hit_test(PointI::new(100, 400)), None);
 
-    // Status strip only takes space when a status is shown.
-    let with_status = main_layout(MAIN_CLIENT_WIDTH_DIP as u32, 480, 96, true);
-    assert_eq!(with_status.status.top, 130);
-    assert_eq!(with_status.status.bottom, 174);
-
-    let scaled = main_layout(600, 420, 144, false);
-    assert_eq!(scaled.hero.left, 21);
-    assert_eq!(scaled.hero.right, 579);
-    assert_eq!(scaled.start.left, 420);
-    assert_eq!(scaled.start.right, 564);
+    let scaled = main_layout(600, 420, 144);
+    assert_eq!(scaled.hero.left, 24);
+    assert_eq!(scaled.hero.right, 576);
+    assert_eq!(scaled.start.left, 414);
+    assert_eq!(scaled.start.right, 558);
     assert_eq!(scaled.start.width(), 144);
-    assert_eq!(scaled.hero_title.left, 105);
+    assert_eq!(scaled.start.height(), 48);
+    assert_eq!(scaled.hero_title.left, 117);
     assert!(scaled.hero.bottom > scaled.hero.top);
 }
 
@@ -129,35 +123,38 @@ fn hotkey_layout_hit_tests_every_control() {
         MAIN_CLIENT_WIDTH_DIP as u32,
         MAIN_CLIENT_HEIGHT_DIP as u32,
         96,
-        false,
     );
-    assert_eq!(layout.row_card(0).left, 14);
-    assert_eq!(layout.row_card(0).right, MAIN_CLIENT_WIDTH_DIP - 14);
-    assert_eq!(layout.row_card(0).top, 60);
-    assert_eq!(layout.row_card(0).bottom, 112);
-    assert_eq!(layout.row_card(4).top, 292);
-    assert_eq!(layout.row_card(4).bottom, 344);
+    assert_eq!(layout.row_card(0).left, 16);
+    assert_eq!(layout.row_card(0).right, MAIN_CLIENT_WIDTH_DIP - 16);
+    assert_eq!(layout.row_card(0).top, 102);
+    assert_eq!(layout.row_card(0).bottom, 150);
+    assert_eq!(layout.row_card(4).top, 294);
+    assert_eq!(layout.row_card(4).bottom, 342);
+    assert_eq!(layout.group_card.left, 16);
+    assert_eq!(layout.group_card.right, MAIN_CLIENT_WIDTH_DIP - 16);
+    assert_eq!(layout.group_card.top, 102);
+    assert_eq!(layout.group_card.bottom, 342);
     for index in 1..5 {
         assert_eq!(
             layout.row_card(index).top,
-            layout.row_card(index - 1).bottom + 6
+            layout.row_card(index - 1).bottom
         );
     }
-    assert_eq!(layout.hotkey_title.left, 64);
-    assert_eq!(layout.hotkey_title.right, layout.hotkey.left - 10);
-    assert_eq!(layout.pin_hotkey_title.left, 64);
-    assert_eq!(layout.history_hotkey_title.left, 64);
-    assert_eq!(layout.toggle_main_hotkey_title.left, 64);
-    assert_eq!(layout.close_pins_hotkey_title.left, 64);
-    assert_eq!(layout.hotkey.left, MAIN_CLIENT_WIDTH_DIP - 156);
-    assert_eq!(layout.hotkey.right, MAIN_CLIENT_WIDTH_DIP - 24);
+    assert_eq!(layout.hotkey_title.left, 72);
+    assert_eq!(layout.hotkey_title.right, layout.hotkey.left - 12);
+    assert_eq!(layout.pin_hotkey_title.left, 72);
+    assert_eq!(layout.history_hotkey_title.left, 72);
+    assert_eq!(layout.toggle_main_hotkey_title.left, 72);
+    assert_eq!(layout.close_pins_hotkey_title.left, 72);
+    assert_eq!(layout.hotkey.left, MAIN_CLIENT_WIDTH_DIP - 162);
+    assert_eq!(layout.hotkey.right, MAIN_CLIENT_WIDTH_DIP - 30);
     assert_eq!(layout.hotkey.width(), 132);
     assert_eq!(layout.hotkey.height(), 32);
-    assert_eq!(layout.hotkey.top, 70);
-    assert_eq!(layout.hotkey.bottom, 102);
-    assert_eq!(layout.pin_hotkey.top, 128);
-    assert_eq!(layout.history_hotkey.top, 186);
-    assert_eq!(layout.toggle_main_hotkey.top, 244);
+    assert_eq!(layout.hotkey.top, 110);
+    assert_eq!(layout.hotkey.bottom, 142);
+    assert_eq!(layout.pin_hotkey.top, 158);
+    assert_eq!(layout.history_hotkey.top, 206);
+    assert_eq!(layout.toggle_main_hotkey.top, 254);
     assert_eq!(layout.close_pins_hotkey.top, 302);
     for control in [
         HotkeyControl::Hotkey,
@@ -167,33 +164,23 @@ fn hotkey_layout_hit_tests_every_control() {
         HotkeyControl::ClosePinsHotkey,
     ] {
         let rect = layout.rect(control);
-        assert_eq!(rect.left, 244);
-        assert_eq!(rect.right, 376);
+        assert_eq!(rect.left, 238);
+        assert_eq!(rect.right, 370);
     }
-    assert_eq!(layout.save.left, 290);
-    assert_eq!(layout.save.right, 386);
-    assert_eq!(layout.save.top, MAIN_CLIENT_HEIGHT_DIP - 40);
-    assert_eq!(layout.save.bottom, MAIN_CLIENT_HEIGHT_DIP - 10);
-    assert_eq!(layout.cancel.left, 212);
-    assert_eq!(layout.cancel.right, 284);
-    assert!(layout.status_card.is_empty());
-    // The reference card moved into its own dialog; the footer now carries
-    // the dialog entry button on the left (ADR-0045).
-    assert_eq!(layout.shortcuts.left, 14);
-    assert_eq!(layout.shortcuts.right, 110);
-    assert_eq!(layout.shortcuts.top, MAIN_CLIENT_HEIGHT_DIP - 40);
-    let with_status = hotkey_layout(
-        MAIN_CLIENT_WIDTH_DIP as u32,
-        MAIN_CLIENT_HEIGHT_DIP as u32,
-        96,
-        true,
-    );
-    assert_eq!(with_status.status_card.top, 350);
-    assert_eq!(with_status.status_card.bottom, 394);
+    // Footer (ADR-0048): native shortcut-reference entry on the left and
+    // restore-defaults on the right; no cancel/save buttons or status strip.
+    assert_eq!(layout.shortcuts.left, 16);
+    assert_eq!(layout.shortcuts.right, 112);
+    assert_eq!(layout.shortcuts.top, MAIN_CLIENT_HEIGHT_DIP - 46);
+    assert_eq!(layout.shortcuts.bottom, MAIN_CLIENT_HEIGHT_DIP - 10);
+    assert_eq!(layout.restore_defaults.left, 288);
+    assert_eq!(layout.restore_defaults.right, 384);
+    assert_eq!(layout.restore_defaults.top, MAIN_CLIENT_HEIGHT_DIP - 46);
+    assert_eq!(layout.restore_defaults.bottom, MAIN_CLIENT_HEIGHT_DIP - 10);
     assert!(layout.hotkey.left > layout.row_card(0).left);
     assert!(layout.hotkey.right < layout.row_card(0).right);
     assert!(layout.shortcuts.top > layout.row_card(4).bottom);
-    assert!(with_status.status_card.top > with_status.row_card(4).bottom);
+    assert!(layout.restore_defaults.top > layout.row_card(4).bottom);
     for control in HotkeyControl::TAB_ORDER {
         let rect = layout.rect(control);
         assert!(rect.width() > 0 && rect.height() > 0);
@@ -201,14 +188,13 @@ fn hotkey_layout_hit_tests_every_control() {
         assert_eq!(layout.hit_test(center), Some(control));
     }
     assert_eq!(layout.hit_test(PointI::new(4, 4)), None);
-    assert!(layout.cancel.right < layout.save.left);
-    let scaled = hotkey_layout(780, 450, 144, false);
+    let scaled = hotkey_layout(780, 450, 144);
     assert_eq!(scaled.hotkey.width(), 198);
     assert_eq!(scaled.hotkey.height(), 48);
-    assert_eq!(scaled.row_card(0).left, 21);
-    assert_eq!(scaled.row_card(0).right, 759);
-    assert_eq!(scaled.pin_hotkey.top, scaled.hotkey.top + 87);
-    assert_eq!(scaled.history_hotkey.top, scaled.pin_hotkey.top + 87);
+    assert_eq!(scaled.row_card(0).left, 24);
+    assert_eq!(scaled.row_card(0).right, 756);
+    assert_eq!(scaled.pin_hotkey.top, scaled.hotkey.top + 72);
+    assert_eq!(scaled.history_hotkey.top, scaled.pin_hotkey.top + 72);
     let center = PointI::new(
         scaled.hotkey.left + scaled.hotkey.width() / 2,
         scaled.hotkey.top + scaled.hotkey.height() / 2,
@@ -223,60 +209,74 @@ fn settings_layout_hit_tests_every_control() {
         SETTINGS_CLIENT_HEIGHT_DIP as u32,
         96,
     );
-    assert_eq!(layout.autostart.left, 14);
-    assert_eq!(layout.autostart.right, MAIN_CLIENT_WIDTH_DIP - 14);
-    assert_eq!(layout.autostart.top, 60);
-    assert_eq!(layout.autostart.bottom, 102);
-    assert_eq!(layout.hide_ui.top, 107);
-    assert_eq!(layout.hide_ui.bottom, 149);
-    assert_eq!(layout.disable_notifications.top, 154);
-    assert_eq!(layout.disable_notifications.bottom, 196);
-    assert_eq!(layout.exit_action.top, 201);
-    assert_eq!(layout.exit_action.bottom, 243);
-    assert_eq!(layout.loupe_zoom.top, 248);
-    assert_eq!(layout.loupe_zoom.bottom, 290);
-    assert_eq!(layout.update.top, 295);
-    assert_eq!(layout.update.bottom, 337);
-    assert_eq!(layout.auto_update.top, 342);
-    assert_eq!(layout.auto_update.bottom, 384);
+    assert_eq!(layout.autostart.left, 16);
+    assert_eq!(layout.autostart.right, MAIN_CLIENT_WIDTH_DIP - 16);
+    assert_eq!(layout.autostart.top, 102);
+    assert_eq!(layout.autostart.bottom, 150);
+    // Startup group.
+    assert_eq!(layout.auto_update.top, 150);
+    assert_eq!(layout.auto_update.bottom, 198);
+    // Screenshot group.
+    assert_eq!(layout.hide_ui.top, 206);
+    assert_eq!(layout.hide_ui.bottom, 254);
+    assert_eq!(layout.loupe_zoom.top, 254);
+    assert_eq!(layout.loupe_zoom.bottom, 302);
+    // Window/notifications group.
+    assert_eq!(layout.disable_notifications.top, 310);
+    assert_eq!(layout.disable_notifications.bottom, 358);
+    assert_eq!(layout.exit_action.top, 358);
+    assert_eq!(layout.exit_action.bottom, 406);
+    // Update group.
+    assert_eq!(layout.update.top, 414);
+    assert_eq!(layout.update.bottom, 462);
     for row in [
         layout.autostart,
+        layout.auto_update,
         layout.hide_ui,
+        layout.loupe_zoom,
         layout.disable_notifications,
         layout.exit_action,
-        layout.loupe_zoom,
         layout.update,
-        layout.auto_update,
     ] {
-        assert_eq!(row.height(), 42);
+        assert_eq!(row.height(), 48);
+    }
+    // Four category section cards; rows stack without gaps inside a card.
+    assert_eq!(layout.groups[0].top, 102);
+    assert_eq!(layout.groups[0].bottom, 198);
+    assert_eq!(layout.groups[1].top, 206);
+    assert_eq!(layout.groups[1].bottom, 302);
+    assert_eq!(layout.groups[2].top, 310);
+    assert_eq!(layout.groups[2].bottom, 406);
+    assert_eq!(layout.groups[3].top, 414);
+    assert_eq!(layout.groups[3].bottom, 462);
+    for group in layout.groups {
+        assert_eq!(group.left, 16);
+        assert_eq!(group.right, MAIN_CLIENT_WIDTH_DIP - 16);
     }
     // Two side-by-side exit-button choices, right-aligned inside the row.
-    assert_eq!(layout.exit_program.left, 172);
-    assert_eq!(layout.exit_program.right, 256);
-    assert_eq!(layout.exit_tray.left, 260);
-    assert_eq!(layout.exit_tray.right, 372);
+    assert_eq!(layout.exit_program.left, 170);
+    assert_eq!(layout.exit_program.right, 254);
+    assert_eq!(layout.exit_tray.left, 258);
+    assert_eq!(layout.exit_tray.right, 370);
     assert_eq!(layout.exit_program.height(), 30);
-    assert_eq!(layout.exit_program.top, 207);
-    assert_eq!(layout.exit_tray.top, 207);
+    assert_eq!(layout.exit_program.top, 367);
+    assert_eq!(layout.exit_tray.top, 367);
     assert_eq!(layout.exit_tray.right, layout.exit_action.right - 14);
-    assert_eq!(layout.loupe_zoom_decrease.left, 270);
-    assert_eq!(layout.loupe_zoom_decrease.right, 298);
-    assert_eq!(layout.loupe_zoom_decrease.height(), 26);
-    assert_eq!(layout.loupe_zoom_value.left, 301);
-    assert_eq!(layout.loupe_zoom_value.right, 341);
-    assert_eq!(layout.loupe_zoom_increase.left, 344);
-    assert_eq!(layout.loupe_zoom_increase.right, 372);
-    assert_eq!(layout.loupe_zoom_value.top, 256);
+    assert_eq!(layout.loupe_zoom_decrease.left, 268);
+    assert_eq!(layout.loupe_zoom_decrease.right, 296);
+    assert_eq!(layout.loupe_zoom_decrease.height(), 28);
+    assert_eq!(layout.loupe_zoom_value.left, 299);
+    assert_eq!(layout.loupe_zoom_value.right, 339);
+    assert_eq!(layout.loupe_zoom_increase.left, 342);
+    assert_eq!(layout.loupe_zoom_increase.right, 370);
+    assert_eq!(layout.loupe_zoom_value.top, 264);
     assert!(layout.loupe_zoom_increase.right < layout.loupe_zoom.right);
-    // Status strip and bottom-anchored footer share the row gap; nothing overlaps.
-    assert_eq!(layout.status_card.top, 389);
-    assert_eq!(layout.status_card.bottom, 433);
-    assert!(layout.save.top > layout.status_card.bottom);
-    assert_eq!(layout.save.top, MAIN_CLIENT_HEIGHT_DIP - 40);
-    assert_eq!(layout.save.bottom, MAIN_CLIENT_HEIGHT_DIP - 10);
-    assert_eq!(layout.save.left, 290);
-    assert_eq!(layout.save.right, 386);
-    assert_eq!(layout.cancel.left, 212);
+    // Settings apply immediately and the footer is gone (ADR-0048): the last
+    // group ends at 462 DIP with an 18 DIP bottom margin inside the 480 DIP
+    // shared window height.
+    assert_eq!(MAIN_CLIENT_HEIGHT_DIP, 480);
+    assert_eq!(layout.groups[3].bottom, 462);
+    assert_eq!(MAIN_CLIENT_HEIGHT_DIP - layout.groups[3].bottom, 18);
     for control in SettingsControl::TAB_ORDER {
         let rect = layout.rect(control);
         assert!(rect.width() > 0 && rect.height() > 0);
@@ -284,12 +284,12 @@ fn settings_layout_hit_tests_every_control() {
         assert_eq!(layout.hit_test(center), Some(control));
     }
     assert_eq!(layout.hit_test(PointI::new(4, 4)), None);
-    assert!(layout.cancel.right < layout.save.left);
+    assert_eq!(layout.hit_test(PointI::new(300, 470)), None);
     assert!(layout.autostart.bottom < layout.hide_ui.top);
     let scaled = settings_layout(780, 450, 144);
-    assert_eq!(scaled.autostart.left, 21);
-    assert_eq!(scaled.autostart.right, 780 - 21);
-    assert_eq!(scaled.autostart.height(), 63);
+    assert_eq!(scaled.autostart.left, 24);
+    assert_eq!(scaled.autostart.right, 780 - 24);
+    assert_eq!(scaled.autostart.height(), 72);
 }
 
 #[test]
@@ -297,7 +297,10 @@ fn control_tab_orders_cycle_both_ways() {
     assert_eq!(WindowAction::HideToTray.next(false), WindowAction::Exit);
     assert_eq!(WindowAction::HideToTray.next(true), WindowAction::Exit);
     assert_eq!(HotkeyControl::Hotkey.next(false), HotkeyControl::PinHotkey);
-    assert_eq!(HotkeyControl::Hotkey.next(true), HotkeyControl::Save);
+    assert_eq!(
+        HotkeyControl::Hotkey.next(true),
+        HotkeyControl::RestoreDefaults
+    );
     assert_eq!(
         HotkeyControl::PinHotkey.next(false),
         HotkeyControl::HistoryHotkey
@@ -316,14 +319,24 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         HotkeyControl::ShowShortcuts.next(false),
-        HotkeyControl::Cancel
+        HotkeyControl::RestoreDefaults
     );
-    assert_eq!(HotkeyControl::Save.next(false), HotkeyControl::Hotkey);
+    assert_eq!(
+        HotkeyControl::RestoreDefaults.next(false),
+        HotkeyControl::Hotkey
+    );
     assert_eq!(
         SettingsControl::Autostart.next(false),
+        SettingsControl::AutoUpdate
+    );
+    assert_eq!(
+        SettingsControl::AutoUpdate.next(false),
         SettingsControl::HideUi
     );
-    assert_eq!(SettingsControl::Autostart.next(true), SettingsControl::Save);
+    assert_eq!(
+        SettingsControl::Autostart.next(true),
+        SettingsControl::Update
+    );
     assert_eq!(
         SettingsControl::DisableNotifications.next(false),
         SettingsControl::ExitProgram
@@ -334,10 +347,10 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         SettingsControl::ExitToTray.next(false),
-        SettingsControl::LoupeZoomDecrease
+        SettingsControl::Update
     );
     assert_eq!(
-        SettingsControl::Save.next(false),
+        SettingsControl::Update.next(false),
         SettingsControl::Autostart
     );
 
@@ -391,7 +404,7 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         MainControl::last_for_tab(MainTab::Hotkey),
-        MainControl::Hotkey(HotkeyControl::Save)
+        MainControl::Hotkey(HotkeyControl::RestoreDefaults)
     );
     assert_eq!(
         MainControl::first_for_tab(MainTab::Settings),
@@ -399,7 +412,7 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         MainControl::last_for_tab(MainTab::Settings),
-        MainControl::Setting(SettingsControl::Save)
+        MainControl::Setting(SettingsControl::Update)
     );
     assert_eq!(
         MainControl::Tab(MainTab::Settings).next_in_tab(MainTab::Hotkey, true),
@@ -444,14 +457,13 @@ fn sample_header(active_tab: MainTab) -> HeaderSurface {
     }
 }
 
-fn sample_main_surface<'a>() -> MainWindowSurface<'a> {
+fn sample_main_surface() -> MainWindowSurface {
     MainWindowSurface {
         width: MAIN_CLIENT_WIDTH_DIP as u32,
         height: MAIN_CLIENT_HEIGHT_DIP as u32,
         dpi: 96,
         theme: Theme::Light,
         header: sample_header(MainTab::Home),
-        status: "设置已保存。",
         hovered: Some(MainAction::StartCapture),
         pressed: None,
         focused: Some(MainAction::StartCapture),
@@ -476,61 +488,14 @@ fn assert_accent_at(bitmap: &Bitmap, rect: RectI) {
     );
 }
 
-/// The active tab is marked by a 2 DIP underline (spec 2.0): probe a pixel
-/// inside it, clear of the rounded hover area and the label.
-fn assert_active_tab_underline(bitmap: &Bitmap, tab: RectI, underline: COLORREF) {
-    let x = (tab.left + 14) as usize;
-    let y = (tab.bottom - 1) as usize;
-    let index = (y * bitmap.width() as usize + x) * 4;
-    let expected = (
-        u32::from((underline.0 & 0xFF) as u8),
-        u32::from(((underline.0 >> 8) & 0xFF) as u8),
-        u32::from(((underline.0 >> 16) & 0xFF) as u8),
+/// The active tab is marked by the filled accent pill inside its segment
+/// (ADR-0047): probe a pixel clear of the centred label.
+fn assert_active_tab_pill(bitmap: &Bitmap, tab: RectI) {
+    assert_accent_pixel(
+        bitmap,
+        (tab.left + 10) as usize,
+        (tab.top + tab.height() / 2) as usize,
     );
-    let actual = (
-        u32::from(bitmap.data()[index + 2]),
-        u32::from(bitmap.data()[index + 1]),
-        u32::from(bitmap.data()[index]),
-    );
-    assert_eq!(actual, expected, "expected active-tab underline");
-}
-
-#[test]
-fn shortcut_wheel_scrolls_by_two_rows_and_clamps() {
-    let max = 24;
-    assert_eq!(scroll_shortcut_rows(0, -120, max), 2);
-    assert_eq!(scroll_shortcut_rows(0, -240, max), 4);
-    assert_eq!(scroll_shortcut_rows(4, 120, max), 2);
-    assert_eq!(scroll_shortcut_rows(0, 120, max), 0);
-    assert_eq!(scroll_shortcut_rows(23, -120, max), 24);
-    assert_eq!(scroll_shortcut_rows(24, -240, max), 24);
-    assert_eq!(scroll_shortcut_rows(10, 60, max), 10);
-    assert_eq!(scroll_shortcut_rows(30, 0, max), 24);
-    assert_eq!(scroll_shortcut_rows(2, -120, 1), 1);
-    assert_eq!(scroll_shortcut_rows(2, 120, 0), 0);
-}
-
-#[test]
-fn shortcuts_dialog_layout_scrolls_and_hits_close() {
-    let layout = shortcuts_layout(
-        SHORTCUTS_CLIENT_WIDTH_DIP as u32,
-        SHORTCUTS_CLIENT_HEIGHT_DIP as u32,
-        96,
-    );
-    assert_eq!(layout.close.left, 360);
-    assert_eq!(layout.close.right, 386);
-    assert_eq!(layout.close.top, 11);
-    assert!(layout.hit_test(PointI::new(370, 24)));
-    assert!(!layout.hit_test(PointI::new(20, 24)));
-    assert!(layout.visible_rows() > 0);
-    assert_eq!(
-        layout.max_scroll(),
-        crate::shortcuts::fixed_shortcut_row_count().saturating_sub(layout.visible_rows())
-    );
-    let scaled = shortcuts_layout(600, 720, 144);
-    // DPI rounding may change the exact row count; the list must stay usable.
-    assert!(scaled.visible_rows() > 0);
-    assert_eq!(scaled.close.width(), 39);
 }
 
 #[test]
@@ -544,14 +509,13 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
     assert_eq!(top_left[3], 255);
     assert!(top_left[2] > 230 && top_left[1] > 230 && top_left[0] > 230);
     let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-    assert_active_tab_underline(&main, tabs.home, rgb(0x1F, 0x23, 0x28));
+    assert_active_tab_pill(&main, tabs.home);
     assert_accent_at(
         &main,
         main_layout(
             MAIN_CLIENT_WIDTH_DIP as u32,
             MAIN_CLIENT_HEIGHT_DIP as u32,
             96,
-            true,
         )
         .start,
     );
@@ -565,27 +529,25 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         hotkey_caption: "正在录制",
         hotkey_value: "请按下快捷键…",
         hotkey_recording: true,
-        hotkey_modified: false,
-        pin_caption: "当前热键",
-        pin_value: "Alt+P",
+        hotkey_conflict: false,
+        pin_caption: "快捷键冲突",
+        pin_value: "Alt+H",
         pin_recording: false,
-        pin_modified: true,
+        pin_conflict: true,
         history_caption: "当前热键",
         history_value: "Alt+H",
         history_recording: false,
-        history_modified: false,
+        history_conflict: false,
         toggle_main_caption: "当前热键",
         toggle_main_value: "Alt+W",
         toggle_main_recording: false,
-        toggle_main_modified: false,
+        toggle_main_conflict: false,
         close_pins_caption: "当前热键",
         close_pins_value: "Alt+X",
         close_pins_recording: false,
-        close_pins_modified: false,
-        status: "请按下新的快捷键；按 Esc 取消录制。",
-        status_tone: SettingsStatusTone::Info,
-        hovered: Some(HotkeyControl::Hotkey),
-        pressed: Some(HotkeyControl::Hotkey),
+        close_pins_conflict: false,
+        hovered: Some(HotkeyControl::RestoreDefaults),
+        pressed: None,
         focused: Some(HotkeyControl::Hotkey),
     };
     let hotkey = render_hotkey_window(&hotkey_surface).expect("render hotkey");
@@ -594,55 +556,22 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
     );
     assert_eq!(hotkey.data()[3], 255);
-    assert_active_tab_underline(&hotkey, tabs.hotkey, rgb(0x1F, 0x23, 0x28));
-    assert_accent_at(
-        &hotkey,
-        hotkey_layout(
-            MAIN_CLIENT_WIDTH_DIP as u32,
-            MAIN_CLIENT_HEIGHT_DIP as u32,
-            96,
-            true,
-        )
-        .save,
-    );
-
-    // The shortcut reference is a standalone dialog now (ADR-0045): rendering
-    // the hotkey page no longer depends on any list scroll state.
-    let dialog_surface = ShortcutsWindowSurface {
-        width: SHORTCUTS_CLIENT_WIDTH_DIP as u32,
-        height: SHORTCUTS_CLIENT_HEIGHT_DIP as u32,
-        dpi: 96,
-        theme: Theme::Light,
-        scroll: 0,
-        close_hovered: false,
-        close_pressed: false,
-        close_focused: false,
-    };
-    let dialog = render_shortcuts_window(&dialog_surface).expect("render shortcut dialog");
-    assert_eq!(
-        (dialog.width(), dialog.height()),
-        (
-            SHORTCUTS_CLIENT_WIDTH_DIP as u32,
-            SHORTCUTS_CLIENT_HEIGHT_DIP as u32
-        )
-    );
-    assert_eq!(dialog.data()[3], 255);
-    let mut scrolled_dialog = dialog_surface;
-    scrolled_dialog.scroll = 1;
-    let scrolled = render_shortcuts_window(&scrolled_dialog).expect("render scrolled dialog");
-    assert_ne!(dialog.data(), scrolled.data());
-    let max_scroll = shortcuts_layout(
-        SHORTCUTS_CLIENT_WIDTH_DIP as u32,
-        SHORTCUTS_CLIENT_HEIGHT_DIP as u32,
+    assert_active_tab_pill(&hotkey, tabs.hotkey);
+    // The footer now only carries secondary buttons (shortcut reference and
+    // restore defaults), so its pixels must differ from the page background.
+    let hotkey_geometry = hotkey_layout(
+        MAIN_CLIENT_WIDTH_DIP as u32,
+        MAIN_CLIENT_HEIGHT_DIP as u32,
         96,
-    )
-    .max_scroll();
-    scrolled_dialog.scroll = max_scroll;
-    let clamped = render_shortcuts_window(&scrolled_dialog).expect("render clamped dialog");
-    scrolled_dialog.scroll = usize::MAX;
-    let overflowed = render_shortcuts_window(&scrolled_dialog).expect("render clamped dialog");
-    assert_eq!(clamped.data(), overflowed.data());
-    assert_ne!(scrolled.data(), clamped.data());
+    );
+    let restore_pixel = hotkey_geometry.restore_defaults.left as usize + 12;
+    let restore_y = hotkey_geometry.restore_defaults.top as usize + 18;
+    let restore_index = (restore_y * hotkey.width() as usize + restore_pixel) * 4;
+    let page_index = (restore_y * hotkey.width() as usize + 8) * 4;
+    assert_ne!(
+        hotkey.data()[restore_index..restore_index + 3],
+        hotkey.data()[page_index..page_index + 3]
+    );
 
     let settings_surface = SettingsWindowSurface {
         width: SETTINGS_CLIENT_WIDTH_DIP as u32,
@@ -660,9 +589,7 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         auto_update: false,
         update_title: "当前版本 0.1.0",
         update_label: "检查更新",
-        status: "无法注册截图热键：冲突。请重新输入，或按 Esc 取消。",
-        status_tone: SettingsStatusTone::Warning,
-        hovered: Some(SettingsControl::Save),
+        hovered: Some(SettingsControl::Update),
         pressed: Some(SettingsControl::HideUi),
         focused: Some(SettingsControl::Autostart),
     };
@@ -672,15 +599,19 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
     );
     assert_eq!(settings.data()[3], 255);
-    assert_active_tab_underline(&settings, tabs.settings, rgb(0x1F, 0x23, 0x28));
+    assert_active_tab_pill(&settings, tabs.settings);
     let settings_geometry = settings_layout(
         MAIN_CLIENT_WIDTH_DIP as u32,
         MAIN_CLIENT_HEIGHT_DIP as u32,
         96,
     );
-    assert_accent_at(&settings, settings_geometry.save);
     // Default exit-button choice (exit the program) is the filled option.
     assert_accent_at(&settings, settings_geometry.exit_program);
+    // With the footer removed (ADR-0048), the bottom margin shows the page
+    // background rather than any button or status card.
+    let bottom_pixel = &settings.data()[(470 * settings.width() as usize + 200) * 4..][..3];
+    let margin_pixel = &settings.data()[(470 * settings.width() as usize + 8) * 4..][..3];
+    assert_eq!(bottom_pixel, margin_pixel);
 
     let mut tray_surface = settings_surface;
     tray_surface.exit_hides_to_tray = true;
@@ -689,7 +620,7 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
     assert_accent_at(&tray_settings, settings_geometry.exit_tray);
     assert_eq!(
         settings_geometry.exit_action.width(),
-        MAIN_CLIENT_WIDTH_DIP - 28
+        MAIN_CLIENT_WIDTH_DIP - 32
     );
 }
 
@@ -706,14 +637,13 @@ fn dark_theme_uses_dark_surfaces_and_keeps_accent() {
     assert_eq!(top_left[3], 255);
     assert!(top_left[0] < 60 && top_left[1] < 60 && top_left[2] < 60);
     let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-    assert_active_tab_underline(&dark, tabs.home, rgb(0xED, 0xEE, 0xF0));
+    assert_active_tab_pill(&dark, tabs.home);
     assert_accent_at(
         &dark,
         main_layout(
             MAIN_CLIENT_WIDTH_DIP as u32,
             MAIN_CLIENT_HEIGHT_DIP as u32,
             96,
-            true,
         )
         .start,
     );

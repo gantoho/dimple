@@ -3,7 +3,6 @@
 use std::sync::mpsc;
 use std::sync::mpsc::TryRecvError;
 
-use dimple_win::app_ui::SettingsStatusTone;
 use dimple_win::update;
 use dimple_win::update::ReleaseInfo;
 
@@ -48,7 +47,7 @@ impl App {
         }
         if self.prepared_update.is_some() {
             if self.phase != Phase::Idle {
-                self.set_settings_status("请先结束当前截图，再安装已下载的更新。");
+                self.queue_alert("Dimple 更新", "请先结束当前截图，再安装已下载的更新。");
                 return;
             }
             if let Some(prepared) = self.prepared_update.take() {
@@ -70,6 +69,7 @@ impl App {
             return;
         }
         self.update_busy = true;
+        self.update_check_quiet = quiet;
         let (sender, receiver) = mpsc::channel();
         self.pending_update = Some(receiver);
         let current = update::current_version().to_owned();
@@ -99,10 +99,9 @@ impl App {
             return;
         };
         self.update_busy = true;
+        self.update_check_quiet = false;
         if let Some(settings) = self.settings.as_mut() {
             settings.update_label = "下载中…".to_owned();
-            settings.status = "正在下载新版本…".to_owned();
-            settings.status_tone = SettingsStatusTone::Info;
         }
         self.invalidate_main();
         let (sender, receiver) = mpsc::channel();
@@ -142,13 +141,16 @@ impl App {
                 self.update_busy = false;
                 self.pending_update = None;
                 self.pending_update_job = None;
-                if self.settings.is_some() {
-                    self.set_settings_status("更新任务提前终止，请重试。");
+                let quiet = std::mem::take(&mut self.update_check_quiet);
+                if !quiet {
+                    self.queue_alert("Dimple 更新", "更新任务提前终止，请重试。");
                 }
                 self.invalidate_main();
                 return;
             }
         };
+        let quiet = self.update_check_quiet;
+        self.update_check_quiet = false;
         self.pending_update_job = None;
         self.update_busy = false;
         match outcome {
@@ -164,28 +166,28 @@ impl App {
                     // Already installed through self-update; never offer the
                     // same tag again even if embedded versions lag behind.
                     self.update_available = None;
-                    if self.settings.is_some() {
-                        self.set_settings_status("已是最新版本。");
+                    if !quiet {
+                        self.queue_info("Dimple 更新", "已是最新版本。");
                     }
                 }
                 Ok(Some(release)) => {
                     let message =
                         format!("发现新版本 v{}；点击“下载并更新”升级。", release.version);
                     self.update_available = Some(release);
-                    if self.settings.is_some() {
-                        self.set_settings_status(&message);
+                    if !quiet {
+                        self.queue_info("Dimple 更新", &message);
                     }
                 }
                 Ok(None) => {
                     self.update_available = None;
-                    if self.settings.is_some() {
-                        self.set_settings_status("已是最新版本。");
+                    if !quiet {
+                        self.queue_info("Dimple 更新", "已是最新版本。");
                     }
                 }
                 Err(error) => {
                     log::warn!("update check failed: {error}");
-                    if self.settings.is_some() {
-                        self.set_settings_status(&format!("检查更新失败：{error}。"));
+                    if !quiet {
+                        self.queue_alert("Dimple 更新", &format!("检查更新失败：{error}。"));
                     }
                 }
             },
@@ -205,18 +207,17 @@ impl App {
                     } else {
                         let version = prepared.version.clone();
                         self.prepared_update = Some(prepared);
-                        if self.settings.is_some() {
-                            self.set_settings_status(&format!(
+                        self.queue_info(
+                            "Dimple 更新",
+                            &format!(
                                 "新版本 v{version} 已下载；结束当前截图后点击“重启并安装”完成更新。"
-                            ));
-                        }
+                            ),
+                        );
                     }
                 }
                 Err(error) => {
                     log::warn!("update download failed: {error}");
-                    if self.settings.is_some() {
-                        self.set_settings_status(&format!("下载更新失败：{error}。"));
-                    }
+                    self.queue_alert("Dimple 更新", &format!("下载更新失败：{error}。"));
                 }
             },
         }
@@ -233,14 +234,14 @@ impl App {
     pub(in crate::app) fn install_prepared_update(&mut self, prepared: PreparedUpdate) {
         if self.phase != Phase::Idle {
             self.prepared_update = Some(prepared);
-            self.set_settings_status("请先结束当前截图，再安装已下载的更新。");
+            self.queue_alert("Dimple 更新", "请先结束当前截图，再安装已下载的更新。");
             return;
         }
         let exe = match update::current_exe_path() {
             Ok(exe) => exe,
             Err(error) => {
                 self.prepared_update = Some(prepared);
-                self.set_settings_status(&format!("更新失败：{error}。"));
+                self.queue_alert("Dimple 更新", &format!("更新失败：{error}。"));
                 return;
             }
         };
@@ -249,7 +250,10 @@ impl App {
         with_pending.pending_update = Some(prepared.version.clone());
         if let Err(error) = with_pending.save(&self.context.paths.settings_file) {
             self.prepared_update = Some(prepared);
-            self.set_settings_status(&format!("更新失败：无法保存更新状态：{error}。"));
+            self.queue_alert(
+                "Dimple 更新",
+                &format!("更新失败：无法保存更新状态：{error}。"),
+            );
             return;
         }
         self.context.config = with_pending;
@@ -267,11 +271,8 @@ impl App {
             }
             self.context.config = rollback;
             self.prepared_update = Some(prepared);
-            self.set_settings_status(&format!("更新失败：{error}。"));
+            self.queue_alert("Dimple 更新", &format!("更新失败：{error}。"));
             return;
-        }
-        if self.settings.is_some() {
-            self.set_settings_status("更新已就绪，正在重启…");
         }
         self.invalidate_main();
         self.request_exit();

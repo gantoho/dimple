@@ -1,25 +1,21 @@
-//! Main-window header: underline tabs and the two window actions.
+//! Main-window header: phone-style large page title, segmented page switcher
+//! and the two window actions (ADR-0047).
 //!
-//! The header is a single row shared by the home, hotkey and settings pages
-//! (ADR-0044, ADR-0045); page content lives in the parent module. The brand
-//! mark and the shortcut reference moved out of the main window (ADR-0045).
+//! The header is shared by the home, hotkey and settings pages; page content
+//! lives in the parent module.
 
 use super::*;
 
-/// Header: top inset + tab row + bottom inset, then a hairline divider.
-const HEADER_TOP_DIP: i32 = 8;
-const TAB_ROW_HEIGHT_DIP: i32 = 34;
-const HEADER_BOTTOM_GAP_DIP: i32 = 6;
-pub(super) const HEADER_HEIGHT_DIP: i32 =
-    HEADER_TOP_DIP + TAB_ROW_HEIGHT_DIP + HEADER_BOTTOM_GAP_DIP;
-/// Tab hit-area widths in page order (home, hotkey, settings).
-const TAB_WIDTHS_DIP: [i32; 3] = [58, 92, 58];
-const TAB_GAP_DIP: i32 = 6;
-const TAB_PADDING_DIP: i32 = 12;
-const TAB_UNDERLINE_DIP: i32 = 2;
-/// Icon window-action buttons, vertically centred on the tab row.
+/// Header: title row + segmented tab track + bottom gap (no divider).
+const TITLE_TOP_DIP: i32 = 14;
+const TITLE_ROW_HEIGHT_DIP: i32 = 36;
+const TAB_ROW_TOP_DIP: i32 = 56;
+const TAB_ROW_HEIGHT_DIP: i32 = 36;
+const TAB_TRACK_INSET_DIP: i32 = 3;
+pub(super) const HEADER_HEIGHT_DIP: i32 = 102;
+/// Icon window-action buttons, vertically centred on the title row.
 const ACTION_ICON_DIP: i32 = 26;
-const ACTION_GAP_DIP: i32 = 4;
+const ACTION_GAP_DIP: i32 = 6;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TabBarLayout {
@@ -115,24 +111,15 @@ fn header_rects(width: u32, dpi: u32) -> HeaderRects {
     let content_left = margin;
     let content_right = (width_i - margin).max(content_left);
 
-    // Tab row: left-aligned text tabs with fixed widths per page (ADR-0044).
-    let tab_top = dip_px(HEADER_TOP_DIP, dpi);
-    let tab_height = dip_px(TAB_ROW_HEIGHT_DIP, dpi);
-    let tab_gap = dip_px(TAB_GAP_DIP, dpi);
-    let mut left = content_left;
-    let mut tab_rects = [RectI::new(content_left, tab_top, content_left, tab_top); 3];
-    for (index, width_dip) in TAB_WIDTHS_DIP.into_iter().enumerate() {
-        let tab_width = dip_px(width_dip, dpi);
-        tab_rects[index] = RectI::new(left, tab_top, left + tab_width, tab_top + tab_height);
-        left += tab_width + tab_gap;
-    }
-    let [home, hotkey, settings] = tab_rects;
-    let bar = RectI::new(
-        content_left,
-        tab_top,
-        tab_rects[2].right.max(content_left),
-        tab_top + tab_height,
-    );
+    // Segmented tab track: three equal segments spanning the content width.
+    let tab_top = dip_px(TAB_ROW_TOP_DIP, dpi);
+    let tab_bottom = tab_top + dip_px(TAB_ROW_HEIGHT_DIP, dpi);
+    let track_width = (content_right - content_left).max(0);
+    let boundary = |index: i32| content_left + track_width * index / 3;
+    let home = RectI::new(boundary(0), tab_top, boundary(1), tab_bottom);
+    let hotkey = RectI::new(boundary(1), tab_top, boundary(2), tab_bottom);
+    let settings = RectI::new(boundary(2), tab_top, content_right, tab_bottom);
+    let bar = RectI::new(content_left, tab_top, content_right, tab_bottom);
     let tabs = TabBarLayout {
         bar,
         home,
@@ -140,9 +127,11 @@ fn header_rects(width: u32, dpi: u32) -> HeaderRects {
         settings,
     };
 
-    // The two icon actions hug the right edge, centred on the tab row.
+    // The two icon actions hug the right edge, centred on the title row.
+    let title_top = dip_px(TITLE_TOP_DIP, dpi);
+    let title_height = dip_px(TITLE_ROW_HEIGHT_DIP, dpi);
     let action_size = dip_px(ACTION_ICON_DIP, dpi);
-    let action_top = tab_top + (tab_height - action_size).max(0) / 2;
+    let action_top = title_top + (title_height - action_size).max(0) / 2;
     let action_gap = dip_px(ACTION_GAP_DIP, dpi);
     let exit_left = (content_right - action_size).max(content_left);
     let exit = RectI::new(
@@ -189,7 +178,7 @@ fn draw_header_action_button(
     let top = ss(rect.top);
     let right = ss(rect.right);
     let bottom = ss(rect.bottom);
-    let radius = 8.0 * unit;
+    let radius = (bottom - top) as f32 * 0.5;
     if focused {
         draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
     }
@@ -213,8 +202,8 @@ fn draw_header_action_button(
     if let Some(background) = background {
         fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
     }
-    // Compact icon instead of a text label (spec 2.0): a down-chevron into a
-    // tray for "hide to tray", a cross for "exit", drawn on the 24-DIP grid.
+    // Compact icon instead of a text label: a down-chevron into a tray for
+    // "hide to tray", a cross for "exit", drawn on the 24-DIP grid.
     let painter = make_icon(
         dc,
         (left + right) as f32 / 2.0,
@@ -265,87 +254,74 @@ fn draw_tab_bar(
     header: &HeaderSurface,
 ) -> Result<(), WinError> {
     let tabs = tab_bar_layout(width, dpi);
-    let dip = px_per_dip(unit);
-    let pad = (TAB_PADDING_DIP as f32 * dip).round() as i32;
-    let underline = (TAB_UNDERLINE_DIP as f32 * dip).round().max(1.0) as i32;
+    if tabs.bar.is_empty() {
+        return Ok(());
+    }
+    let bar_left = ss(tabs.bar.left);
+    let bar_top = ss(tabs.bar.top);
+    let bar_right = ss(tabs.bar.right);
+    let bar_bottom = ss(tabs.bar.bottom);
+    fill_round_rect_ss(
+        dc,
+        bar_left,
+        bar_top,
+        bar_right,
+        bar_bottom,
+        (bar_bottom - bar_top) as f32 * 0.5,
+        col!(tab_track_bg),
+    )?;
+    let inset = ss(dip_px(TAB_TRACK_INSET_DIP, dpi));
     for (index, tab) in MainTab::ALL.into_iter().enumerate() {
         let rect = tabs.rect(tab);
         if rect.is_empty() {
             continue;
         }
-        let left = ss(rect.left);
-        let top = ss(rect.top);
-        let right = ss(rect.right);
-        let bottom = ss(rect.bottom);
-        let radius = 8.0 * unit;
+        let left = ss(rect.left) + inset;
+        let top = ss(rect.top) + inset;
+        let right = (ss(rect.right) - inset).max(left);
+        let bottom = (ss(rect.bottom) - inset).max(top);
+        let radius = (bottom - top) as f32 * 0.5;
         let active = tab == header.active_tab;
         let hovered = header.hovered_tab == Some(tab);
         let pressed = header.pressed_tab == Some(tab) && hovered;
-        if hovered || pressed {
-            fill_round_rect_ss(
-                dc,
-                left,
-                top,
-                right,
-                bottom,
-                radius,
-                if pressed {
-                    col!(row_pressed_bg)
-                } else {
-                    col!(row_hover_bg)
-                },
-            )?;
-        }
         if header.focused_tab == Some(tab) {
             draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
         }
-        let count = header.tab_counts.get(index).copied().flatten();
-        let count_width = if count.is_some() {
-            (18.0 * dip).round() as i32
+        let background = if active {
+            Some(col!(accent))
+        } else if pressed {
+            Some(col!(row_pressed_bg))
+        } else if hovered {
+            Some(col!(row_hover_bg))
         } else {
-            0
+            None
         };
-        let label_left = ss(rect.left + pad);
-        let label_right = ss(rect.right - pad - count_width).max(label_left);
+        if let Some(background) = background {
+            fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
+        }
+        let count = header.tab_counts.get(index).copied().flatten();
+        let label = match count {
+            Some(count) => format!("{} {count}", tab.label()),
+            None => tab.label().to_owned(),
+        };
         let foreground = if active {
+            col!(white)
+        } else if hovered || pressed {
             col!(text_primary)
         } else {
             col!(text_secondary)
         };
         draw_text_ss(
             dc,
-            tab.label(),
-            label_left,
+            &label,
+            left,
             top,
-            label_right,
+            right,
             bottom,
             &fonts.tab,
             foreground,
-            single_left_vcenter(),
+            single_center_vcenter(),
         )?;
-        if let Some(count) = count {
-            draw_text_ss(
-                dc,
-                &count.to_string(),
-                label_right,
-                top,
-                ss(rect.right - pad),
-                bottom,
-                &fonts.caption,
-                col!(text_secondary),
-                single_right_vcenter_ellipsis(),
-            )?;
-        }
-        if active {
-            fill_rect_ss(
-                dc,
-                ss(rect.left + pad),
-                ss(rect.bottom - underline),
-                ss(rect.right - pad),
-                bottom,
-                col!(text_primary),
-            )?;
-        }
     }
     Ok(())
 }
@@ -358,18 +334,23 @@ pub(super) fn draw_window_header(
     fonts: &Fonts,
     header: &HeaderSurface,
 ) -> Result<(), WinError> {
-    // Single-row header (ADR-0045): tabs on the left, the two window actions
-    // on the right, with a hairline divider underneath.
+    let width_i = i32::try_from(width).unwrap_or(0).max(0);
     let header_bottom = dip_px(HEADER_HEIGHT_DIP, dpi);
-    fill_rect_ss(dc, 0, 0, ss(width as i32), ss(header_bottom), col!(bg))?;
-    let hairline = (1.0 * unit).round().max(1.0) as i32;
-    fill_rect_ss(
+    fill_rect_ss(dc, 0, 0, ss(width_i), ss(header_bottom), col!(bg))?;
+    let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
+    let actions = header_actions_layout(width, dpi);
+    let title_top = dip_px(TITLE_TOP_DIP, dpi);
+    let title_bottom = title_top + dip_px(TITLE_ROW_HEIGHT_DIP, dpi);
+    draw_text_ss(
         dc,
-        0,
-        ss(header_bottom) - hairline,
-        ss(width as i32),
-        ss(header_bottom),
-        col!(divider),
+        header.active_tab.label(),
+        ss(margin),
+        ss(title_top),
+        ss(actions.hide.left - margin),
+        ss(title_bottom),
+        &fonts.page_title,
+        col!(text_primary),
+        single_left_vcenter(),
     )?;
     draw_header_actions(dc, width, dpi, unit, header)?;
     draw_tab_bar(dc, width, dpi, unit, fonts, header)

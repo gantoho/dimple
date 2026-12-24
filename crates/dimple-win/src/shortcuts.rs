@@ -137,6 +137,27 @@ pub const FIXED_SHORTCUT_GROUPS: &[ShortcutGroup] = &[
     },
 ];
 
+/// Formats the fixed shortcut reference as grouped plain text for a native
+/// message dialog (ADR-0048).
+pub fn reference_text() -> String {
+    let mut text = String::new();
+    for (group_index, group) in FIXED_SHORTCUT_GROUPS.iter().enumerate() {
+        if group_index > 0 {
+            text.push('\n');
+        }
+        text.push_str(group.title);
+        text.push('\n');
+        for item in group.items {
+            text.push_str("  ");
+            text.push_str(item.action);
+            text.push_str("    ");
+            text.push_str(item.keys);
+            text.push('\n');
+        }
+    }
+    text.trim_end().to_owned()
+}
+
 /// Number of display rows when every group header and item is expanded.
 pub fn fixed_shortcut_row_count() -> usize {
     FIXED_SHORTCUT_GROUPS
@@ -163,6 +184,14 @@ mod tests {
             rows += 1 + group.items.len();
         }
         assert_eq!(fixed_shortcut_row_count(), rows);
+        let text = reference_text();
+        for group in FIXED_SHORTCUT_GROUPS {
+            assert!(text.contains(group.title));
+            for item in group.items {
+                assert!(text.contains(item.action));
+                assert!(text.contains(item.keys));
+            }
+        }
         let keys: Vec<&str> = FIXED_SHORTCUT_GROUPS
             .iter()
             .flat_map(|group| group.items.iter())

@@ -1,13 +1,25 @@
-//! List-row widgets: icon tiles, row cards, option/action rows and keycaps.
+//! List-row widgets: grouped cards, vivid icon tiles, toggle switches, pills
+//! and keycaps (ADR-0047).
 //!
-//! Every page renders its content as rows (ADR-0044); the row helpers here are
-//! shared by the home, hotkey and settings pages.
+//! Every page renders its content as phone-style grouped cards; the row
+//! helpers here are shared by the home, hotkey and settings pages.
 
 use super::*;
 
-fn draw_check_glyph(dc: HDC, cx: f32, cy: f32, size_ss: f32, unit: f32) -> Result<(), WinError> {
-    let painter = make_icon(dc, cx, cy, size_ss, unit, col!(white), 2.0);
-    painter.polyline(&[(6.0, 12.5), (10.2, 16.8), (18.2, 7.8)], 1.0)
+/// Rounded section card that groups one or more rows.
+pub(super) fn draw_group_card(dc: HDC, rect: RectI, unit: f32) -> Result<(), WinError> {
+    if rect.is_empty() || rect.width() <= 0 || rect.height() <= 0 {
+        return Ok(());
+    }
+    fill_round_rect_ss(
+        dc,
+        ss(rect.left),
+        ss(rect.top),
+        ss(rect.right),
+        ss(rect.bottom),
+        ROW_RADIUS_DIP * unit,
+        col!(card_bg),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -29,13 +41,15 @@ fn draw_step_button(
     let top = ss(rect.top);
     let right = ss(rect.right);
     let bottom = ss(rect.bottom);
-    let radius = 8.0 * unit;
+    let radius = (bottom - top) as f32 * 0.5;
     if focused {
         draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
     }
     let hovered = enabled && hovered;
     let pressed = enabled && pressed;
-    let background = if pressed {
+    let background = if !enabled {
+        col!(card_bg)
+    } else if pressed {
         col!(button_pressed_bg)
     } else if hovered {
         col!(button_hover_bg)
@@ -61,7 +75,7 @@ fn draw_step_button(
         (1.0 * unit).round().max(1.0) as i32,
     )?;
     let text_color = if !enabled {
-        col!(checkbox_border)
+        col!(text_disabled)
     } else if hovered || pressed {
         col!(text_primary)
     } else {
@@ -101,13 +115,14 @@ pub(super) fn draw_loupe_zoom_row(
     let value_top = ss(layout.loupe_zoom_value.top);
     let value_right = ss(layout.loupe_zoom_value.right);
     let value_bottom = ss(layout.loupe_zoom_value.bottom);
+    let value_radius = (value_bottom - value_top) as f32 * 0.5;
     fill_round_rect_ss(
         dc,
         value_left,
         value_top,
         value_right,
         value_bottom,
-        8.0 * unit,
+        value_radius,
         col!(button_bg),
     )?;
     stroke_round_rect_ss(
@@ -116,7 +131,7 @@ pub(super) fn draw_loupe_zoom_row(
         value_top,
         value_right,
         value_bottom,
-        8.0 * unit,
+        value_radius,
         col!(button_border),
         (1.0 * unit).round().max(1.0) as i32,
     )?;
@@ -160,23 +175,12 @@ pub(super) fn draw_loupe_zoom_row(
     )
 }
 
-/// Blends `from` toward `to` by `amount` (0..=1) in 8-bit RGB.
-fn mix_color(from: COLORREF, to: COLORREF, amount: f32) -> COLORREF {
-    let amount = amount.clamp(0.0, 1.0);
-    let blend = |shift: u32| {
-        let a = ((from.0 >> shift) & 0xFF) as f32;
-        let b = ((to.0 >> shift) & 0xFF) as f32;
-        (a + (b - a) * amount).round().clamp(0.0, 255.0) as u32
-    };
-    COLORREF(blend(0) | (blend(8) << 8) | (blend(16) << 16))
-}
-
 /// Physical pixels per DIP for the active render scale.
 pub(super) fn px_per_dip(unit: f32) -> f32 {
     unit / SS as f32
 }
 
-/// Row glyphs drawn on the 24-DIP icon grid (ADR-0044).
+/// Row glyphs drawn on the 24-DIP icon grid (ADR-0044, ADR-0047).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowGlyph {
     Capture,
@@ -277,7 +281,8 @@ fn draw_row_glyph(painter: &IconPainter, glyph: RowGlyph) -> Result<(), WinError
     }
 }
 
-/// Tinted rounded icon tile used at the start of every list row.
+/// Vivid rounded-square icon tile used at the start of every list row
+/// (phone-style solid tint with a white glyph).
 fn draw_icon_tile(
     dc: HDC,
     rect: RectI,
@@ -288,25 +293,49 @@ fn draw_icon_tile(
     if rect.is_empty() || rect.width() <= 0 || rect.height() <= 0 {
         return Ok(());
     }
-    let background = mix_color(tint, col!(card_bg), 0.16);
-    let foreground = mix_color(tint, col!(text_primary), 0.06);
     fill_round_rect_ss(
         dc,
         ss(rect.left),
         ss(rect.top),
         ss(rect.right),
         ss(rect.bottom),
-        8.0 * unit,
-        background,
+        TILE_RADIUS_DIP * unit,
+        tint,
     )?;
     let cx = (ss(rect.left) + ss(rect.right)) as f32 * 0.5;
     let cy = (ss(rect.top) + ss(rect.bottom)) as f32 * 0.5;
-    let size_ss = ss(rect.width()) as f32 * 0.62;
-    let painter = make_icon(dc, cx, cy, size_ss, unit, foreground, 1.5);
+    let size_ss = ss(rect.width()) as f32 * 0.58;
+    let painter = make_icon(dc, cx, cy, size_ss, unit, col!(white), 1.5);
     draw_row_glyph(&painter, glyph)
 }
 
-/// One list row: rounded card, tinted icon tile, title + optional subtitle.
+/// Hover/pressed fill and focus ring for an interactive row inside a card.
+fn draw_row_state(
+    dc: HDC,
+    row: RectI,
+    unit: f32,
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+) -> Result<(), WinError> {
+    let inset = (4.0 * unit).round() as i32;
+    let left = ss(row.left) + inset;
+    let top = ss(row.top) + inset;
+    let right = (ss(row.right) - inset).max(left);
+    let bottom = (ss(row.bottom) - inset).max(top);
+    let radius = 14.0 * unit;
+    if pressed {
+        fill_round_rect_ss(dc, left, top, right, bottom, radius, col!(row_pressed_bg))?;
+    } else if hovered {
+        fill_round_rect_ss(dc, left, top, right, bottom, radius, col!(row_hover_bg))?;
+    }
+    if focused {
+        draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
+    }
+    Ok(())
+}
+
+/// One list row inside a grouped card: vivid icon tile, title + optional subtitle.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_list_row(
     dc: HDC,
@@ -328,32 +357,7 @@ pub(super) fn draw_list_row(
         return Ok(());
     }
     let dip = px_per_dip(unit);
-    let radius = ROW_RADIUS_DIP * unit;
-    let left = ss(card.left);
-    let top = ss(card.top);
-    let right = ss(card.right);
-    let bottom = ss(card.bottom);
-    if focused {
-        draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
-    }
-    let background = if pressed {
-        col!(row_pressed_bg)
-    } else if hovered {
-        col!(row_hover_bg)
-    } else {
-        col!(card_bg)
-    };
-    fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
-    stroke_round_rect_ss(
-        dc,
-        left,
-        top,
-        right,
-        bottom,
-        radius,
-        col!(card_border),
-        (1.0 * unit).round().max(1.0) as i32,
-    )?;
+    draw_row_state(dc, card, unit, hovered, pressed, focused)?;
 
     let pad = (CARD_PADDING_DIP as f32 * dip).round() as i32;
     let tile = (ROW_TILE_DIP as f32 * dip).round() as i32;
@@ -369,8 +373,8 @@ pub(super) fn draw_list_row(
     let gap = (CARD_LABEL_GAP_DIP as f32 * dip).round() as i32;
     let text_left = tile_rect.right + gap;
     let text_right = text_right.max(text_left);
-    let title_height = (20.0 * dip).round() as i32;
-    let subtitle_height = (15.0 * dip).round() as i32;
+    let title_height = (21.0 * dip).round() as i32;
+    let subtitle_height = (16.0 * dip).round() as i32;
     if subtitle.is_empty() {
         draw_text_ss(
             dc,
@@ -411,6 +415,56 @@ pub(super) fn draw_list_row(
     )
 }
 
+/// Pill toggle switch used by settings rows (replaces the old checkbox).
+fn draw_switch(
+    dc: HDC,
+    rect: RectI,
+    unit: f32,
+    checked: bool,
+    hovered: bool,
+    pressed: bool,
+) -> Result<(), WinError> {
+    if rect.is_empty() {
+        return Ok(());
+    }
+    let left = ss(rect.left);
+    let top = ss(rect.top);
+    let right = ss(rect.right);
+    let bottom = ss(rect.bottom);
+    let radius = (bottom - top) as f32 * 0.5;
+    let track = if checked {
+        if pressed {
+            col!(accent_pressed)
+        } else if hovered {
+            col!(accent_hover)
+        } else {
+            col!(accent)
+        }
+    } else if hovered || pressed {
+        col!(switch_off_hover)
+    } else {
+        col!(switch_off)
+    };
+    fill_round_rect_ss(dc, left, top, right, bottom, radius, track)?;
+    let pad = 3.0 * unit;
+    let knob_diameter = (bottom - top) as f32 - pad * 2.0;
+    let knob_radius = knob_diameter * 0.5;
+    let knob_cx = if checked {
+        right as f32 - pad - knob_radius
+    } else {
+        left as f32 + pad + knob_radius
+    };
+    let knob_cy = (top + bottom) as f32 * 0.5;
+    fill_ellipse_ss(
+        dc,
+        knob_cx,
+        knob_cy,
+        knob_radius,
+        knob_radius,
+        col!(switch_knob),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_option_row(
     dc: HDC,
@@ -429,15 +483,16 @@ pub(super) fn draw_option_row(
         return Ok(());
     }
     let dip = px_per_dip(unit);
-    let checkbox_size = (18.0 * dip).round() as i32;
-    let inset = (CONTENT_MARGIN_DIP as f32 * dip).round() as i32;
-    let checkbox_right = row.right - inset;
-    let checkbox_left = checkbox_right - checkbox_size;
+    let switch_width = (SWITCH_WIDTH_DIP as f32 * dip).round() as i32;
+    let switch_height = (SWITCH_HEIGHT_DIP as f32 * dip).round() as i32;
+    let inset = (CARD_CONTROL_INSET_DIP as f32 * dip).round() as i32;
+    let switch_right = row.right - inset;
+    let switch_left = switch_right - switch_width;
     let gap = (CARD_LABEL_GAP_DIP as f32 * dip).round() as i32;
     draw_list_row(
         dc,
         row,
-        checkbox_left - gap,
+        switch_left - gap,
         unit,
         fonts,
         glyph,
@@ -451,64 +506,24 @@ pub(super) fn draw_option_row(
         focused,
     )?;
 
-    let cb_top = row.top + (row.height() - checkbox_size).max(0) / 2;
-    let cb_left = ss(checkbox_left);
-    let cb_top_ss = ss(cb_top);
-    let cb_right = ss(checkbox_right);
-    let cb_bottom = ss(cb_top + checkbox_size);
-    let cb_radius = 6.0 * unit;
-    let cb_border = (1.5 * unit).round().max(1.0) as i32;
-    if checked {
-        fill_round_rect_ss(
-            dc,
-            cb_left,
-            cb_top_ss,
-            cb_right,
-            cb_bottom,
-            cb_radius,
-            col!(accent),
-        )?;
-        stroke_round_rect_ss(
-            dc,
-            cb_left,
-            cb_top_ss,
-            cb_right,
-            cb_bottom,
-            cb_radius,
-            col!(accent),
-            cb_border,
-        )?;
-        draw_check_glyph(
-            dc,
-            (cb_left + cb_right) as f32 * 0.5,
-            (cb_top_ss + cb_bottom) as f32 * 0.5,
-            (cb_right - cb_left) as f32,
-            unit,
-        )?;
-    } else {
-        fill_round_rect_ss(
-            dc,
-            cb_left,
-            cb_top_ss,
-            cb_right,
-            cb_bottom,
-            cb_radius,
-            col!(card_bg),
-        )?;
-        let border = if hovered {
-            col!(checkbox_hover_border)
-        } else {
-            col!(checkbox_border)
-        };
-        stroke_round_rect_ss(
-            dc, cb_left, cb_top_ss, cb_right, cb_bottom, cb_radius, border, cb_border,
-        )?;
-    }
-    Ok(())
+    let switch_top = row.top + (row.height() - switch_height).max(0) / 2;
+    draw_switch(
+        dc,
+        RectI::new(
+            switch_left,
+            switch_top,
+            switch_right,
+            switch_top + switch_height,
+        ),
+        unit,
+        checked,
+        hovered,
+        pressed,
+    )
 }
 
-/// Row whose right side carries a filled accent button (e.g. 检查更新 /
-/// 下载并更新 vX.Y.Z) instead of a checkbox (interaction spec 3.8).
+/// Row whose right side carries a filled accent pill button (e.g. 检查更新 /
+/// 下载并更新 vX.Y.Z) instead of a switch.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_action_row(
     dc: HDC,
@@ -529,7 +544,7 @@ pub(super) fn draw_action_row(
     }
     let dip = px_per_dip(unit);
     let button_width = dip_px(96, dpi);
-    let button_height = dip_px(28, dpi);
+    let button_height = dip_px(30, dpi);
     let inset = dip_px(CARD_CONTROL_INSET_DIP, dpi);
     let button_right = row.right - inset;
     let button_left = button_right - button_width;
@@ -553,8 +568,8 @@ pub(super) fn draw_action_row(
         &fonts.row_title,
         "",
         col!(text_secondary),
-        hovered,
-        pressed,
+        false,
+        false,
         focused,
     )?;
     draw_primary_button(
@@ -587,7 +602,7 @@ pub(super) fn draw_hotkey_keycap(
     let top = ss(rect.top);
     let right = ss(rect.right);
     let bottom = ss(rect.bottom);
-    let radius = 8.0 * unit;
+    let radius = 12.0 * unit;
     if focused {
         draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
     }

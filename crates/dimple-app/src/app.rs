@@ -16,6 +16,7 @@ use std::time::Instant;
 use dimple_core::{Bitmap, PointI, RectI};
 use dimple_render::{GpuContext, RenderError, encode_png};
 use dimple_win::app_ui::{HistoryAction, MainControl, MainTab};
+use dimple_win::dialog::DialogIcon;
 use dimple_win::hotkey::HotkeyBinding;
 use dimple_win::ime::ImeState;
 use dimple_win::os::ComApartment;
@@ -117,6 +118,12 @@ struct SavingState {
 }
 
 enum Effect {
+    /// Native system message dialog (ADR-0048).
+    Alert {
+        title: String,
+        message: String,
+        icon: DialogIcon,
+    },
     SaveDialog {
         owner: WindowHandle,
     },
@@ -173,15 +180,6 @@ struct App {
     main_hovered: Option<MainControl>,
     main_pressed: Option<MainControl>,
     main_focused: Option<MainControl>,
-    /// Standalone shortcut-reference dialog (ADR-0045), created on demand.
-    shortcuts_window: Option<Window>,
-    shortcuts_handle: Option<WindowHandle>,
-    shortcuts_scroll: usize,
-    /// Accumulates sub-notch wheel deltas (precision touchpads, smooth-scroll mice).
-    shortcuts_wheel_remainder: i32,
-    shortcuts_close_hovered: bool,
-    shortcuts_close_pressed: bool,
-    main_status: String,
     theme: Theme,
     settings: Option<SettingsUi>,
     tray: Option<TrayIcon>,
@@ -215,6 +213,8 @@ struct App {
     /// A newer published release found by the update check (ADR-0024).
     update_available: Option<ReleaseInfo>,
     update_busy: bool,
+    /// Whether the in-flight update check was started silently at startup.
+    update_check_quiet: bool,
     prepared_update: Option<PreparedUpdate>,
     pending_save: Option<SavingState>,
     pending_pin_clipboard: Option<PendingPinRequest>,
@@ -283,13 +283,6 @@ impl App {
             main_hovered: None,
             main_pressed: None,
             main_focused: None,
-            shortcuts_window: None,
-            shortcuts_handle: None,
-            shortcuts_scroll: 0,
-            shortcuts_wheel_remainder: 0,
-            shortcuts_close_hovered: false,
-            shortcuts_close_pressed: false,
-            main_status: String::new(),
             theme: theme::system_theme(),
             settings: None,
             tray: None,
@@ -317,6 +310,7 @@ impl App {
             pending_update_job: None,
             update_available: None,
             update_busy: false,
+            update_check_quiet: false,
             prepared_update: None,
             pending_save: None,
             pending_pin_clipboard: None,
@@ -497,8 +491,22 @@ pub(crate) fn run() -> Result<(), StartupError> {
         app_state.command_message = command_message;
         app_state.this = Rc::downgrade(&app);
     }
-    app.borrow_mut().create_ui(!command.starts_hidden())?;
-    app.borrow_mut().apply_startup_command(command);
+    {
+        let mut app_state = app.borrow_mut();
+        app_state.create_ui(!command.starts_hidden())?;
+        app_state.apply_startup_command(command);
+    }
+    // Startup errors/reminders are queued as effects before the message loop
+    // starts; run them once now that the window exists.
+    loop {
+        let effects = app.borrow_mut().take_effects();
+        if effects.is_empty() {
+            break;
+        }
+        for effect in effects {
+            features::shell::run_effect(&app, effect);
+        }
+    }
     let loop_result = run_message_loop();
     app.borrow_mut().shutdown();
     loop_result.map_err(StartupError::Platform)

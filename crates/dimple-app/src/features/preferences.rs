@@ -1,9 +1,7 @@
-//! Preferences slice: hotkey recording, settings drafts and configuration commits.
+//! Preferences slice: immediate hotkey/settings application and conflict tracking.
 
 use dimple_render::overlay::{normalize_loupe_zoom, stepped_loupe_zoom};
-use dimple_win::app_ui::{
-    HotkeyControl, MainControl, MainTab, SettingsControl, SettingsStatusTone, status_tone_for_text,
-};
+use dimple_win::app_ui::{HotkeyControl, MainControl, MainTab, SettingsControl};
 use dimple_win::hotkey::HotkeyBinding;
 use dimple_win::window::{KeyModifiers, WindowHandle};
 use dimple_win::{autostart, hotkey, update};
@@ -62,32 +60,6 @@ impl HotkeyField {
         !matches!(self, HotkeyField::Capture)
     }
 
-    pub(in crate::app) fn recording_prompt(self) -> &'static str {
-        match self {
-            HotkeyField::Capture => "请按下新的快捷键；按 Esc 取消录制。",
-            HotkeyField::Pin => "请按下新的贴图快捷键，按 Backspace/Delete 清空；按 Esc 取消录制。",
-            HotkeyField::History => {
-                "请按下新的历史快捷键，按 Backspace/Delete 清空；按 Esc 取消录制。"
-            }
-            HotkeyField::ToggleMain => {
-                "请按下新的窗口快捷键，按 Backspace/Delete 清空；按 Esc 取消录制。"
-            }
-            HotkeyField::ClosePins => {
-                "请按下新的关闭贴图快捷键，按 Backspace/Delete 清空；按 Esc 取消录制。"
-            }
-        }
-    }
-
-    pub(in crate::app) fn recorded_message(self) -> &'static str {
-        match self {
-            HotkeyField::Capture => "新组合已记录",
-            HotkeyField::Pin => "新贴图热键已记录",
-            HotkeyField::History => "新历史热键已记录",
-            HotkeyField::ToggleMain => "新窗口热键已记录",
-            HotkeyField::ClosePins => "新关闭贴图热键已记录",
-        }
-    }
-
     pub(in crate::app) fn slot_ids(self) -> (i32, i32) {
         match self {
             HotkeyField::Capture => (HOTKEY_CAPTURE, HOTKEY_CAPTURE_ALT),
@@ -99,40 +71,37 @@ impl HotkeyField {
     }
 }
 
+/// A rejected hotkey attempt (duplicate existing action or OS registration
+/// failure) that was not saved and is reminded when leaving the hotkey page or
+/// closing the program window (ADR-0048).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::app) struct HotkeyConflict {
+    pub(in crate::app) attempted: HotkeyBinding,
+    pub(in crate::app) reason: String,
+}
+
 pub(in crate::app) struct SettingsUi {
-    pub(in crate::app) autostart: bool,
-    pub(in crate::app) hide_ui: bool,
-    pub(in crate::app) disable_notifications: bool,
-    pub(in crate::app) exit_hides_to_tray: bool,
-    pub(in crate::app) loupe_zoom: i32,
-    pub(in crate::app) auto_update: bool,
     pub(in crate::app) update_title: String,
     pub(in crate::app) update_label: String,
-    pub(in crate::app) status: String,
-    pub(in crate::app) status_tone: SettingsStatusTone,
     pub(in crate::app) recording: bool,
     pub(in crate::app) recording_target: Option<HotkeyField>,
-    pub(in crate::app) pending_capture: HotkeyBinding,
-    pub(in crate::app) pending_pin: Option<HotkeyBinding>,
-    pub(in crate::app) pending_history: Option<HotkeyBinding>,
-    pub(in crate::app) pending_toggle_main: Option<HotkeyBinding>,
-    pub(in crate::app) pending_close_pins: Option<HotkeyBinding>,
+    /// Short in-keycap hint for an unusable chord while recording.
+    pub(in crate::app) recording_hint: Option<String>,
+    pub(in crate::app) conflicts: [Option<HotkeyConflict>; 5],
     pub(in crate::app) recording_restore: [bool; 5],
 }
 
 impl SettingsUi {
-    pub(in crate::app) fn set_pending(&mut self, field: HotkeyField, value: Option<HotkeyBinding>) {
-        match field {
-            HotkeyField::Capture => {
-                if let Some(binding) = value {
-                    self.pending_capture = binding;
-                }
-            }
-            HotkeyField::Pin => self.pending_pin = value,
-            HotkeyField::History => self.pending_history = value,
-            HotkeyField::ToggleMain => self.pending_toggle_main = value,
-            HotkeyField::ClosePins => self.pending_close_pins = value,
-        }
+    pub(in crate::app) fn conflict(&self, field: HotkeyField) -> Option<&HotkeyConflict> {
+        self.conflicts[field.index()].as_ref()
+    }
+
+    pub(in crate::app) fn set_conflict(
+        &mut self,
+        field: HotkeyField,
+        conflict: Option<HotkeyConflict>,
+    ) {
+        self.conflicts[field.index()] = conflict;
     }
 }
 
@@ -142,14 +111,17 @@ impl App {
             return;
         }
         if self.active_tab == MainTab::Settings && self.settings.is_some() {
-            self.cancel_recording_if_active("已取消录制，仍使用当前生效的热键。");
+            self.cancel_recording_if_active();
             self.show_main();
             if let Some(handle) = self.main_handle {
                 let _ = handle.focus();
             }
             return;
         }
-        self.cancel_recording_if_active("已取消录制，仍使用当前生效的热键。");
+        if self.active_tab == MainTab::Hotkey {
+            self.warn_pending_hotkey_conflicts();
+        }
+        self.cancel_recording_if_active();
         if self.settings.is_none() {
             self.settings = Some(self.build_settings_ui());
         }
@@ -167,23 +139,12 @@ impl App {
 
     pub(in crate::app) fn build_settings_ui(&self) -> SettingsUi {
         SettingsUi {
-            autostart: self.context.config.autostart,
-            hide_ui: self.context.config.hide_ui_on_capture,
-            disable_notifications: self.context.config.disable_notifications,
-            exit_hides_to_tray: self.context.config.exit_button_hides_to_tray,
-            loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom),
-            auto_update: self.context.config.check_updates_on_start,
             update_title: format!("当前版本 {}", update::current_version()),
             update_label: self.update_action_label(),
-            status: String::new(),
-            status_tone: SettingsStatusTone::Info,
             recording: false,
-            pending_capture: self.capture_hotkey,
             recording_target: None,
-            pending_pin: self.pin_hotkey,
-            pending_history: self.history_hotkey,
-            pending_toggle_main: self.toggle_main_hotkey,
-            pending_close_pins: self.close_pins_hotkey,
+            recording_hint: None,
+            conflicts: [None, None, None, None, None],
             recording_restore: [false; 5],
         }
     }
@@ -195,37 +156,33 @@ impl App {
             HotkeyControl::HistoryHotkey => self.begin_hotkey_recording(HotkeyField::History),
             HotkeyControl::ToggleMainHotkey => self.begin_hotkey_recording(HotkeyField::ToggleMain),
             HotkeyControl::ClosePinsHotkey => self.begin_hotkey_recording(HotkeyField::ClosePins),
-            HotkeyControl::ShowShortcuts => self.open_shortcuts_dialog(),
-            HotkeyControl::Cancel => self.cancel_settings(),
-            HotkeyControl::Save => self.save_settings(),
+            HotkeyControl::ShowShortcuts => self.show_shortcuts_overview(),
+            HotkeyControl::RestoreDefaults => self.restore_default_hotkeys(),
         }
     }
 
     pub(in crate::app) fn invoke_settings_control(&mut self, control: SettingsControl) {
         match control {
-            SettingsControl::Autostart => {
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.autostart = !settings.autostart;
-                }
-                self.invalidate_main();
-            }
+            SettingsControl::Autostart => self.apply_autostart_setting(),
             SettingsControl::HideUi => {
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.hide_ui = !settings.hide_ui;
-                }
-                self.invalidate_main();
+                let target = !self.context.config.hide_ui_on_capture;
+                self.apply_setting_change("截图前自动隐藏", |config| {
+                    config.hide_ui_on_capture = target
+                });
             }
             SettingsControl::DisableNotifications => {
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.disable_notifications = !settings.disable_notifications;
-                }
-                self.invalidate_main();
+                let target = !self.context.config.disable_notifications;
+                self.apply_setting_change("禁止通知", |config| {
+                    config.disable_notifications = target
+                });
             }
             SettingsControl::ExitProgram | SettingsControl::ExitToTray => {
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.exit_hides_to_tray = matches!(control, SettingsControl::ExitToTray);
+                let target = matches!(control, SettingsControl::ExitToTray);
+                if self.context.config.exit_button_hides_to_tray != target {
+                    self.apply_setting_change("退出按钮行为", |config| {
+                        config.exit_button_hides_to_tray = target
+                    });
                 }
-                self.invalidate_main();
             }
             SettingsControl::LoupeZoomDecrease | SettingsControl::LoupeZoomIncrease => {
                 let steps = if matches!(control, SettingsControl::LoupeZoomDecrease) {
@@ -233,21 +190,66 @@ impl App {
                 } else {
                     1
                 };
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.loupe_zoom = stepped_loupe_zoom(settings.loupe_zoom, steps);
+                let target = stepped_loupe_zoom(self.context.config.loupe_zoom, steps);
+                if target != normalize_loupe_zoom(self.context.config.loupe_zoom) {
+                    self.apply_setting_change("放大镜倍数", |config| {
+                        config.loupe_zoom = target
+                    });
                 }
-                self.invalidate_main();
             }
             SettingsControl::Update => self.on_update_action(),
             SettingsControl::AutoUpdate => {
-                if let Some(settings) = self.settings.as_mut() {
-                    settings.auto_update = !settings.auto_update;
-                }
-                self.invalidate_main();
+                let target = !self.context.config.check_updates_on_start;
+                self.apply_setting_change("启动时检查更新", |config| {
+                    config.check_updates_on_start = target
+                });
             }
-            SettingsControl::Cancel => self.cancel_settings(),
-            SettingsControl::Save => self.save_settings(),
         }
+    }
+
+    fn apply_setting_change(&mut self, label: &str, mutate: impl FnOnce(&mut crate::AppConfig)) {
+        let previous = self.context.config.clone();
+        mutate(&mut self.context.config);
+        if let Err(error) = self.context.config.save(&self.context.paths.settings_file) {
+            self.context.config = previous;
+            self.queue_alert(
+                "Dimple 设置",
+                &format!("无法保存“{label}”设置：{error}。已恢复原值。"),
+            );
+        }
+        self.invalidate_main();
+    }
+
+    fn apply_autostart_setting(&mut self) {
+        let target = !self.context.config.autostart;
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                self.queue_alert(
+                    "Dimple 设置",
+                    &format!("无法读取程序路径：{error}。开机自启未修改。"),
+                );
+                return;
+            }
+        };
+        if let Err(error) = autostart::set_enabled(target, &exe) {
+            self.queue_alert("Dimple 设置", &format!("无法修改开机自动启动：{error}。"));
+            return;
+        }
+        let previous = self.context.config.clone();
+        self.context.config.autostart = target;
+        if let Err(error) = self.context.config.save(&self.context.paths.settings_file) {
+            let rollback = autostart::set_enabled(previous.autostart, &exe).err();
+            self.context.config = previous;
+            let message = match rollback {
+                Some(rollback) => {
+                    format!("无法保存“开机自动启动”设置：{error}；且无法回滚开机自启：{rollback}。")
+                }
+                None => format!("无法保存“开机自动启动”设置：{error}。已恢复原值。"),
+            };
+            self.queue_alert("Dimple 设置", &message);
+        }
+        self.invalidate_main();
     }
 
     pub(in crate::app) fn begin_hotkey_recording(&mut self, target: HotkeyField) {
@@ -273,7 +275,7 @@ impl App {
         let was_ids = self.hotkey_ids();
         let bindings = self.hotkey_bindings();
         let mut paused = [false; 5];
-        let count = 5;
+        let count = HotkeyField::ALL.len();
         for index in 0..count {
             let Some(id) = was_ids[index] else {
                 continue;
@@ -306,7 +308,7 @@ impl App {
                 if let Some(restore_error) = restore_error {
                     message = format!("{message}；恢复原热键失败：{restore_error}");
                 }
-                self.set_settings_status(&message);
+                self.queue_alert("Dimple 快捷键", &message);
                 return;
             }
             self.set_hotkey_id(index, None);
@@ -315,6 +317,7 @@ impl App {
         if let Some(settings) = self.settings.as_mut() {
             settings.recording = true;
             settings.recording_target = Some(target);
+            settings.recording_hint = None;
             settings.recording_restore = [
                 was_ids[0].is_some(),
                 was_ids[1].is_some(),
@@ -322,8 +325,6 @@ impl App {
                 was_ids[3].is_some(),
                 was_ids[4].is_some(),
             ];
-            settings.status = target.recording_prompt().to_owned();
-            settings.status_tone = SettingsStatusTone::Info;
         }
         self.invalidate_main();
         if let Err(error) = main_handle.focus() {
@@ -332,7 +333,7 @@ impl App {
         log::info!("hotkey recording started for {target:?}");
     }
 
-    pub(in crate::app) fn cancel_recording(&mut self, message: &str) {
+    pub(in crate::app) fn cancel_recording(&mut self) {
         let restore = {
             let Some(settings) = self.settings.as_mut() else {
                 return;
@@ -342,13 +343,15 @@ impl App {
             }
             settings.recording = false;
             settings.recording_target = None;
-            settings.status = message.to_owned();
-            settings.status_tone = status_tone_for_text(message);
+            settings.recording_hint = None;
             settings.recording_restore
         };
         self.invalidate_main();
         if let Err(error) = self.restore_active_hotkeys(restore) {
-            self.set_settings_status(&format!("{message} 但恢复原热键失败：{error}"));
+            self.queue_alert(
+                "Dimple 快捷键",
+                &format!("已取消录制，但恢复原热键失败：{error}。"),
+            );
         }
     }
 
@@ -414,80 +417,28 @@ impl App {
         Ok(())
     }
 
-    pub(in crate::app) fn save_settings(&mut self) {
-        if self.phase != Phase::Idle {
-            return;
-        }
-        if self
-            .settings
-            .as_ref()
-            .is_some_and(|settings| settings.recording)
-        {
-            self.set_settings_status("请先完成录制，或按 Esc 取消录制。");
-            if let Some(handle) = self.main_handle {
-                let _ = handle.focus();
-            }
-            return;
-        }
-        let Some((
-            candidate,
-            candidates,
-            autostart_target,
-            hide_ui_target,
-            disable_notifications_target,
-            exit_hides_to_tray_target,
-            loupe_zoom_target,
-        )) = self.settings.as_ref().map(|settings| {
-            (
-                settings.pending_capture,
-                [
-                    Some(settings.pending_capture),
-                    settings.pending_pin,
-                    settings.pending_history,
-                    settings.pending_toggle_main,
-                    settings.pending_close_pins,
-                ],
-                settings.autostart,
-                settings.hide_ui,
-                settings.disable_notifications,
-                settings.exit_hides_to_tray,
-                normalize_loupe_zoom(settings.loupe_zoom),
-            )
-        })
-        else {
-            return;
-        };
-        for left in 0..candidates.len() {
-            for right in (left + 1)..candidates.len() {
+    /// Applies a complete set of hotkeys in one transaction (ADR-0048): the
+    /// new chords are registered first, the configuration is saved, and only
+    /// then are the replaced chords released. Any failure rolls back hotkeys
+    /// and configuration so the old bindings keep working.
+    fn apply_hotkey_candidates(
+        &mut self,
+        candidates: [Option<HotkeyBinding>; 5],
+        persist: bool,
+    ) -> Result<(), String> {
+        let count = HotkeyField::ALL.len();
+        for left in 0..count {
+            for right in (left + 1)..count {
                 if candidates[left].is_some() && candidates[left] == candidates[right] {
-                    self.set_settings_status(
-                        "截图、贴图、历史、窗口和关闭贴图热键不能相同，请修改后再保存。",
-                    );
-                    return;
+                    return Err("热键不能相同".to_owned());
                 }
             }
         }
-
-        let old_hotkey = self.capture_hotkey;
-        let old_pin = self.pin_hotkey;
-        let old_history = self.history_hotkey;
-        let old_toggle_main = self.toggle_main_hotkey;
-        let old_close_pins = self.close_pins_hotkey;
-        let old_bindings = [
-            Some(old_hotkey),
-            old_pin,
-            old_history,
-            old_toggle_main,
-            old_close_pins,
-        ];
-        let old_ids = self.hotkey_ids();
-        let old_autostart = self.context.config.autostart;
         let Some(main_handle) = self.main_handle else {
-            self.set_settings_status("主窗口不可用，无法保存设置。");
-            return;
+            return Err("主窗口不可用".to_owned());
         };
-
-        let hotkey_count = HotkeyField::ALL.len();
+        let old_bindings = self.hotkey_bindings();
+        let old_ids = self.hotkey_ids();
         let needs_registration: [bool; 5] = std::array::from_fn(|index| {
             candidates[index].is_some_and(|binding| {
                 old_ids[index].is_none() || old_bindings[index] != Some(binding)
@@ -506,14 +457,14 @@ impl App {
         // action, so release that own registration first and restore it on
         // failure.
         let mut released: Vec<(usize, HotkeyBinding, i32)> = Vec::new();
-        for index in 0..hotkey_count {
+        for index in 0..count {
             if !needs_registration[index] {
                 continue;
             }
             let Some(candidate_binding) = candidates[index] else {
                 continue;
             };
-            for other in 0..hotkey_count {
+            for other in 0..count {
                 if other == index {
                     continue;
                 }
@@ -530,19 +481,17 @@ impl App {
                     Err(error) => {
                         let rollback_error =
                             self.rollback_hotkey_changes(main_handle, &[None; 5], &released);
-                        let message = rollback_message(
+                        return Err(rollback_message(
                             format!("无法更新{}：{error}", hotkey_action_label(index)),
                             rollback_error,
-                        );
-                        self.set_settings_status(&message);
-                        return;
+                        ));
                     }
                 }
             }
         }
 
         let mut candidate_ids = [None; 5];
-        for index in 0..hotkey_count {
+        for index in 0..count {
             if !needs_registration[index] {
                 continue;
             }
@@ -561,98 +510,45 @@ impl App {
                     } else {
                         message.push_str("；新热键未启用");
                     }
-                    let message = rollback_message(message, rollback_error);
-                    self.set_settings_status(&message);
-                    self.notify_tray("Dimple 热键", &message);
-                    return;
+                    return Err(rollback_message(message, rollback_error));
                 }
             }
         }
 
-        // Only touch the Run key when enabling autostart or when the state
-        // actually changes. This keeps a restricted registry from blocking a
-        // hotkey-only save.
-        let apply_autostart = autostart_target || autostart_target != old_autostart;
-        let exe = if apply_autostart {
-            match std::env::current_exe() {
-                Ok(exe) => Some(exe),
-                Err(error) => {
-                    let rollback_error =
-                        self.rollback_hotkey_changes(main_handle, &candidate_ids, &released);
-                    let message = rollback_message(
-                        format!("无法读取程序路径：{error}；已回滚热键更改"),
-                        rollback_error,
-                    );
-                    self.set_settings_status(&message);
-                    return;
-                }
+        if persist {
+            let mut new_config = self.context.config.clone();
+            if let Some(capture) = candidates[0] {
+                new_config.hotkeys.capture = capture.to_string();
             }
-        } else {
-            None
-        };
-        if let Some(exe) = exe.as_ref() {
-            if let Err(error) = autostart::set_enabled(autostart_target, exe) {
+            new_config.hotkeys.pin_clipboard = candidates[1].map(|binding| binding.to_string());
+            new_config.hotkeys.history = candidates[2].map(|binding| binding.to_string());
+            new_config.hotkeys.toggle_main = candidates[3].map(|binding| binding.to_string());
+            new_config.hotkeys.close_pins = candidates[4].map(|binding| binding.to_string());
+            if let Err(error) = new_config.save(&self.context.paths.settings_file) {
                 let rollback_error =
                     self.rollback_hotkey_changes(main_handle, &candidate_ids, &released);
-                let message = rollback_message(
-                    format!("应用开机自启失败：{error}；已回滚热键更改"),
+                return Err(rollback_message(
+                    format!("无法保存热键配置：{error}"),
                     rollback_error,
-                );
-                self.set_settings_status(&message);
-                self.notify_tray("Dimple 设置", &message);
-                return;
+                ));
             }
+            self.context.config = new_config;
         }
 
-        let mut new_config = self.context.config.clone();
-        new_config.hotkeys.capture = candidate.to_string();
-        new_config.hotkeys.pin_clipboard = candidates[1].map(|binding| binding.to_string());
-        new_config.hotkeys.history = candidates[2].map(|binding| binding.to_string());
-        new_config.hotkeys.toggle_main = candidates[3].map(|binding| binding.to_string());
-        new_config.hotkeys.close_pins = candidates[4].map(|binding| binding.to_string());
-        new_config.autostart = autostart_target;
-        new_config.hide_ui_on_capture = hide_ui_target;
-        new_config.disable_notifications = disable_notifications_target;
-        new_config.exit_button_hides_to_tray = exit_hides_to_tray_target;
-        new_config.loupe_zoom = loupe_zoom_target;
-        if let Some(settings) = self.settings.as_ref() {
-            new_config.check_updates_on_start = settings.auto_update;
-        }
-        if let Err(error) = new_config.save(&self.context.paths.settings_file) {
-            let autostart_rollback = exe
-                .as_ref()
-                .and_then(|exe| autostart::set_enabled(old_autostart, exe).err());
-            let rollback_error =
-                self.rollback_hotkey_changes(main_handle, &candidate_ids, &released);
-            let mut message = match (&exe, autostart_rollback) {
-                (_, Some(rollback_error)) => format!(
-                    "保存设置失败：{error}；已回滚热键，但开机自启回滚失败：{rollback_error}"
-                ),
-                (Some(_), None) => {
-                    format!("保存设置失败：{error}；已回滚热键和开机自启")
-                }
-                (None, None) => format!("保存设置失败：{error}；已回滚热键更改"),
-            };
-            message = rollback_message(message, rollback_error);
-            self.set_settings_status(&message);
-            self.notify_tray("Dimple 设置", &message);
-            return;
-        }
-
-        for index in 0..hotkey_count {
+        for index in 0..count {
             if !needs_unregister[index] || released.iter().any(|(slot, _, _)| *slot == index) {
                 continue;
             }
             if let Some(id) = old_ids[index] {
                 if let Err(error) = hotkey::unregister(main_handle, id) {
                     log::warn!(
-                        "failed to unregister old {} hotkey after save: {error}",
+                        "failed to unregister old {} hotkey after apply: {error}",
                         hotkey_action_label(index)
                     );
                 }
             }
         }
-        for index in 0..hotkey_count {
+        for index in 0..count {
             let new_id = if needs_registration[index] {
                 candidate_ids[index]
             } else if needs_unregister[index] {
@@ -662,47 +558,49 @@ impl App {
             };
             self.set_hotkey_id(index, new_id);
         }
-        self.context.config = new_config;
-        self.capture_hotkey = candidate;
+        if let Some(capture) = candidates[0] {
+            self.capture_hotkey = capture;
+        }
         self.pin_hotkey = candidates[1];
         self.history_hotkey = candidates[2];
         self.toggle_main_hotkey = candidates[3];
         self.close_pins_hotkey = candidates[4];
         self.refresh_hotkey_ui();
-        self.close_settings_view();
-        let autostart_text = if autostart_target {
-            "已开启"
-        } else {
-            "已关闭"
+        Ok(())
+    }
+
+    fn restore_default_hotkeys(&mut self) {
+        self.cancel_recording_if_active();
+        let defaults = [
+            HotkeyBinding::parse(hotkey::DEFAULT_CAPTURE_HOTKEY).ok(),
+            HotkeyBinding::parse(hotkey::DEFAULT_PIN_HOTKEY).ok(),
+            HotkeyBinding::parse(hotkey::DEFAULT_HISTORY_HOTKEY).ok(),
+            HotkeyBinding::parse(hotkey::DEFAULT_TOGGLE_MAIN_HOTKEY).ok(),
+            HotkeyBinding::parse(hotkey::DEFAULT_CLOSE_PINS_HOTKEY).ok(),
+        ];
+        let Some(capture) = defaults[0] else {
+            self.queue_alert("Dimple 快捷键", "默认快捷键配置无效，无法恢复默认。");
+            return;
         };
-        let hide_ui_text = if hide_ui_target {
-            "已开启"
-        } else {
-            "已关闭"
-        };
-        let disable_notifications_text = if disable_notifications_target {
-            "已开启"
-        } else {
-            "已关闭"
-        };
-        let exit_button_text = if exit_hides_to_tray_target {
-            "最小化到托盘"
-        } else {
-            "退出主程序"
-        };
-        let optional_text = |binding: Option<HotkeyBinding>| {
-            binding
-                .map(|binding| binding.to_string())
-                .unwrap_or_else(|| "未设置".to_owned())
-        };
-        self.set_status(&format!(
-            "设置已保存：截图热键 {candidate}，贴图热键{}，历史热键{}，窗口热键{}，关闭贴图热键{}，开机自启{autostart_text}，截图前自动隐藏窗口{hide_ui_text}，禁止通知{disable_notifications_text}，退出按钮{exit_button_text}，放大镜倍数{loupe_zoom_target}×。",
-            optional_text(candidates[1]),
-            optional_text(candidates[2]),
-            optional_text(candidates[3]),
-            optional_text(candidates[4]),
-        ));
-        log::info!("settings saved");
+        let candidates = [
+            Some(capture),
+            defaults[1],
+            defaults[2],
+            defaults[3],
+            defaults[4],
+        ];
+        match self.apply_hotkey_candidates(candidates, true) {
+            Ok(()) => {
+                if let Some(settings) = self.settings.as_mut() {
+                    settings.conflicts = [None, None, None, None, None];
+                }
+                self.invalidate_main();
+                log::info!("hotkeys restored to defaults");
+            }
+            Err(error) => {
+                self.queue_alert("Dimple 快捷键", &format!("无法恢复默认快捷键：{error}"));
+            }
+        }
     }
 
     pub(in crate::app) fn rollback_hotkey_changes(
@@ -738,11 +636,47 @@ impl App {
             .as_ref()
             .is_some_and(|settings| settings.recording)
         {
-            self.cancel_recording("已取消录制。");
+            self.cancel_recording();
+        }
+        if self.active_tab == MainTab::Hotkey {
+            self.warn_pending_hotkey_conflicts();
         }
         self.close_settings_view();
-        self.set_status("设置已取消。");
-        log::info!("settings canceled");
+        log::info!("settings closed");
+    }
+
+    /// Reminds the user about unsaved conflicting hotkey attempts when leaving
+    /// the hotkey page or closing the program window, then clears them.
+    pub(in crate::app) fn warn_pending_hotkey_conflicts(&mut self) {
+        let lines: Vec<String> = {
+            let Some(settings) = self.settings.as_ref() else {
+                return;
+            };
+            HotkeyField::ALL
+                .into_iter()
+                .filter_map(|field| {
+                    settings.conflict(field).map(|conflict| {
+                        format!(
+                            "· {} {}：{}",
+                            field.label(),
+                            conflict.attempted,
+                            conflict.reason
+                        )
+                    })
+                })
+                .collect()
+        };
+        if lines.is_empty() {
+            return;
+        }
+        if let Some(settings) = self.settings.as_mut() {
+            settings.conflicts = [None, None, None, None, None];
+        }
+        let message = format!(
+            "以下快捷键更改存在冲突，未保存（仍使用原热键）：\n\n{}",
+            lines.join("\n")
+        );
+        self.queue_alert("Dimple 快捷键冲突", &message);
     }
 
     pub(in crate::app) fn close_settings_view(&mut self) {
@@ -752,20 +686,6 @@ impl App {
         self.main_pressed = None;
         self.main_focused = None;
         self.invalidate_main();
-    }
-
-    pub(in crate::app) fn set_settings_status(&mut self, message: &str) {
-        log::warn!("settings: {message}");
-        let changed = if let Some(settings) = self.settings.as_mut() {
-            settings.status = message.to_owned();
-            settings.status_tone = status_tone_for_text(message);
-            true
-        } else {
-            false
-        };
-        if changed {
-            self.invalidate_main();
-        }
     }
 
     pub(in crate::app) fn refresh_hotkey_ui(&mut self) {
@@ -781,7 +701,7 @@ impl App {
 
     pub(in crate::app) fn on_recording_key(&mut self, virtual_key: u32, modifiers: KeyModifiers) {
         if virtual_key == VK_ESCAPE {
-            self.cancel_recording("已取消录制，仍使用当前生效的热键。");
+            self.cancel_recording();
             return;
         }
         if hotkey::is_modifier_key(virtual_key) {
@@ -795,101 +715,111 @@ impl App {
             return;
         };
         if target.clearable() && matches!(virtual_key, VK_BACK | VK_DELETE) {
-            let label = target.label();
-            let restore = {
-                let Some(settings) = self.settings.as_mut() else {
-                    return;
-                };
-                settings.recording = false;
-                settings.recording_target = None;
-                settings.set_pending(target, None);
-                settings.status = format!("{label}已清空；点击“保存”后生效。");
-                settings.status_tone = SettingsStatusTone::Info;
-                settings.recording_restore
-            };
-            self.invalidate_main();
+            let restore = self.finish_recording();
             if let Err(error) = self.restore_active_hotkeys(restore) {
-                self.set_settings_status(&format!("{label}已清空，但恢复原热键失败：{error}"));
+                self.queue_alert(
+                    "Dimple 快捷键",
+                    &format!("恢复原热键失败，无法清空{}：{error}。", target.label()),
+                );
+                return;
             }
-            log::info!("recorded empty {target:?} hotkey candidate");
+            let mut candidates = self.hotkey_bindings();
+            candidates[target.index()] = None;
+            match self.apply_hotkey_candidates(candidates, true) {
+                Ok(()) => {
+                    if let Some(settings) = self.settings.as_mut() {
+                        settings.set_conflict(target, None);
+                    }
+                    self.invalidate_main();
+                    log::info!("cleared {target:?} hotkey");
+                }
+                Err(error) => {
+                    self.record_hotkey_conflict(target, None, error);
+                }
+            }
             return;
         }
         let candidate = match HotkeyBinding::from_pressed(virtual_key, modifiers) {
             Ok(candidate) => candidate,
             Err(error) => {
-                self.set_settings_status(&format!(
-                    "该组合不可用：{error}。请重新输入，或按 Esc 取消。"
-                ));
+                if let Some(settings) = self.settings.as_mut() {
+                    settings.recording_hint = Some(format!("该组合不可用：{error}，请重新输入。"));
+                }
+                self.invalidate_main();
                 if let Some(handle) = self.main_handle {
                     let _ = handle.focus();
                 }
                 return;
             }
         };
-        let duplicate = self.settings.as_ref().is_some_and(|settings| {
-            pending_hotkey_conflict(
-                target,
-                candidate,
-                [
-                    Some(settings.pending_capture),
-                    settings.pending_pin,
-                    settings.pending_history,
-                    settings.pending_toggle_main,
-                    settings.pending_close_pins,
-                ],
-            )
-        });
-        let restore = {
-            let Some(settings) = self.settings.as_mut() else {
-                return;
-            };
-            settings.recording = false;
-            settings.recording_target = None;
-            settings.set_pending(target, Some(candidate));
-            let recorded = target.recorded_message();
-            if duplicate {
-                settings.status = format!("{recorded}；与其他待保存热键相同，请修改后再保存。");
-                settings.status_tone = SettingsStatusTone::Warning;
-            } else {
-                settings.status = format!("{recorded}；点击“保存”后生效。");
-                settings.status_tone = SettingsStatusTone::Info;
-            }
-            settings.recording_restore
-        };
-        self.invalidate_main();
+        let active = self.hotkey_bindings();
+        let duplicate_of = duplicate_hotkey_field(target, candidate, active);
+        let restore = self.finish_recording();
         if let Err(error) = self.restore_active_hotkeys(restore) {
-            self.set_settings_status(&format!("新组合已记录，但恢复原热键失败：{error}"));
+            self.queue_alert("Dimple 快捷键", &format!("恢复原热键失败：{error}。"));
+            return;
         }
-        log::info!("recorded {target:?} hotkey candidate {candidate}");
+        if let Some(other) = duplicate_of {
+            self.record_hotkey_conflict(
+                target,
+                Some(candidate),
+                format!("与“{}”相同", other.label()),
+            );
+            return;
+        }
+        let mut candidates = self.hotkey_bindings();
+        candidates[target.index()] = Some(candidate);
+        match self.apply_hotkey_candidates(candidates, true) {
+            Ok(()) => {
+                if let Some(settings) = self.settings.as_mut() {
+                    settings.set_conflict(target, None);
+                }
+                self.invalidate_main();
+                log::info!("applied {target:?} hotkey {candidate}");
+            }
+            Err(reason) => {
+                self.record_hotkey_conflict(target, Some(candidate), reason);
+            }
+        }
     }
 
-    pub(in crate::app) fn cancel_recording_if_active(&mut self, message: &str) {
+    fn finish_recording(&mut self) -> [bool; 5] {
+        let Some(settings) = self.settings.as_mut() else {
+            return [false; 5];
+        };
+        settings.recording = false;
+        settings.recording_target = None;
+        settings.recording_hint = None;
+        settings.recording_restore
+    }
+
+    fn record_hotkey_conflict(
+        &mut self,
+        target: HotkeyField,
+        attempted: Option<HotkeyBinding>,
+        reason: String,
+    ) {
+        log::info!(
+            "hotkey conflict for {target:?} {:?}: {reason}",
+            attempted.map(|binding| binding.to_string())
+        );
+        let Some(settings) = self.settings.as_mut() else {
+            return;
+        };
+        if let Some(attempted) = attempted {
+            settings.set_conflict(target, Some(HotkeyConflict { attempted, reason }));
+        }
+        self.invalidate_main();
+    }
+
+    pub(in crate::app) fn cancel_recording_if_active(&mut self) {
         if self
             .settings
             .as_ref()
             .is_some_and(|settings| settings.recording)
         {
-            self.cancel_recording(message);
+            self.cancel_recording();
         }
-    }
-
-    pub(in crate::app) fn settings_dirty(&self) -> bool {
-        let Some(settings) = self.settings.as_ref() else {
-            return false;
-        };
-        settings.recording
-            || settings.pending_capture != self.capture_hotkey
-            || settings.pending_pin != self.pin_hotkey
-            || settings.pending_history != self.history_hotkey
-            || settings.pending_toggle_main != self.toggle_main_hotkey
-            || settings.pending_close_pins != self.close_pins_hotkey
-            || settings.autostart != self.context.config.autostart
-            || settings.hide_ui != self.context.config.hide_ui_on_capture
-            || settings.disable_notifications != self.context.config.disable_notifications
-            || settings.exit_hides_to_tray != self.context.config.exit_button_hides_to_tray
-            || normalize_loupe_zoom(settings.loupe_zoom)
-                != normalize_loupe_zoom(self.context.config.loupe_zoom)
-            || settings.auto_update != self.context.config.check_updates_on_start
     }
 }
 
@@ -901,14 +831,23 @@ pub(in crate::app) fn free_hotkey_id(primary: i32, alternate: i32, active: Optio
     }
 }
 
+#[cfg(test)]
 pub(in crate::app) fn pending_hotkey_conflict(
     target: HotkeyField,
     candidate: HotkeyBinding,
     pending: [Option<HotkeyBinding>; 5],
 ) -> bool {
+    duplicate_hotkey_field(target, candidate, pending).is_some()
+}
+
+fn duplicate_hotkey_field(
+    target: HotkeyField,
+    candidate: HotkeyBinding,
+    bindings: [Option<HotkeyBinding>; 5],
+) -> Option<HotkeyField> {
     HotkeyField::ALL
-        .iter()
-        .any(|field| *field != target && pending[field.index()] == Some(candidate))
+        .into_iter()
+        .find(|field| *field != target && bindings[field.index()] == Some(candidate))
 }
 
 pub(in crate::app) fn hotkey_action_label(index: usize) -> &'static str {
