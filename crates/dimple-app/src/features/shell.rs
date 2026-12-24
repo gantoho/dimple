@@ -9,10 +9,12 @@ use dimple_render::clear_text_raster_cache;
 use dimple_render::overlay::stepped_loupe_zoom;
 use dimple_win::app_ui::{
     HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
-    MAIN_CLIENT_WIDTH_DIP, MainAction, MainControl, MainTab, MainWindowSurface, SettingsControl,
-    SettingsWindowSurface, WindowAction, header_actions_layout, hotkey_layout, main_layout,
-    render_hotkey_window, render_main_window, render_settings_window, scroll_shortcut_rows,
-    settings_layout, tab_bar_layout,
+    MAIN_CLIENT_WIDTH_DIP, MainAction, MainControl, MainTab, MainWindowSurface,
+    SHORTCUTS_CLIENT_HEIGHT_DIP, SHORTCUTS_CLIENT_WIDTH_DIP, SettingsControl,
+    SettingsWindowSurface, ShortcutsLayout, ShortcutsWindowSurface, WindowAction,
+    header_actions_layout, hotkey_layout, main_layout, render_hotkey_window, render_main_window,
+    render_settings_window, render_shortcuts_window, scroll_shortcut_rows, settings_layout,
+    shortcuts_layout, tab_bar_layout,
 };
 use dimple_win::client::present_window_frame;
 use dimple_win::hotkey::HotkeyBinding;
@@ -491,48 +493,6 @@ impl App {
                     }
                 }
             }
-            WindowEventKind::MouseWheel { delta, .. } => {
-                if self.active_tab == MainTab::Hotkey {
-                    let status_visible = self
-                        .settings
-                        .as_ref()
-                        .is_some_and(|settings| !settings.status.is_empty());
-                    let layout = self
-                        .main_handle
-                        .and_then(|handle| {
-                            let size = handle.client_size().ok()?;
-                            Some(hotkey_layout(
-                                size.width,
-                                size.height,
-                                handle.dpi(),
-                                status_visible,
-                            ))
-                        })
-                        .unwrap_or_else(|| {
-                            hotkey_layout(
-                                MAIN_CLIENT_WIDTH_DIP as u32,
-                                MAIN_CLIENT_HEIGHT_DIP as u32,
-                                96,
-                                status_visible,
-                            )
-                        });
-                    let mut changed = false;
-                    if let Some(settings) = self.settings.as_mut() {
-                        let next = scroll_shortcut_rows(
-                            settings.shortcut_scroll,
-                            delta,
-                            layout.shortcut_max_scroll(),
-                        );
-                        if next != settings.shortcut_scroll {
-                            settings.shortcut_scroll = next;
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        self.invalidate_main();
-                    }
-                }
-            }
             WindowEventKind::KeyDown {
                 virtual_key,
                 modifiers,
@@ -669,6 +629,18 @@ impl App {
     }
 
     pub(in crate::app) fn header_surface(&self) -> HeaderSurface {
+        // The hotkey tab counts the configured global hotkeys (ADR-0044).
+        let configured = 1 + [
+            self.pin_hotkey.is_some(),
+            self.history_hotkey.is_some(),
+            self.toggle_main_hotkey.is_some(),
+            self.close_pins_hotkey.is_some(),
+        ]
+        .into_iter()
+        .filter(|configured| *configured)
+        .count() as u32;
+        let mut tab_counts = [None; 3];
+        tab_counts[1] = Some(configured);
         HeaderSurface {
             active_tab: self.active_tab,
             hovered_tab: tab_of(self.main_hovered),
@@ -677,6 +649,7 @@ impl App {
             hovered_action: window_action_of(self.main_hovered),
             pressed_action: window_action_of(self.main_pressed),
             focused_action: window_action_of(self.main_focused),
+            tab_counts,
         }
     }
 
@@ -696,8 +669,26 @@ impl App {
                     self.set_settings_status("托盘不可用，无法隐藏窗口。");
                 }
             }
-            WindowAction::Exit => self.request_exit(),
+            WindowAction::Exit => {
+                if self.context.config.exit_button_hides_to_tray {
+                    self.minimize_to_tray_from_exit_button();
+                } else {
+                    self.request_exit();
+                }
+            }
         }
+    }
+
+    /// Exit button configured as "minimize to tray" (ADR-0046). Falls back to a
+    /// real exit when the tray icon is unavailable so the button always works.
+    fn minimize_to_tray_from_exit_button(&mut self) {
+        if self.tray.is_none() {
+            self.request_exit();
+            return;
+        }
+        self.cancel_recording_if_active("已最小化到托盘，已取消录制。");
+        self.hide_main();
+        self.set_status("已最小化到托盘，主程序仍在运行。");
     }
 
     pub(in crate::app) fn invoke_main_action(&mut self, action: MainAction) {
@@ -718,9 +709,11 @@ impl App {
             return Some(MainControl::Window(action));
         }
         match self.active_tab {
-            MainTab::Home => main_layout(size.width, size.height, dpi)
-                .hit_test(point)
-                .map(MainControl::Home),
+            MainTab::Home => {
+                main_layout(size.width, size.height, dpi, !self.main_status.is_empty())
+                    .hit_test(point)
+                    .map(MainControl::Home)
+            }
             MainTab::Hotkey => {
                 let settings = self.settings.as_ref()?;
                 hotkey_layout(size.width, size.height, dpi, !settings.status.is_empty())
@@ -920,7 +913,6 @@ impl App {
                     hovered: hotkey_control_of(self.main_hovered),
                     pressed: hotkey_control_of(self.main_pressed),
                     focused: hotkey_control_of(self.main_focused),
-                    shortcut_scroll: settings.shortcut_scroll,
                 };
                 render_hotkey_window(&surface)
             }
@@ -938,6 +930,7 @@ impl App {
                     autostart: settings.autostart,
                     hide_ui: settings.hide_ui,
                     disable_notifications: settings.disable_notifications,
+                    exit_hides_to_tray: settings.exit_hides_to_tray,
                     loupe_zoom_label: &loupe_zoom_label,
                     loupe_zoom_decrease_enabled: stepped_loupe_zoom(settings.loupe_zoom, -1)
                         != settings.loupe_zoom,
@@ -1208,7 +1201,199 @@ impl App {
         }
     }
 
+    /// Opens (or focuses) the standalone shortcut-reference dialog (ADR-0045).
+    pub(in crate::app) fn open_shortcuts_dialog(&mut self) {
+        if self.exiting || self.phase != Phase::Idle {
+            return;
+        }
+        if let Some(handle) = self.shortcuts_handle {
+            handle.show();
+            handle.activate();
+            let _ = handle.focus();
+            return;
+        }
+        let weak = self.this.clone();
+        let window = match Window::create(
+            &WindowConfig {
+                title: "Dimple 快捷键一览",
+                bounds: shortcuts_dialog_bounds(),
+                kind: WindowKind::Canvas,
+                visible: false,
+            },
+            move |event| {
+                if let Some(app) = weak.upgrade() {
+                    let effects = {
+                        let mut state = app.borrow_mut();
+                        state.on_shortcuts_event(event);
+                        state.take_effects()
+                    };
+                    for effect in effects {
+                        run_effect(&app, effect);
+                    }
+                }
+            },
+        ) {
+            Ok(window) => window,
+            Err(error) => {
+                log::warn!("failed to create shortcut dialog: {error}");
+                self.set_status("无法打开快捷键一览窗口。");
+                return;
+            }
+        };
+        let handle = window.handle();
+        self.shortcuts_window = Some(window);
+        self.shortcuts_handle = Some(handle);
+        self.shortcuts_scroll = 0;
+        self.shortcuts_wheel_remainder = 0;
+        self.shortcuts_close_hovered = false;
+        self.shortcuts_close_pressed = false;
+        theme::apply_title_bar_theme(handle, self.theme);
+        handle.show();
+        handle.activate();
+        let _ = handle.focus();
+        log::info!("shortcut reference dialog opened");
+    }
+
+    pub(in crate::app) fn close_shortcuts_dialog(&mut self) {
+        if self.shortcuts_window.is_none() {
+            return;
+        }
+        self.shortcuts_handle = None;
+        // Dropping the window destroys its HWND on the UI thread.
+        self.shortcuts_window = None;
+        self.shortcuts_scroll = 0;
+        self.shortcuts_wheel_remainder = 0;
+        self.shortcuts_close_hovered = false;
+        self.shortcuts_close_pressed = false;
+        if self.main_visible {
+            if let Some(handle) = self.main_handle {
+                let _ = handle.focus();
+            }
+        }
+    }
+
+    fn shortcuts_layout_now(&self) -> ShortcutsLayout {
+        self.shortcuts_handle
+            .and_then(|handle| {
+                let size = handle.client_size().ok()?;
+                Some(shortcuts_layout(size.width, size.height, handle.dpi()))
+            })
+            .unwrap_or_else(|| {
+                shortcuts_layout(
+                    SHORTCUTS_CLIENT_WIDTH_DIP as u32,
+                    SHORTCUTS_CLIENT_HEIGHT_DIP as u32,
+                    96,
+                )
+            })
+    }
+
+    fn invalidate_shortcuts_dialog(&self) {
+        if let Some(handle) = self.shortcuts_handle {
+            let _ = handle.invalidate();
+        }
+    }
+
+    fn paint_shortcuts_dialog(&self) {
+        let Some(handle) = self.shortcuts_handle else {
+            return;
+        };
+        let size = match handle.client_size() {
+            Ok(size) => size,
+            Err(error) => {
+                log::warn!("failed to measure shortcut dialog: {error}");
+                return;
+            }
+        };
+        let surface = ShortcutsWindowSurface {
+            width: size.width,
+            height: size.height,
+            dpi: handle.dpi(),
+            theme: self.theme,
+            scroll: self.shortcuts_scroll,
+            close_hovered: self.shortcuts_close_hovered,
+            close_pressed: self.shortcuts_close_pressed,
+            close_focused: false,
+        };
+        match render_shortcuts_window(&surface) {
+            Ok(frame) => {
+                if let Err(error) = present_window_frame(handle, &frame) {
+                    log::warn!("failed to present shortcut dialog: {error}");
+                }
+            }
+            Err(error) => log::warn!("failed to render shortcut dialog: {error}"),
+        }
+    }
+
+    fn on_shortcuts_event(&mut self, event: WindowEvent) {
+        if self.shortcuts_handle.is_none() {
+            return;
+        }
+        match event.kind {
+            WindowEventKind::Paint => self.paint_shortcuts_dialog(),
+            WindowEventKind::Size { .. } | WindowEventKind::DpiChanged { .. } => {
+                self.invalidate_shortcuts_dialog();
+            }
+            WindowEventKind::MouseMove { x, y, .. } => {
+                let point = PointI::new(x, y);
+                let hovered = self.shortcuts_layout_now().hit_test(point);
+                if hovered != self.shortcuts_close_hovered {
+                    self.shortcuts_close_hovered = hovered;
+                    self.invalidate_shortcuts_dialog();
+                }
+            }
+            WindowEventKind::MouseLeave => {
+                if self.shortcuts_close_hovered {
+                    self.shortcuts_close_hovered = false;
+                    self.invalidate_shortcuts_dialog();
+                }
+            }
+            WindowEventKind::MouseDown { x, y, .. } => {
+                if self.shortcuts_layout_now().hit_test(PointI::new(x, y)) {
+                    self.shortcuts_close_pressed = true;
+                    self.invalidate_shortcuts_dialog();
+                }
+            }
+            WindowEventKind::MouseUp { x, y, .. } => {
+                let pressed = std::mem::take(&mut self.shortcuts_close_pressed);
+                if pressed {
+                    self.invalidate_shortcuts_dialog();
+                    if self.shortcuts_layout_now().hit_test(PointI::new(x, y)) {
+                        self.close_shortcuts_dialog();
+                    }
+                }
+            }
+            WindowEventKind::MouseWheel { delta, .. } => {
+                // Precision touchpads and smooth-scroll mice deliver deltas
+                // smaller than one notch (WHEEL_DELTA = 120); accumulate them
+                // so scrolling still works instead of being dropped.
+                const WHEEL_DELTA: i32 = 120;
+                self.shortcuts_wheel_remainder += delta;
+                let notches = self.shortcuts_wheel_remainder / WHEEL_DELTA;
+                if notches == 0 {
+                    return;
+                }
+                self.shortcuts_wheel_remainder -= notches * WHEEL_DELTA;
+                let max_scroll = self.shortcuts_layout_now().max_scroll();
+                let next =
+                    scroll_shortcut_rows(self.shortcuts_scroll, notches * WHEEL_DELTA, max_scroll);
+                if next != self.shortcuts_scroll {
+                    self.shortcuts_scroll = next;
+                    self.invalidate_shortcuts_dialog();
+                }
+            }
+            WindowEventKind::KeyDown { virtual_key, .. }
+                if virtual_key == VK_ESCAPE || virtual_key == VK_RETURN =>
+            {
+                self.close_shortcuts_dialog();
+            }
+            WindowEventKind::Close | WindowEventKind::Minimize => self.close_shortcuts_dialog(),
+            _ => {}
+        }
+    }
+
     pub(in crate::app) fn hide_main(&mut self) {
+        // The dialog belongs to the main window: hiding one hides the other.
+        self.close_shortcuts_dialog();
         if let Some(handle) = self.main_handle {
             handle.hide();
             self.main_visible = false;
@@ -1270,6 +1455,7 @@ impl App {
         self.tray = None;
         self.tray_menu_host = None;
         self.release_history_panel();
+        self.close_shortcuts_dialog();
     }
 
     pub(in crate::app) fn unregister_hotkeys(&mut self, log_errors: bool) {
@@ -1636,4 +1822,28 @@ pub(in crate::app) fn canvas_window_bounds(client_width_dip: i32, client_height_
 
 pub(in crate::app) fn main_window_bounds() -> RectI {
     canvas_window_bounds(MAIN_CLIENT_WIDTH_DIP, MAIN_CLIENT_HEIGHT_DIP)
+}
+
+/// Shortcut dialog sits directly above the main window, right-aligned with it,
+/// clamped into the primary work area (ADR-0045).
+fn shortcuts_dialog_bounds() -> RectI {
+    let main = main_window_bounds();
+    let dialog = canvas_window_bounds(SHORTCUTS_CLIENT_WIDTH_DIP, SHORTCUTS_CLIENT_HEIGHT_DIP);
+    let gap = 12;
+    if let Ok(monitors) = enumerate_monitors() {
+        if let Some(primary) = monitors.iter().find(|monitor| monitor.is_primary) {
+            let work = primary.work_area;
+            let x = (main.right - dialog.width())
+                .clamp(work.left, (work.right - dialog.width()).max(work.left));
+            let y = (main.top - gap - dialog.height())
+                .clamp(work.top, (work.bottom - dialog.height()).max(work.top));
+            return RectI::from_xywh(x, y, dialog.width(), dialog.height());
+        }
+    }
+    RectI::from_xywh(
+        main.left,
+        (main.top - gap - dialog.height()).max(0),
+        dialog.width(),
+        dialog.height(),
+    )
 }

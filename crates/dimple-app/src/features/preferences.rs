@@ -103,13 +103,13 @@ pub(in crate::app) struct SettingsUi {
     pub(in crate::app) autostart: bool,
     pub(in crate::app) hide_ui: bool,
     pub(in crate::app) disable_notifications: bool,
+    pub(in crate::app) exit_hides_to_tray: bool,
     pub(in crate::app) loupe_zoom: i32,
     pub(in crate::app) auto_update: bool,
     pub(in crate::app) update_title: String,
     pub(in crate::app) update_label: String,
     pub(in crate::app) status: String,
     pub(in crate::app) status_tone: SettingsStatusTone,
-    pub(in crate::app) shortcut_scroll: usize,
     pub(in crate::app) recording: bool,
     pub(in crate::app) recording_target: Option<HotkeyField>,
     pub(in crate::app) pending_capture: HotkeyBinding,
@@ -170,13 +170,13 @@ impl App {
             autostart: self.context.config.autostart,
             hide_ui: self.context.config.hide_ui_on_capture,
             disable_notifications: self.context.config.disable_notifications,
+            exit_hides_to_tray: self.context.config.exit_button_hides_to_tray,
             loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom),
             auto_update: self.context.config.check_updates_on_start,
             update_title: format!("当前版本 {}", update::current_version()),
             update_label: self.update_action_label(),
             status: String::new(),
             status_tone: SettingsStatusTone::Info,
-            shortcut_scroll: 0,
             recording: false,
             pending_capture: self.capture_hotkey,
             recording_target: None,
@@ -195,6 +195,7 @@ impl App {
             HotkeyControl::HistoryHotkey => self.begin_hotkey_recording(HotkeyField::History),
             HotkeyControl::ToggleMainHotkey => self.begin_hotkey_recording(HotkeyField::ToggleMain),
             HotkeyControl::ClosePinsHotkey => self.begin_hotkey_recording(HotkeyField::ClosePins),
+            HotkeyControl::ShowShortcuts => self.open_shortcuts_dialog(),
             HotkeyControl::Cancel => self.cancel_settings(),
             HotkeyControl::Save => self.save_settings(),
         }
@@ -217,6 +218,12 @@ impl App {
             SettingsControl::DisableNotifications => {
                 if let Some(settings) = self.settings.as_mut() {
                     settings.disable_notifications = !settings.disable_notifications;
+                }
+                self.invalidate_main();
+            }
+            SettingsControl::ExitProgram | SettingsControl::ExitToTray => {
+                if let Some(settings) = self.settings.as_mut() {
+                    settings.exit_hides_to_tray = matches!(control, SettingsControl::ExitToTray);
                 }
                 self.invalidate_main();
             }
@@ -428,6 +435,7 @@ impl App {
             autostart_target,
             hide_ui_target,
             disable_notifications_target,
+            exit_hides_to_tray_target,
             loupe_zoom_target,
         )) = self.settings.as_ref().map(|settings| {
             (
@@ -442,6 +450,7 @@ impl App {
                 settings.autostart,
                 settings.hide_ui,
                 settings.disable_notifications,
+                settings.exit_hides_to_tray,
                 normalize_loupe_zoom(settings.loupe_zoom),
             )
         })
@@ -604,6 +613,7 @@ impl App {
         new_config.autostart = autostart_target;
         new_config.hide_ui_on_capture = hide_ui_target;
         new_config.disable_notifications = disable_notifications_target;
+        new_config.exit_button_hides_to_tray = exit_hides_to_tray_target;
         new_config.loupe_zoom = loupe_zoom_target;
         if let Some(settings) = self.settings.as_ref() {
             new_config.check_updates_on_start = settings.auto_update;
@@ -675,13 +685,18 @@ impl App {
         } else {
             "已关闭"
         };
+        let exit_button_text = if exit_hides_to_tray_target {
+            "最小化到托盘"
+        } else {
+            "退出主程序"
+        };
         let optional_text = |binding: Option<HotkeyBinding>| {
             binding
                 .map(|binding| binding.to_string())
                 .unwrap_or_else(|| "未设置".to_owned())
         };
         self.set_status(&format!(
-            "设置已保存：截图热键 {candidate}，贴图热键{}，历史热键{}，窗口热键{}，关闭贴图热键{}，开机自启{autostart_text}，截图前自动隐藏窗口{hide_ui_text}，禁止通知{disable_notifications_text}，放大镜倍数{loupe_zoom_target}×。",
+            "设置已保存：截图热键 {candidate}，贴图热键{}，历史热键{}，窗口热键{}，关闭贴图热键{}，开机自启{autostart_text}，截图前自动隐藏窗口{hide_ui_text}，禁止通知{disable_notifications_text}，退出按钮{exit_button_text}，放大镜倍数{loupe_zoom_target}×。",
             optional_text(candidates[1]),
             optional_text(candidates[2]),
             optional_text(candidates[3]),
@@ -871,6 +886,7 @@ impl App {
             || settings.autostart != self.context.config.autostart
             || settings.hide_ui != self.context.config.hide_ui_on_capture
             || settings.disable_notifications != self.context.config.disable_notifications
+            || settings.exit_hides_to_tray != self.context.config.exit_button_hides_to_tray
             || normalize_loupe_zoom(settings.loupe_zoom)
                 != normalize_loupe_zoom(self.context.config.loupe_zoom)
             || settings.auto_update != self.context.config.check_updates_on_start

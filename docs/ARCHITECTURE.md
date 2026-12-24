@@ -144,7 +144,11 @@ crates/
       text_input.rs     原生文本输入（颜色键透明 EDIT、IME 组合布局、右键移动/取消）
       ime.rs            会话期输入法状态保存与恢复
       toolbar.rs        自绘工具栏位图（分层窗口内容）
-      app_ui.rs         自绘主窗口客户区位图（首页、快捷键、设置三个 Tab 页）与复制历史浮层
+      app_ui.rs         自绘主窗口：调色板/字体/GDI 图元/三页布局与帧渲染
+      app_ui/header.rs  全局头部：单层 Tab 行、窗口动作与头部几何
+      app_ui/rows.rs    列表行控件：图标色块、行卡片、选项/动作行、键帽与步进器
+      app_ui/history.rs 复制历史浮层：布局、绘制与帧渲染
+      app_ui/tests.rs   主窗口布局、命中与渲染测试
       client.rs         普通窗口客户区位图提交
       filedialog.rs     系统另存对话框（UI 线程模态）
       layered.rs        分层窗口表面提交
@@ -194,7 +198,7 @@ crates/
 
 `dimple-app` 同时提供库和最小 `main.rs`，以便对应用状态转换、命令和状态机做不依赖真实窗口的测试。功能按垂直切片组织在 `features/` 内；不要按“所有窗口类”“所有 handler”横向拆成难以追踪的层。
 
-上面的文件树是目标模块布局，不要求一个里程碑一次补齐所有文件；尚未实现的功能不要创建空文件占位。当前已实现的模块位于 `dimple-core::{annotation, error, geometry, image}`、`dimple-win::{os, monitor, capture_gdi, window, window_regions, controls, text_input, ime, filedialog, toolbar, app_ui, client, layered, gdi, paths, clipboard, hotkey, theme, pin, tray, single_instance, autostart}`、`dimple-render::{gpu, overlay, annotations, offscreen, text_raster, image_io}` 以及 `dimple-app::{app, cli, config, logging, paths, error, jobs}`（组合根内的功能切片为 `app::features::{capture, editor, history, pin, preferences, shell, update}`，界面外壳为 `app::ui::toolbar`）。已经跑通“控制窗口 → 托盘/截图热键 → 抓屏工作线程 → 单显示器框选 → 工作线程准备 DIBV5+PNG → UI 线程发布剪贴板”的最小路径；单实例互斥、显示窗口/`--capture`/`--settings`/`--pin-clipboard` 转发、按配置注册截图、贴图与历史热键、自绘客户区的单一主窗口（首页/快捷键/设置三页全局 Tab 及并列于 Tab 栏的头部窗口动作，ADR-0008、ADR-0009、ADR-0010、ADR-0011；全局头部品牌区与热键 chip 已移除、Logo 驱动 exe/窗口/托盘图标，ADR-0012；Tab 栏左对齐与 `760 × 320` DIP 紧凑布局，ADR-0013、ADR-0015；主窗口极简视觉与极致精简内容，ADR-0014、ADR-0015；客户区收窄为 `520 × 300` DIP、卡片采用左右行式紧凑布局、快捷键页三热键字段并跟随系统浅/深色主题，ADR-0016、ADR-0017、ADR-0018；含独立快捷键页、热键录制和开机自启）、启动错误托盘通知以及选区 PNG 保存（`Ctrl+S`、系统另存对话框、异步写入）也已接入。截图会话还会在抓屏时快照顶层窗口几何，供悬停自动识别和点击选中；选区确认后会显示独立工具栏，已接入矩形/椭圆/直线/箭头/画笔/荧光笔/马赛克、颜色/线宽切换、撤销/重做、复制、贴图、保存和取消，并把已提交标注渲染进最终复制/保存/贴图图片。贴图已按 ADR-0019 接入截图 `Ctrl+T`/编辑态贴图热键/工具栏贴图、空闲全局热键、托盘菜单与 `--pin-clipboard`，支持剪贴板 PNG/DIBV5/DIB 图片读取、分层窗口/阴影、拖动、左键双击/右键菜单/`Alt+F4` 关闭、`Ctrl`+滚轮缩放、复制、另存为、多贴图及显示器变化回落；编辑态贴图热键在创建贴图后会复用贴图复制任务把最终图片写入剪贴板，便于贴图关闭后继续贴出；同一图片同时只保留一个贴图，重复创建不新增窗口并给出提示。文本工具已接入透明原生 EDIT 输入（输入法候选面板、自动扩展、点击定位光标、右键拖动/取消）与原位重新编辑。
+上面的文件树是目标模块布局，不要求一个里程碑一次补齐所有文件；尚未实现的功能不要创建空文件占位。当前已实现的模块位于 `dimple-core::{annotation, error, geometry, image}`、`dimple-win::{os, monitor, capture_gdi, window, window_regions, controls, text_input, ime, filedialog, toolbar, app_ui, client, layered, gdi, paths, clipboard, hotkey, theme, pin, tray, single_instance, autostart}`、`dimple-render::{gpu, overlay, annotations, offscreen, text_raster, image_io}` 以及 `dimple-app::{app, cli, config, logging, paths, error, jobs}`（组合根内的功能切片为 `app::features::{capture, editor, history, pin, preferences, shell, update}`，界面外壳为 `app::ui::toolbar`）。已经跑通“控制窗口 → 托盘/截图热键 → 抓屏工作线程 → 单显示器框选 → 工作线程准备 DIBV5+PNG → UI 线程发布剪贴板”的最小路径；单实例互斥、显示窗口/`--capture`/`--settings`/`--pin-clipboard` 转发、按配置注册截图、贴图与历史热键、自绘客户区的单一主窗口（首页/快捷键/设置三页全局 Tab 及并列于 Tab 栏的头部窗口动作，ADR-0008、ADR-0009、ADR-0010、ADR-0011；全局头部品牌区与热键 chip 已移除、Logo 驱动 exe/窗口/托盘图标，ADR-0012；Tab 栏左对齐与 `760 × 320` DIP 紧凑布局，ADR-0013、ADR-0015；主窗口极简视觉与极致精简内容，ADR-0014、ADR-0015；客户区收窄为 `520 × 300` DIP、卡片采用左右行式紧凑布局、快捷键页三热键字段并跟随系统浅/深色主题，ADR-0016、ADR-0017、ADR-0018；含独立快捷键页、热键录制和开机自启；主窗口按 ADR-0044 改为 `400 × 480` DIP 的工具箱式列表视觉（单层头部：下划线式 Tab、已配置热键计数与图标式窗口动作；每行一张带彩色图标色块的列表卡片；品牌 logo/名称区与内嵌快捷键参考卡片已按 ADR-0045 移除，logo 仅用于 exe/任务栏/托盘图标，快捷键一览改为从快捷键页底栏打开的独立自绘弹窗）、启动错误托盘通知以及选区 PNG 保存（`Ctrl+S`、系统另存对话框、异步写入）也已接入。截图会话还会在抓屏时快照顶层窗口几何，供悬停自动识别和点击选中；选区确认后会显示独立工具栏，已接入矩形/椭圆/直线/箭头/画笔/荧光笔/马赛克、颜色/线宽切换、撤销/重做、复制、贴图、保存和取消，并把已提交标注渲染进最终复制/保存/贴图图片。贴图已按 ADR-0019 接入截图 `Ctrl+T`/编辑态贴图热键/工具栏贴图、空闲全局热键、托盘菜单与 `--pin-clipboard`，支持剪贴板 PNG/DIBV5/DIB 图片读取、分层窗口/阴影、拖动、左键双击/右键菜单/`Alt+F4` 关闭、`Ctrl`+滚轮缩放、复制、另存为、多贴图及显示器变化回落；编辑态贴图热键在创建贴图后会复用贴图复制任务把最终图片写入剪贴板，便于贴图关闭后继续贴出；同一图片同时只保留一个贴图，重复创建不新增窗口并给出提示。文本工具已接入透明原生 EDIT 输入（输入法候选面板、自动扩展、点击定位光标、右键拖动/取消）与原位重新编辑。
 
 ### 3.2 依赖与 FFI 规则
 

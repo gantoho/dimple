@@ -67,6 +67,10 @@ pub struct AppConfig {
     /// Default magnifier zoom for new capture/pin edit sessions (ADR-0032).
     /// Normalized to a supported level when loaded or used.
     pub loupe_zoom: i32,
+    /// When true, the main window's "退出" button hides to the tray instead of
+    /// exiting the process (ADR-0046). Off by default so the button keeps
+    /// exiting the program; the tray menu "退出" always exits.
+    pub exit_button_hides_to_tray: bool,
 }
 
 impl Default for AppConfig {
@@ -81,6 +85,7 @@ impl Default for AppConfig {
             pending_update: None,
             disable_notifications: false,
             loupe_zoom: LOUPE_DEFAULT_ZOOM,
+            exit_button_hides_to_tray: false,
         }
     }
 }
@@ -281,6 +286,7 @@ mod tests {
         assert_eq!(config.hotkeys.close_pins.as_deref(), Some("Alt+X"));
         assert!(!config.autostart);
         assert!(config.hide_ui_on_capture);
+        assert!(!config.exit_button_hides_to_tray);
     }
 
     #[test]
@@ -296,6 +302,7 @@ mod tests {
         config.hotkeys.close_pins = Some("Ctrl+Alt+X".to_owned());
         config.autostart = true;
         config.hide_ui_on_capture = false;
+        config.exit_button_hides_to_tray = true;
         config.save(&path).expect("save config");
 
         let loaded = AppConfig::load(&path).expect("load config");

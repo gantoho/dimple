@@ -34,70 +34,56 @@ use crate::util::wide_string;
 
 const SS: i32 = 4;
 
-/// 460 DIP keeps the header actions clear of the tab strip (tabs end at 240,
-/// the right action group spans 170 + 24 margin) while staying narrow.
-pub const MAIN_CLIENT_WIDTH_DIP: i32 = 300;
-/// Shared height (ADR-0040, ADR-0041): fits the hotkey page with five hotkey
-/// rows, a visible status card (five shortcut rows) and the settings page with
-/// the update card and magnifier zoom row.
-pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 456;
+/// Window width (ADR-0044): fits the tabs and the five 52 DIP hotkey rows
+/// with their keycaps.
+pub const MAIN_CLIENT_WIDTH_DIP: i32 = 400;
+/// Shared height (ADR-0045): header (48) + content rows + status strip +
+/// footer. The shortcut reference lives in its own dialog.
+pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 480;
 pub const SETTINGS_CLIENT_WIDTH_DIP: i32 = MAIN_CLIENT_WIDTH_DIP;
 pub const SETTINGS_CLIENT_HEIGHT_DIP: i32 = MAIN_CLIENT_HEIGHT_DIP;
-/// Fixed width of the history list card in the full-screen overlay (ADR-0035).
-pub const HISTORY_LIST_WIDTH_DIP: i32 = 340;
-/// Matches the screenshot selection mask (`DIM_COLOR` alpha 0.45).
-pub const HISTORY_OVERLAY_BACKDROP_ALPHA: u8 = 115;
-/// Fixed square slot for per-row image thumbnails (ADR-0036).
-pub const HISTORY_THUMBNAIL_SLOT_DIP: i32 = 64;
-const HISTORY_OVERLAY_SUPERSAMPLE_MAX_PIXELS: u64 = 3_000_000;
-const HISTORY_OVERLAY_MARGIN_DIP: i32 = 16;
-const HISTORY_CARD_GAP_DIP: i32 = 12;
-const HISTORY_LIST_PADDING_DIP: i32 = 12;
-const HISTORY_HEADER_HEIGHT_DIP: i32 = 32;
-const HISTORY_HEADER_GAP_DIP: i32 = 10;
-const HISTORY_ROW_HEIGHT_DIP: i32 = 80;
-const HISTORY_ROW_GAP_DIP: i32 = 4;
-const HISTORY_MAX_VISIBLE_ROWS: usize = 16;
-const HISTORY_PREVIEW_PADDING_DIP: i32 = 16;
-const HISTORY_PREVIEW_HEADER_DIP: i32 = 24;
-const HISTORY_PREVIEW_HEADER_GAP_DIP: i32 = 8;
-const HISTORY_PREVIEW_STATUS_DIP: i32 = 20;
-const HISTORY_PREVIEW_SECTION_GAP_DIP: i32 = 8;
-const HISTORY_BUTTON_HEIGHT_DIP: i32 = 32;
-const HISTORY_CLEAR_WIDTH_DIP: i32 = 92;
-const HISTORY_CLOSE_WIDTH_DIP: i32 = 56;
-const HISTORY_ACTION_GAP_DIP: i32 = 8;
-const HISTORY_DELETE_WIDTH_DIP: i32 = 76;
-const HISTORY_PIN_WIDTH_DIP: i32 = 88;
-const CARD_TOP_DIP: i32 = 48;
-const CARD_PADDING_DIP: i32 = 14;
-const CARD_CONTROL_INSET_DIP: i32 = 12;
+/// Inner padding of a row card (tile start offset).
+const CARD_PADDING_DIP: i32 = 10;
+/// Right inset of a row's trailing control.
+const CARD_CONTROL_INSET_DIP: i32 = 10;
+/// Gap between the row tile and its text block, and between text and control.
 const CARD_LABEL_GAP_DIP: i32 = 10;
-const STATUS_HEIGHT_DIP: i32 = 52;
-const SHORTCUT_CARD_TITLE_DIP: i32 = 16;
-const SHORTCUT_CARD_TITLE_GAP_DIP: i32 = 1;
+const STATUS_HEIGHT_DIP: i32 = 44;
 const SHORTCUT_CARD_PADDING_DIP: i32 = 5;
 const SHORTCUT_CARD_SIDE_PADDING_DIP: i32 = 12;
 const SHORTCUT_ROW_HEIGHT_DIP: i32 = 15;
 const SHORTCUT_WHEEL_ROWS_PER_NOTCH: i32 = 2;
 /// Page side margin (single source for every page).
-const CONTENT_MARGIN_DIP: i32 = 12;
-/// Vertical gap between stacked blocks (cards, status, header).
+const CONTENT_MARGIN_DIP: i32 = 14;
+/// Vertical gap between stacked rows and blocks.
 const CARD_GAP_DIP: i32 = 6;
-/// Tab strip geometry inside the header.
-const HEADER_BAR_TOP_DIP: i32 = 8;
-const HEADER_BAR_WIDTH_DIP: i32 = 156;
-const HEADER_BAR_HEIGHT_DIP: i32 = 28;
-/// Icon window-action buttons (compact enough to coexist with the tabs).
-const ACTION_ICON_DIP: i32 = 26;
-const ACTION_GAP_DIP: i32 = 4;
 /// Shared footer button geometry.
 const FOOTER_BUTTON_HEIGHT_DIP: i32 = 30;
 const FOOTER_CANCEL_WIDTH_DIP: i32 = 72;
-const FOOTER_SAVE_WIDTH_DIP: i32 = 88;
+const FOOTER_SAVE_WIDTH_DIP: i32 = 96;
 const FOOTER_BUTTON_GAP_DIP: i32 = 6;
 /// Distance from the window bottom to the footer buttons.
 const FOOTER_BOTTOM_DIP: i32 = 10;
+/// Row card metrics: hotkey rows, the home hero row and settings rows.
+const ROW_HEIGHT_DIP: i32 = 52;
+const HOME_ROW_HEIGHT_DIP: i32 = 64;
+const SETTINGS_ROW_HEIGHT_DIP: i32 = 42;
+const SETTINGS_ROW_GAP_DIP: i32 = 5;
+const ROW_TILE_DIP: i32 = 30;
+const HOME_TILE_DIP: i32 = 36;
+const ROW_RADIUS_DIP: f32 = 10.0;
+const KEYCAP_WIDTH_DIP: i32 = 132;
+const KEYCAP_HEIGHT_DIP: i32 = 32;
+/// First content row: header plus one card gap.
+const CONTENT_TOP_DIP: i32 = HEADER_HEIGHT_DIP + CARD_GAP_DIP * 2;
+
+/// Per-row icon tints (ADR-0044), mixed with the card background at draw time.
+const TINT_BLUE: COLORREF = rgb(0x3B, 0x82, 0xF6);
+const TINT_VIOLET: COLORREF = rgb(0xA8, 0x55, 0xF7);
+const TINT_TEAL: COLORREF = rgb(0x14, 0xB8, 0xA6);
+const TINT_AMBER: COLORREF = rgb(0xF5, 0x9E, 0x0B);
+const TINT_RED: COLORREF = rgb(0xEF, 0x44, 0x44);
+const TINT_GREEN: COLORREF = rgb(0x22, 0xC5, 0x5E);
 
 const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
     COLORREF((red as u32) | ((green as u32) << 8) | ((blue as u32) << 16))
@@ -140,8 +126,7 @@ struct Palette {
     key_pressed_bg: COLORREF,
     key_normal_border: COLORREF,
     key_hover_border: COLORREF,
-    tab_hover_bg: COLORREF,
-    tab_pressed_bg: COLORREF,
+    strip_bg: COLORREF,
     selection_bg: COLORREF,
     preview_bg: COLORREF,
     text_disabled: COLORREF,
@@ -149,11 +134,11 @@ struct Palette {
 
 impl Palette {
     const LIGHT: Self = Self {
-        bg: rgb(0xF5, 0xF6, 0xF8),
+        bg: rgb(0xF2, 0xF3, 0xF5),
         card_bg: rgb(0xFF, 0xFF, 0xFF),
-        card_border: rgb(0xE2, 0xE6, 0xEC),
+        card_border: rgb(0xE1, 0xE4, 0xE9),
         text_primary: rgb(0x1F, 0x23, 0x28),
-        text_secondary: rgb(0x57, 0x60, 0x6A),
+        text_secondary: rgb(0x5B, 0x64, 0x70),
         accent: rgb(0x2F, 0x7C, 0xF6),
         accent_hover: rgb(0x43, 0x8B, 0xFA),
         accent_pressed: rgb(0x25, 0x68, 0xD8),
@@ -163,13 +148,13 @@ impl Palette {
         button_border: rgb(0xD9, 0xDE, 0xE6),
         button_hover_bg: rgb(0xF7, 0xF8, 0xFA),
         button_hover_border: rgb(0xC7, 0xD0, 0xDC),
-        button_pressed_bg: rgb(0xEE, 0xF1, 0xF5),
-        row_hover_bg: rgb(0xF4, 0xF5, 0xF7),
-        row_pressed_bg: rgb(0xEC, 0xEE, 0xF2),
+        button_pressed_bg: rgb(0xEE, 0xF0, 0xF4),
+        row_hover_bg: rgb(0xF7, 0xF8, 0xFA),
+        row_pressed_bg: rgb(0xEE, 0xF0, 0xF4),
         danger: rgb(0xB4, 0x23, 0x18),
         danger_soft: rgb(0xFD, 0xF1, 0xEF),
         danger_pressed: rgb(0xFA, 0xE3, 0xDF),
-        divider: rgb(0xE9, 0xEC, 0xF0),
+        divider: rgb(0xE6, 0xE9, 0xED),
         checkbox_border: rgb(0xC2, 0xC9, 0xD3),
         checkbox_hover_border: rgb(0x9C, 0xB7, 0xDC),
         warning_icon: rgb(0xD9, 0x77, 0x06),
@@ -184,37 +169,36 @@ impl Palette {
         key_pressed_bg: rgb(0xE8, 0xEB, 0xEF),
         key_normal_border: rgb(0xDD, 0xE1, 0xE7),
         key_hover_border: rgb(0xC7, 0xD0, 0xDC),
-        tab_hover_bg: rgb(0xEC, 0xEE, 0xF2),
-        tab_pressed_bg: rgb(0xE2, 0xE5, 0xEA),
+        strip_bg: rgb(0xE9, 0xEB, 0xEF),
         selection_bg: rgb(0xE7, 0xF0, 0xFE),
         preview_bg: rgb(0xF1, 0xF3, 0xF6),
         text_disabled: rgb(0x9A, 0xA2, 0xAD),
     };
 
     const DARK: Self = Self {
-        bg: rgb(0x1B, 0x1D, 0x21),
-        card_bg: rgb(0x24, 0x27, 0x2D),
-        card_border: rgb(0x34, 0x38, 0x40),
-        text_primary: rgb(0xE8, 0xEA, 0xED),
-        text_secondary: rgb(0xA8, 0xAE, 0xB8),
+        bg: rgb(0x17, 0x18, 0x1B),
+        card_bg: rgb(0x21, 0x23, 0x28),
+        card_border: rgb(0x2B, 0x2D, 0x33),
+        text_primary: rgb(0xED, 0xEE, 0xF0),
+        text_secondary: rgb(0x9A, 0xA0, 0xA9),
         accent: rgb(0x2F, 0x7C, 0xF6),
         accent_hover: rgb(0x43, 0x8B, 0xFA),
         accent_pressed: rgb(0x25, 0x68, 0xD8),
         accent_text: rgb(0x86, 0xB9, 0xFF),
         focus_ring: rgb(0x5B, 0x86, 0xCC),
-        button_bg: rgb(0x24, 0x27, 0x2D),
+        button_bg: rgb(0x21, 0x23, 0x28),
         button_border: rgb(0x3A, 0x3F, 0x48),
         button_hover_bg: rgb(0x2C, 0x30, 0x38),
         button_hover_border: rgb(0x4A, 0x51, 0x5C),
         button_pressed_bg: rgb(0x33, 0x38, 0x42),
-        row_hover_bg: rgb(0x2B, 0x2F, 0x36),
-        row_pressed_bg: rgb(0x32, 0x37, 0x40),
+        row_hover_bg: rgb(0x28, 0x2B, 0x31),
+        row_pressed_bg: rgb(0x2F, 0x32, 0x3A),
         danger: rgb(0xF9, 0x70, 0x66),
         danger_soft: rgb(0x3A, 0x20, 0x20),
         danger_pressed: rgb(0x4A, 0x26, 0x26),
-        divider: rgb(0x33, 0x37, 0x3E),
-        checkbox_border: rgb(0x59, 0x61, 0x6D),
-        checkbox_hover_border: rgb(0x7B, 0xA6, 0xE8),
+        divider: rgb(0x2A, 0x2C, 0x31),
+        checkbox_border: rgb(0x4A, 0x51, 0x5C),
+        checkbox_hover_border: rgb(0x6E, 0x8F, 0xC0),
         warning_icon: rgb(0xF0, 0xA4, 0x3A),
         warning_text: rgb(0xF2, 0xB4, 0x5C),
         status_dot: rgb(0x2F, 0x7C, 0xF6),
@@ -222,13 +206,12 @@ impl Palette {
         recording_caption: rgb(0xE3, 0xEE, 0xFF),
         recording_value: rgb(0xFF, 0xFF, 0xFF),
         key_normal_caption: rgb(0x8E, 0x96, 0xA3),
-        key_normal_bg: rgb(0x2B, 0x2F, 0x36),
-        key_hover_bg: rgb(0x32, 0x37, 0x40),
-        key_pressed_bg: rgb(0x3A, 0x40, 0x4A),
-        key_normal_border: rgb(0x3B, 0x41, 0x4B),
+        key_normal_bg: rgb(0x26, 0x29, 0x30),
+        key_hover_bg: rgb(0x2D, 0x31, 0x3A),
+        key_pressed_bg: rgb(0x34, 0x39, 0x44),
+        key_normal_border: rgb(0x36, 0x3A, 0x41),
         key_hover_border: rgb(0x52, 0x5B, 0x68),
-        tab_hover_bg: rgb(0x2C, 0x30, 0x38),
-        tab_pressed_bg: rgb(0x34, 0x39, 0x43),
+        strip_bg: rgb(0x1F, 0x21, 0x25),
         selection_bg: rgb(0x22, 0x33, 0x4D),
         preview_bg: rgb(0x1E, 0x21, 0x26),
         text_disabled: rgb(0x6B, 0x72, 0x7D),
@@ -280,30 +263,6 @@ impl MainTab {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct TabBarLayout {
-    pub bar: RectI,
-    pub home: RectI,
-    pub hotkey: RectI,
-    pub settings: RectI,
-}
-
-impl TabBarLayout {
-    pub fn rect(&self, tab: MainTab) -> RectI {
-        match tab {
-            MainTab::Home => self.home,
-            MainTab::Hotkey => self.hotkey,
-            MainTab::Settings => self.settings,
-        }
-    }
-
-    pub fn hit_test(&self, point: PointI) -> Option<MainTab> {
-        MainTab::ALL
-            .into_iter()
-            .find(|tab| self.rect(*tab).contains_point(point))
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MainAction {
     StartCapture,
@@ -311,62 +270,6 @@ pub enum MainAction {
 
 impl MainAction {
     pub const ALL: [MainAction; 1] = [MainAction::StartCapture];
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowAction {
-    HideToTray,
-    Exit,
-}
-
-impl WindowAction {
-    pub const ALL: [WindowAction; 2] = [WindowAction::HideToTray, WindowAction::Exit];
-
-    pub fn next(self, backwards: bool) -> Self {
-        let count = Self::ALL.len();
-        let index = Self::ALL
-            .iter()
-            .position(|action| *action == self)
-            .unwrap_or(0);
-        let next = if backwards {
-            (index + count - 1) % count
-        } else {
-            (index + 1) % count
-        };
-        Self::ALL[next]
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct HeaderActionsLayout {
-    pub hide: RectI,
-    pub exit: RectI,
-}
-
-impl HeaderActionsLayout {
-    pub fn rect(&self, action: WindowAction) -> RectI {
-        match action {
-            WindowAction::HideToTray => self.hide,
-            WindowAction::Exit => self.exit,
-        }
-    }
-
-    pub fn hit_test(&self, point: PointI) -> Option<WindowAction> {
-        WindowAction::ALL
-            .into_iter()
-            .find(|action| self.rect(*action).contains_point(point))
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct HeaderSurface {
-    pub active_tab: MainTab,
-    pub hovered_tab: Option<MainTab>,
-    pub pressed_tab: Option<MainTab>,
-    pub focused_tab: Option<MainTab>,
-    pub hovered_action: Option<WindowAction>,
-    pub pressed_action: Option<WindowAction>,
-    pub focused_action: Option<WindowAction>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -411,17 +314,20 @@ pub enum HotkeyControl {
     HistoryHotkey,
     ToggleMainHotkey,
     ClosePinsHotkey,
+    /// Opens the standalone shortcut-reference dialog (ADR-0045).
+    ShowShortcuts,
     Cancel,
     Save,
 }
 
 impl HotkeyControl {
-    pub const TAB_ORDER: [HotkeyControl; 7] = [
+    pub const TAB_ORDER: [HotkeyControl; 8] = [
         HotkeyControl::Hotkey,
         HotkeyControl::PinHotkey,
         HotkeyControl::HistoryHotkey,
         HotkeyControl::ToggleMainHotkey,
         HotkeyControl::ClosePinsHotkey,
+        HotkeyControl::ShowShortcuts,
         HotkeyControl::Cancel,
         HotkeyControl::Save,
     ];
@@ -453,16 +359,18 @@ pub struct HotkeyLayout {
     pub toggle_main_hotkey_title: RectI,
     pub close_pins_hotkey: RectI,
     pub close_pins_hotkey_title: RectI,
+    pub shortcuts: RectI,
     pub cancel: RectI,
     pub save: RectI,
-    hotkey_card: RectI,
+    hotkey_cards: [RectI; 5],
     status_card: RectI,
-    shortcuts_card: RectI,
-    shortcuts_viewport: RectI,
-    shortcut_row_height: i32,
 }
 
 impl HotkeyLayout {
+    /// Row card behind the hotkey keycap at `CONTROL_ORDER[index]`.
+    pub fn row_card(&self, index: usize) -> RectI {
+        self.hotkey_cards.get(index).copied().unwrap_or_default()
+    }
     pub fn rect(&self, control: HotkeyControl) -> RectI {
         match control {
             HotkeyControl::Hotkey => self.hotkey,
@@ -470,6 +378,7 @@ impl HotkeyLayout {
             HotkeyControl::HistoryHotkey => self.history_hotkey,
             HotkeyControl::ToggleMainHotkey => self.toggle_main_hotkey,
             HotkeyControl::ClosePinsHotkey => self.close_pins_hotkey,
+            HotkeyControl::ShowShortcuts => self.shortcuts,
             HotkeyControl::Cancel => self.cancel,
             HotkeyControl::Save => self.save,
         }
@@ -479,17 +388,6 @@ impl HotkeyLayout {
         HotkeyControl::TAB_ORDER
             .into_iter()
             .find(|control| self.rect(*control).contains_point(point))
-    }
-
-    pub fn shortcut_visible_rows(&self) -> usize {
-        if self.shortcut_row_height <= 0 {
-            return 0;
-        }
-        (self.shortcuts_viewport.height().max(0) / self.shortcut_row_height) as usize
-    }
-
-    pub fn shortcut_max_scroll(&self) -> usize {
-        shortcuts::fixed_shortcut_row_count().saturating_sub(self.shortcut_visible_rows())
     }
 }
 
@@ -540,7 +438,6 @@ pub struct HotkeyWindowSurface<'a> {
     pub hovered: Option<HotkeyControl>,
     pub pressed: Option<HotkeyControl>,
     pub focused: Option<HotkeyControl>,
-    pub shortcut_scroll: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -548,6 +445,8 @@ pub enum SettingsControl {
     Autostart,
     HideUi,
     DisableNotifications,
+    ExitProgram,
+    ExitToTray,
     LoupeZoomDecrease,
     LoupeZoomIncrease,
     Update,
@@ -557,10 +456,12 @@ pub enum SettingsControl {
 }
 
 impl SettingsControl {
-    pub const TAB_ORDER: [SettingsControl; 9] = [
+    pub const TAB_ORDER: [SettingsControl; 11] = [
         SettingsControl::Autostart,
         SettingsControl::HideUi,
         SettingsControl::DisableNotifications,
+        SettingsControl::ExitProgram,
+        SettingsControl::ExitToTray,
         SettingsControl::LoupeZoomDecrease,
         SettingsControl::LoupeZoomIncrease,
         SettingsControl::Update,
@@ -595,6 +496,9 @@ pub struct SettingsLayout {
     pub autostart: RectI,
     pub hide_ui: RectI,
     pub disable_notifications: RectI,
+    pub exit_action: RectI,
+    pub exit_program: RectI,
+    pub exit_tray: RectI,
     pub loupe_zoom: RectI,
     pub loupe_zoom_decrease: RectI,
     pub loupe_zoom_increase: RectI,
@@ -603,8 +507,6 @@ pub struct SettingsLayout {
     pub auto_update: RectI,
     pub cancel: RectI,
     pub save: RectI,
-    options_card: RectI,
-    update_card: RectI,
     status_card: RectI,
 }
 
@@ -614,6 +516,8 @@ impl SettingsLayout {
             SettingsControl::Autostart => self.autostart,
             SettingsControl::HideUi => self.hide_ui,
             SettingsControl::DisableNotifications => self.disable_notifications,
+            SettingsControl::ExitProgram => self.exit_program,
+            SettingsControl::ExitToTray => self.exit_tray,
             SettingsControl::LoupeZoomDecrease => self.loupe_zoom_decrease,
             SettingsControl::LoupeZoomIncrease => self.loupe_zoom_increase,
             SettingsControl::Update => self.update,
@@ -640,6 +544,9 @@ pub struct SettingsWindowSurface<'a> {
     pub autostart: bool,
     pub hide_ui: bool,
     pub disable_notifications: bool,
+    /// Draft choice for the header "退出" button: true hides to tray, false
+    /// exits the program (ADR-0046).
+    pub exit_hides_to_tray: bool,
     /// Draft zoom shown in the stepper, e.g. `8×`.
     pub loupe_zoom_label: &'a str,
     pub loupe_zoom_decrease_enabled: bool,
@@ -654,122 +561,6 @@ pub struct SettingsWindowSurface<'a> {
     pub hovered: Option<SettingsControl>,
     pub pressed: Option<SettingsControl>,
     pub focused: Option<SettingsControl>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HistoryAction {
-    Clear,
-    Close,
-    Select(usize),
-    Delete,
-    Pin,
-}
-
-#[derive(Clone, Debug)]
-pub struct HistoryPanelLayout {
-    pub list_rect: RectI,
-    pub preview_rect: RectI,
-    pub preview_image_rect: RectI,
-    pub preview_status_rect: RectI,
-    rows_rect: RectI,
-    clear_button: RectI,
-    close_button: RectI,
-    delete_button: RectI,
-    pin_button: RectI,
-    row_start: usize,
-    rows: Vec<RectI>,
-}
-
-impl HistoryPanelLayout {
-    pub fn visible_rows(&self) -> usize {
-        self.rows.len()
-    }
-
-    pub fn row_start(&self) -> usize {
-        self.row_start
-    }
-
-    pub fn hit_test(&self, point: PointI) -> Option<HistoryAction> {
-        let buttons = [
-            (self.clear_button, HistoryAction::Clear),
-            (self.close_button, HistoryAction::Close),
-            (self.delete_button, HistoryAction::Delete),
-            (self.pin_button, HistoryAction::Pin),
-        ];
-        if let Some((_, action)) = buttons
-            .into_iter()
-            .find(|(rect, _)| rect.contains_point(point))
-        {
-            return Some(action);
-        }
-        self.rows
-            .iter()
-            .position(|rect| rect.contains_point(point))
-            .map(|offset| HistoryAction::Select(self.row_start + offset))
-    }
-
-    pub fn is_backdrop_point(&self, point: PointI) -> bool {
-        !self.list_rect.contains_point(point) && !self.preview_rect.contains_point(point)
-    }
-
-    pub fn rect(&self, action: HistoryAction) -> RectI {
-        match action {
-            HistoryAction::Clear => self.clear_button,
-            HistoryAction::Close => self.close_button,
-            HistoryAction::Delete => self.delete_button,
-            HistoryAction::Pin => self.pin_button,
-            HistoryAction::Select(index) => {
-                if index < self.row_start {
-                    return RectI::default();
-                }
-                self.rows
-                    .get(index - self.row_start)
-                    .copied()
-                    .unwrap_or_default()
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HistoryPanelRow<'a> {
-    pub badge: &'a str,
-    pub title: &'a str,
-    pub meta: &'a str,
-    pub thumbnail: Option<&'a Bitmap>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum HistoryPreviewContent<'a> {
-    Image {
-        bitmap: Option<&'a Bitmap>,
-        loading: bool,
-    },
-    Text {
-        text: &'a str,
-    },
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct HistoryPanelSurface<'a> {
-    pub width: u32,
-    pub height: u32,
-    pub dpi: u32,
-    pub theme: Theme,
-    pub rows: &'a [HistoryPanelRow<'a>],
-    pub scroll: usize,
-    pub selected: Option<usize>,
-    pub hovered: Option<HistoryAction>,
-    pub pressed: Option<HistoryAction>,
-    pub clear_confirm: bool,
-    pub clear_enabled: bool,
-    pub delete_enabled: bool,
-    pub pin_enabled: bool,
-    pub status: &'a str,
-    pub preview_title: &'a str,
-    pub preview_meta: &'a str,
-    pub preview: Option<HistoryPreviewContent<'a>>,
-    pub backdrop: Option<&'a Bitmap>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -807,7 +598,7 @@ const HOTKEY_ORDER: [MainControl; 12] = [
     MainControl::Hotkey(HotkeyControl::Save),
 ];
 
-const SETTINGS_ORDER: [MainControl; 14] = [
+const SETTINGS_ORDER: [MainControl; 16] = [
     MainControl::Tab(MainTab::Home),
     MainControl::Tab(MainTab::Hotkey),
     MainControl::Tab(MainTab::Settings),
@@ -816,6 +607,8 @@ const SETTINGS_ORDER: [MainControl; 14] = [
     MainControl::Setting(SettingsControl::Autostart),
     MainControl::Setting(SettingsControl::HideUi),
     MainControl::Setting(SettingsControl::DisableNotifications),
+    MainControl::Setting(SettingsControl::ExitProgram),
+    MainControl::Setting(SettingsControl::ExitToTray),
     MainControl::Setting(SettingsControl::LoupeZoomDecrease),
     MainControl::Setting(SettingsControl::LoupeZoomIncrease),
     MainControl::Setting(SettingsControl::Update),
@@ -866,107 +659,40 @@ fn dip_px(value: i32, dpi: u32) -> i32 {
     ((scaled + 48) / 96) as i32
 }
 
-struct HeaderRects {
-    tabs: TabBarLayout,
-    actions: HeaderActionsLayout,
+/// Shared list-card geometry for the shortcut reference card (ADR-0044).
+fn shortcut_viewport(card: RectI, dpi: u32) -> RectI {
+    let side = dip_px(SHORTCUT_CARD_SIDE_PADDING_DIP, dpi);
+    let padding = dip_px(SHORTCUT_CARD_PADDING_DIP, dpi);
+    let left = card.left + side;
+    let right = (card.right - side).max(left);
+    // The dialog title bar already names the list, so the card has no header.
+    let top = (card.top + padding).min(card.bottom);
+    let bottom = (card.bottom - padding).max(top);
+    RectI::new(left, top, right, bottom)
 }
 
-fn header_rects(width: u32, dpi: u32) -> HeaderRects {
-    let dpi = dpi.max(96);
-    let width_i = i32::try_from(width).unwrap_or(0).max(0);
-    let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
-    let content_left = margin;
-    let content_right = (width_i - margin).max(content_left);
-
-    let bar_width = dip_px(HEADER_BAR_WIDTH_DIP, dpi);
-    let bar_height = dip_px(HEADER_BAR_HEIGHT_DIP, dpi);
-    let bar_left = content_left.min((content_right - bar_width).max(content_left));
-    let bar_top = dip_px(HEADER_BAR_TOP_DIP, dpi);
-    let bar = RectI::new(
-        bar_left,
-        bar_top,
-        (bar_left + bar_width).min(content_right),
-        bar_top + bar_height,
-    );
-    let padding = dip_px(3, dpi);
-    let inner_left = bar.left + padding;
-    let inner_right = (bar.right - padding).max(inner_left);
-    let inner_top = bar.top + padding;
-    let inner_bottom = (bar.bottom - padding).max(inner_top);
-    let inner_width = (inner_right - inner_left).max(0);
-    let tab_width = inner_width / 3;
-    let home = RectI::new(inner_left, inner_top, inner_left + tab_width, inner_bottom);
-    let hotkey = RectI::new(home.right, inner_top, home.right + tab_width, inner_bottom);
-    let settings = RectI::new(hotkey.right, inner_top, inner_right, inner_bottom);
-    let tabs = TabBarLayout {
-        bar,
-        home,
-        hotkey,
-        settings,
-    };
-
-    let action_height = dip_px(ACTION_ICON_DIP, dpi);
-    let action_top = bar_top + (bar_height - action_height).max(0) / 2;
-    let hide_width = dip_px(ACTION_ICON_DIP, dpi);
-    let exit_width = dip_px(ACTION_ICON_DIP, dpi);
-    let action_gap = dip_px(ACTION_GAP_DIP, dpi);
-    let actions_width = hide_width + action_gap + exit_width;
-    let hide_left = (content_right - actions_width).max(content_left);
-    let hide = RectI::new(
-        hide_left,
-        action_top,
-        (hide_left + hide_width).min(content_right),
-        action_top + action_height,
-    );
-    let exit_left = (hide.right + action_gap).min(content_right);
-    let exit = RectI::new(
-        exit_left,
-        action_top,
-        (exit_left + exit_width).min(content_right),
-        action_top + action_height,
-    );
-    // Below the tab strip's clearance the action group would sit on top of
-    // the tabs; it collapses to empty rects instead (render skips them and
-    // hit-testing misses), and the tray menu keeps both functions (spec 7.1).
-    let clearance = bar.right + dip_px(12, dpi);
-    let actions = if hide.left < clearance {
-        let empty = RectI::new(hide_left, action_top, hide_left, action_top + action_height);
-        HeaderActionsLayout {
-            hide: empty,
-            exit: RectI::new(exit_left, action_top, exit_left, action_top + action_height),
-        }
-    } else {
-        HeaderActionsLayout { hide, exit }
-    };
-    HeaderRects { tabs, actions }
-}
-
-pub fn tab_bar_layout(width: u32, dpi: u32) -> TabBarLayout {
-    header_rects(width, dpi).tabs
-}
-
-pub fn header_actions_layout(width: u32, dpi: u32) -> HeaderActionsLayout {
-    header_rects(width, dpi).actions
-}
-
-pub fn main_layout(width: u32, _height: u32, dpi: u32) -> MainLayout {
+pub fn main_layout(width: u32, _height: u32, dpi: u32, status_visible: bool) -> MainLayout {
     let dpi = dpi.max(96);
     let width_i = i32::try_from(width).unwrap_or(0).max(0);
     let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
     let left = margin;
     let right = (width_i - margin).max(left);
-    let hero_top = dip_px(CARD_TOP_DIP, dpi);
-    let hero = RectI::new(left, hero_top, right, hero_top + dip_px(48, dpi));
-    let title_left = hero.left + dip_px(CARD_PADDING_DIP, dpi);
-    let start_width = dip_px(112, dpi);
+    let row_top = dip_px(CONTENT_TOP_DIP, dpi);
+    let row_height = dip_px(HOME_ROW_HEIGHT_DIP, dpi);
+    let hero = RectI::new(left, row_top, right, row_top + row_height);
+    let padding = dip_px(CARD_PADDING_DIP, dpi);
+    let tile = dip_px(HOME_TILE_DIP, dpi);
+    let label_gap = dip_px(CARD_LABEL_GAP_DIP, dpi);
+    let title_left = hero.left + padding + tile + label_gap;
+    let start_width = dip_px(96, dpi);
     let start_height = dip_px(30, dpi);
     let start_right = (hero.right - dip_px(CARD_CONTROL_INSET_DIP, dpi)).max(title_left);
     let start_left = (start_right - start_width).max(title_left);
     let hero_title = RectI::new(
         title_left,
-        hero.top,
-        (start_left - dip_px(CARD_LABEL_GAP_DIP, dpi)).max(title_left),
-        hero.bottom,
+        hero.top + dip_px(8, dpi),
+        (start_left - label_gap).max(title_left),
+        hero.bottom - dip_px(6, dpi),
     );
     let start_top = hero.top + (hero.height() - start_height).max(0) / 2;
     let start = RectI::new(
@@ -976,8 +702,18 @@ pub fn main_layout(width: u32, _height: u32, dpi: u32) -> MainLayout {
         start_top + start_height,
     );
 
-    let status_top = hero.bottom + dip_px(CARD_GAP_DIP, dpi);
-    let status = RectI::new(left, status_top, right, status_top + dip_px(22, dpi));
+    let gap = dip_px(CARD_GAP_DIP, dpi);
+    let status_top = hero.bottom + gap;
+    let status = if status_visible {
+        RectI::new(
+            left,
+            status_top,
+            right,
+            status_top + dip_px(STATUS_HEIGHT_DIP, dpi),
+        )
+    } else {
+        RectI::new(left, status_top, left, status_top)
+    };
 
     MainLayout {
         start,
@@ -1018,24 +754,33 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32, status_visible: bool) ->
     let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
     let left = margin;
     let right = (width_i - margin).max(left);
-    let card_top = dip_px(CARD_TOP_DIP, dpi);
-    let row_height = dip_px(36, dpi);
-    let row_padding = dip_px(3, dpi);
-    let row_gap = dip_px(2, dpi);
-    let row_count = 5;
-    let card_height = row_padding * 2 + row_height * row_count + row_gap * (row_count - 1);
-    let hotkey_card = RectI::new(left, card_top, right, card_top + card_height);
-    let key_width = dip_px(168, dpi);
-    let key_right = (hotkey_card.right - dip_px(CARD_CONTROL_INSET_DIP, dpi)).max(left);
-    let key_left = (key_right - key_width).max(left);
-    let title_left = hotkey_card.left + dip_px(CARD_PADDING_DIP, dpi);
-    let title_right = (key_left - dip_px(CARD_LABEL_GAP_DIP, dpi)).max(title_left);
-    let mut keys = [RectI::new(key_left, 0, key_left, 0); 5];
-    let mut titles = [RectI::new(title_left, 0, title_left, 0); 5];
-    for (index, (key, title)) in keys.iter_mut().zip(titles.iter_mut()).enumerate() {
-        let top = hotkey_card.top + row_padding + index as i32 * (row_height + row_gap);
-        *key = RectI::new(key_left, top, key_left + key_width, top + row_height);
-        *title = RectI::new(title_left, top, title_right, top + row_height);
+    let row_top = dip_px(CONTENT_TOP_DIP, dpi);
+    let row_height = dip_px(ROW_HEIGHT_DIP, dpi);
+    let row_gap = dip_px(CARD_GAP_DIP, dpi);
+    let padding = dip_px(CARD_PADDING_DIP, dpi);
+    let tile = dip_px(ROW_TILE_DIP, dpi);
+    let label_gap = dip_px(CARD_LABEL_GAP_DIP, dpi);
+    let keycap_width = dip_px(KEYCAP_WIDTH_DIP, dpi);
+    let keycap_height = dip_px(KEYCAP_HEIGHT_DIP, dpi);
+    let mut cards = [RectI::new(left, row_top, left, row_top); 5];
+    let mut keys = [RectI::new(left, row_top, left, row_top); 5];
+    let mut titles = [RectI::new(left, row_top, left, row_top); 5];
+    for index in 0..5 {
+        let top = row_top + index as i32 * (row_height + row_gap);
+        let card = RectI::new(left, top, right, top + row_height);
+        cards[index] = card;
+        let key_right = (card.right - dip_px(CARD_CONTROL_INSET_DIP, dpi)).max(card.left);
+        let key_left = (key_right - keycap_width).max(card.left);
+        let key_top = card.top + (row_height - keycap_height).max(0) / 2;
+        keys[index] = RectI::new(
+            key_left,
+            key_top,
+            key_left + keycap_width,
+            key_top + keycap_height,
+        );
+        let title_left = card.left + padding + tile + label_gap;
+        let title_right = (key_left - label_gap).max(title_left);
+        titles[index] = RectI::new(title_left, card.top, title_right, card.bottom);
     }
     let [
         hotkey,
@@ -1052,7 +797,7 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32, status_visible: bool) ->
         close_pins_hotkey_title,
     ] = titles;
     let footer_top = footer_top(height, dpi);
-    let status_top = hotkey_card.bottom + dip_px(CARD_GAP_DIP, dpi);
+    let status_top = cards[4].bottom + row_gap;
     let status_card = if status_visible {
         RectI::new(
             left,
@@ -1063,33 +808,15 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32, status_visible: bool) ->
     } else {
         RectI::new(left, status_top, left, status_top)
     };
-    let shortcuts_top = if status_visible {
-        status_card.bottom + dip_px(CARD_GAP_DIP, dpi)
-    } else {
-        status_top
-    };
-    let shortcuts_bottom = (footer_top - dip_px(CARD_GAP_DIP, dpi)).max(shortcuts_top);
-    let shortcuts_card = RectI::new(left, shortcuts_top, right, shortcuts_bottom);
-    let shortcuts_padding = dip_px(SHORTCUT_CARD_SIDE_PADDING_DIP, dpi);
-    let shortcuts_left = shortcuts_card.left + shortcuts_padding;
-    let shortcuts_right = (shortcuts_card.right - shortcuts_padding).max(shortcuts_left);
-    let shortcuts_viewport_top = (shortcuts_card.top
-        + dip_px(
-            SHORTCUT_CARD_PADDING_DIP + SHORTCUT_CARD_TITLE_DIP + SHORTCUT_CARD_TITLE_GAP_DIP,
-            dpi,
-        ))
-    .min(shortcuts_card.bottom);
-    let shortcuts_viewport_bottom = (shortcuts_card.bottom
-        - dip_px(SHORTCUT_CARD_PADDING_DIP, dpi))
-    .max(shortcuts_viewport_top);
-    let shortcuts_viewport = RectI::new(
-        shortcuts_left,
-        shortcuts_viewport_top,
-        shortcuts_right,
-        shortcuts_viewport_bottom,
-    );
-    let shortcut_row_height = dip_px(SHORTCUT_ROW_HEIGHT_DIP, dpi).max(1);
     let (cancel, save) = footer_rects(right, footer_top, dpi);
+    // Shortcut-reference dialog entry on the left of the footer (ADR-0045).
+    let shortcuts_width = dip_px(96, dpi);
+    let shortcuts = RectI::new(
+        left,
+        footer_top,
+        left + shortcuts_width,
+        footer_top + dip_px(FOOTER_BUTTON_HEIGHT_DIP, dpi),
+    );
     HotkeyLayout {
         hotkey,
         hotkey_title,
@@ -1101,106 +828,81 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32, status_visible: bool) ->
         toggle_main_hotkey_title,
         close_pins_hotkey,
         close_pins_hotkey_title,
+        shortcuts,
         cancel,
         save,
-        hotkey_card,
+        hotkey_cards: cards,
         status_card,
-        shortcuts_card,
-        shortcuts_viewport,
-        shortcut_row_height,
     }
 }
 
 pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
     let dpi = dpi.max(96);
     let width_i = i32::try_from(width).unwrap_or(0).max(0);
+    let height_i = i32::try_from(height).unwrap_or(0).max(0);
     let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
     let left = margin;
     let right = (width_i - margin).max(left);
-    let card_top = dip_px(CARD_TOP_DIP, dpi);
-    let options_card = RectI::new(left, card_top, right, card_top + dip_px(136, dpi));
-    let row_left = options_card.left + dip_px(6, dpi);
-    let row_right = options_card.right - dip_px(6, dpi);
-    let row_height = dip_px(32, dpi);
-    let autostart_top = options_card.top + dip_px(4, dpi);
-    let autostart = RectI::new(
-        row_left,
-        autostart_top,
-        row_right,
-        autostart_top + row_height,
+    let row_top = dip_px(CONTENT_TOP_DIP, dpi);
+    let row_height = dip_px(SETTINGS_ROW_HEIGHT_DIP, dpi);
+    let row_gap = dip_px(SETTINGS_ROW_GAP_DIP, dpi);
+    let row = |index: i32| {
+        let top = row_top + index * (row_height + row_gap);
+        RectI::new(left, top, right, top + row_height)
+    };
+    let autostart = row(0);
+    let hide_ui = row(1);
+    let disable_notifications = row(2);
+    let exit_action = row(3);
+    let loupe_zoom = row(4);
+    let update = row(5);
+    let auto_update = row(6);
+
+    // Exit-button behavior: two side-by-side choices on the right of the row.
+    let option_height = dip_px(30, dpi);
+    let option_top = exit_action.top + (row_height - option_height).max(0) / 2;
+    let option_gap = dip_px(4, dpi);
+    let option_right = (exit_action.right - margin).max(exit_action.left);
+    let exit_tray_width = dip_px(112, dpi);
+    let exit_program_width = dip_px(84, dpi);
+    let exit_tray = RectI::new(
+        (option_right - exit_tray_width).max(exit_action.left),
+        option_top,
+        option_right,
+        option_top + option_height,
     );
-    let hide_ui_top = autostart.bottom;
-    let hide_ui = RectI::new(row_left, hide_ui_top, row_right, hide_ui_top + row_height);
-    let disable_notifications_top = hide_ui.bottom;
-    let disable_notifications = RectI::new(
-        row_left,
-        disable_notifications_top,
-        row_right,
-        disable_notifications_top + row_height,
+    let exit_program = RectI::new(
+        (exit_tray.left - option_gap - exit_program_width).max(exit_action.left),
+        option_top,
+        (exit_tray.left - option_gap).max(exit_action.left),
+        option_top + option_height,
     );
-    let loupe_zoom_top = disable_notifications.bottom;
-    let loupe_zoom = RectI::new(
-        row_left,
-        loupe_zoom_top,
-        row_right,
-        loupe_zoom_top + row_height,
-    );
+
     let step_height = dip_px(26, dpi);
     let step_top = loupe_zoom.top + (row_height - step_height).max(0) / 2;
     let step_width = dip_px(28, dpi);
     let step_value_width = dip_px(40, dpi);
     let step_gap = dip_px(3, dpi);
-    let step_right = row_right - dip_px(6, dpi);
-    let loupe_zoom_increase = RectI::new(
-        step_right - step_width,
-        step_top,
-        step_right,
-        step_top + step_height,
-    );
-    let step_value_left = loupe_zoom_increase.left - step_gap - step_value_width;
-    let loupe_zoom_value = RectI::new(
-        step_value_left,
-        step_top,
-        step_value_left + step_value_width,
-        step_top + step_height,
-    );
-    let loupe_zoom_decrease = RectI::new(
-        step_value_left - step_gap - step_width,
-        step_top,
-        step_value_left - step_gap,
-        step_top + step_height,
-    );
+    let step_right = (loupe_zoom.right - margin).max(loupe_zoom.left);
+    let raise = |width: i32, right: i32| {
+        let left = (right - width).max(loupe_zoom.left);
+        RectI::new(left, step_top, right, step_top + step_height)
+    };
+    let loupe_zoom_increase = raise(step_width, step_right);
+    let loupe_zoom_value = raise(step_value_width, loupe_zoom_increase.left - step_gap);
+    let loupe_zoom_decrease = raise(step_width, loupe_zoom_value.left - step_gap);
 
-    let update_card_top = options_card.bottom + dip_px(CARD_GAP_DIP, dpi);
-    let update_card = RectI::new(
-        left,
-        update_card_top,
-        right,
-        update_card_top + dip_px(72, dpi),
-    );
-    let update_top = update_card.top + dip_px(4, dpi);
-    let update = RectI::new(row_left, update_top, row_right, update_top + row_height);
-    let auto_update_top = update.bottom;
-    let auto_update = RectI::new(
-        row_left,
-        auto_update_top,
-        row_right,
-        auto_update_top + row_height,
-    );
-
-    let status_top = update_card.bottom + dip_px(CARD_GAP_DIP, dpi);
+    let status_top = auto_update.bottom + row_gap;
     let status_card = RectI::new(
         left,
         status_top,
         right,
         status_top + dip_px(STATUS_HEIGHT_DIP, dpi),
     );
-    // The footer stays bottom-anchored but never rides over the status card
-    // in short windows, and never loses its edge margin: in windows tall
-    // enough for the page both constraints hold at once.
-    let height_i = i32::try_from(height).unwrap_or(0).max(0);
+    // The footer stays bottom-anchored but never rides over the status strip
+    // in short windows, and never loses its edge margin.
     let footer_top = footer_top(height, dpi)
-        .max(status_card.bottom + dip_px(CARD_GAP_DIP, dpi))
+        .max(status_card.bottom + row_gap)
         .min(
             (height_i - dip_px(FOOTER_BOTTOM_DIP, dpi) - dip_px(FOOTER_BUTTON_HEIGHT_DIP, dpi))
                 .max(0),
@@ -1211,6 +913,9 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
         autostart,
         hide_ui,
         disable_notifications,
+        exit_action,
+        exit_program,
+        exit_tray,
         loupe_zoom,
         loupe_zoom_decrease,
         loupe_zoom_increase,
@@ -1219,120 +924,7 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32) -> SettingsLayout {
         auto_update,
         cancel,
         save,
-        options_card,
-        update_card,
         status_card,
-    }
-}
-
-pub fn history_panel_layout(
-    width: u32,
-    height: u32,
-    dpi: u32,
-    entry_count: usize,
-    scroll: usize,
-) -> HistoryPanelLayout {
-    let dpi = dpi.max(96);
-    let width_i = i32::try_from(width).unwrap_or(0).max(0);
-    let height_i = i32::try_from(height).unwrap_or(0).max(0);
-    let margin = dip_px(HISTORY_OVERLAY_MARGIN_DIP, dpi);
-    let card_gap = dip_px(HISTORY_CARD_GAP_DIP, dpi);
-    let card_padding = dip_px(HISTORY_LIST_PADDING_DIP, dpi);
-    let header_height = dip_px(HISTORY_HEADER_HEIGHT_DIP, dpi);
-    let header_gap = dip_px(HISTORY_HEADER_GAP_DIP, dpi);
-    let action_gap = dip_px(HISTORY_ACTION_GAP_DIP, dpi);
-    let close_width = dip_px(HISTORY_CLOSE_WIDTH_DIP, dpi);
-    let clear_width = dip_px(HISTORY_CLEAR_WIDTH_DIP, dpi);
-
-    let left = margin.min(width_i);
-    let right = (width_i - margin).max(left);
-    let top = margin.min(height_i);
-    let bottom = (height_i - margin).max(top);
-
-    let list_width = dip_px(HISTORY_LIST_WIDTH_DIP, dpi).min(right - left);
-    let list_right = right;
-    let list_left = list_right - list_width;
-    let list_rect = RectI::new(list_left, top, list_right, bottom);
-
-    let list_inner_left = (list_rect.left + card_padding).min(list_rect.right);
-    let list_inner_right = (list_rect.right - card_padding).max(list_rect.left);
-    let header_top = (list_rect.top + card_padding).min(list_rect.bottom);
-    let header_bottom = (header_top + header_height).min(list_rect.bottom);
-    let close_right = list_inner_right;
-    let close_left = (close_right - close_width).max(list_inner_left);
-    let close_button = RectI::new(close_left, header_top, close_right, header_bottom);
-    let clear_right = (close_left - action_gap).max(list_inner_left);
-    let clear_left = (clear_right - clear_width).max(list_inner_left);
-    let clear_button = RectI::new(clear_left, header_top, clear_right, header_bottom);
-
-    let row_height = dip_px(HISTORY_ROW_HEIGHT_DIP, dpi).max(1);
-    let row_gap = dip_px(HISTORY_ROW_GAP_DIP, dpi).max(0);
-    let rows_top = (header_top + header_height + header_gap).min(list_rect.bottom);
-    let rows_bottom = (list_rect.bottom - card_padding).max(rows_top);
-    let rows_height = rows_bottom - rows_top;
-    let max_rows = if rows_height >= row_height {
-        ((rows_height + row_gap) / (row_height + row_gap)).max(1) as usize
-    } else {
-        1
-    };
-    let visible_rows = max_rows.clamp(1, HISTORY_MAX_VISIBLE_ROWS);
-    let rows_rect = RectI::new(list_inner_left, rows_top, list_inner_right, rows_bottom);
-
-    let row_start = scroll.min(entry_count.saturating_sub(visible_rows));
-    let row_left = rows_rect.left;
-    let row_width = rows_rect.width().max(0);
-    let rows = (0..visible_rows)
-        .map(|offset| {
-            let row_top = rows_rect.top + offset as i32 * (row_height + row_gap);
-            RectI::new(
-                row_left,
-                row_top,
-                row_left + row_width,
-                row_top + row_height,
-            )
-        })
-        .collect();
-
-    let preview_rect = RectI::new(left, top, (list_left - card_gap).max(left), bottom);
-    let preview_padding = dip_px(HISTORY_PREVIEW_PADDING_DIP, dpi);
-    let preview_header_height = dip_px(HISTORY_PREVIEW_HEADER_DIP, dpi);
-    let header_gap = dip_px(HISTORY_PREVIEW_HEADER_GAP_DIP, dpi);
-    let status_height = dip_px(HISTORY_PREVIEW_STATUS_DIP, dpi);
-    let section_gap = dip_px(HISTORY_PREVIEW_SECTION_GAP_DIP, dpi);
-    let button_height = dip_px(HISTORY_BUTTON_HEIGHT_DIP, dpi);
-    let delete_width = dip_px(HISTORY_DELETE_WIDTH_DIP, dpi);
-    let pin_width = dip_px(HISTORY_PIN_WIDTH_DIP, dpi);
-    let preview_inner_left = (preview_rect.left + preview_padding).min(preview_rect.right);
-    let inner_right = (preview_rect.right - preview_padding).max(preview_inner_left);
-    let action_bottom = (preview_rect.bottom - preview_padding).max(preview_rect.top);
-    let action_top = (action_bottom - button_height).max(preview_rect.top);
-    let pin_left = (inner_right - pin_width).max(preview_inner_left);
-    let pin_button = RectI::new(pin_left, action_top, inner_right, action_bottom);
-    let delete_right = (pin_left - action_gap).max(preview_inner_left);
-    let delete_left = (delete_right - delete_width).max(preview_inner_left);
-    let delete_button = RectI::new(delete_left, action_top, delete_right, action_bottom);
-    let status_bottom = (action_top - section_gap).max(preview_rect.top);
-    let status_top = (status_bottom - status_height).max(preview_rect.top);
-    let preview_status_rect =
-        RectI::new(preview_inner_left, status_top, inner_right, status_bottom);
-    let content_top = (preview_rect.top + preview_padding + preview_header_height + header_gap)
-        .min(preview_rect.bottom);
-    let content_bottom = (status_top - section_gap).max(content_top);
-    let preview_image_rect =
-        RectI::new(preview_inner_left, content_top, inner_right, content_bottom);
-
-    HistoryPanelLayout {
-        list_rect,
-        preview_rect,
-        preview_image_rect,
-        preview_status_rect,
-        rows_rect,
-        clear_button,
-        close_button,
-        delete_button,
-        pin_button,
-        row_start,
-        rows,
     }
 }
 
@@ -1409,25 +1001,31 @@ impl Drop for SelectedObject {
 }
 
 struct Fonts {
-    heading: OwnedFont,
+    tab: OwnedFont,
+    hero_title: OwnedFont,
+    row_title: OwnedFont,
+    row_sub: OwnedFont,
     label: OwnedFont,
-
+    heading: OwnedFont,
     status: OwnedFont,
     caption: OwnedFont,
-    row_value: OwnedFont,
     shortcut: OwnedFont,
+    keycap: OwnedFont,
 }
 
 impl Fonts {
     fn new(unit: f32) -> Result<Self, WinError> {
         Ok(Self {
+            tab: create_font(13.0, FW_SEMIBOLD, unit)?,
+            hero_title: create_font(15.0, FW_SEMIBOLD, unit)?,
+            row_title: create_font(13.5, FW_SEMIBOLD, unit)?,
+            row_sub: create_font(10.5, FW_NORMAL, unit)?,
+            label: create_font(12.5, FW_SEMIBOLD, unit)?,
             heading: create_font(16.0, FW_SEMIBOLD, unit)?,
-            label: create_font(13.5, FW_SEMIBOLD, unit)?,
-
-            status: create_font(12.0, FW_NORMAL, unit)?,
+            status: create_font(11.5, FW_NORMAL, unit)?,
             caption: create_font(10.5, FW_SEMIBOLD, unit)?,
-            row_value: create_font(16.0, FW_SEMIBOLD, unit)?,
             shortcut: create_font(11.0, FW_NORMAL, unit)?,
+            keycap: create_font(13.5, FW_SEMIBOLD, unit)?,
         })
     }
 }
@@ -1991,6 +1589,35 @@ impl IconPainter {
         }
         Ok(())
     }
+
+    /// Stroked circle on the 24-DIP icon grid.
+    fn circle(&self, cx: f32, cy: f32, radius: f32, width_scale: f32) -> Result<(), WinError> {
+        let width = ((self.stroke_px as f32) * width_scale).round().max(1.0) as i32;
+        let pen = create_pen(self.color, width)?;
+        let _pen_guard = SelectedObject::select(self.dc, pen.0.into(), "SelectObject(icon pen)")?;
+        let null_brush = get_stock_object(NULL_BRUSH);
+        let _brush_guard = SelectedObject::select(self.dc, null_brush, "SelectObject(NULL_BRUSH)")?;
+        let center = self.map(cx, cy);
+        let r = (radius * self.scale).round().max(1.0) as i32;
+        // SAFETY: The DC, pen and brush are live for the call.
+        unsafe {
+            let _ = Ellipse(
+                self.dc,
+                center.x - r,
+                center.y - r,
+                center.x + r,
+                center.y + r,
+            );
+        }
+        Ok(())
+    }
+
+    /// Filled dot on the 24-DIP icon grid.
+    fn dot(&self, cx: f32, cy: f32, radius: f32) -> Result<(), WinError> {
+        let center = self.map(cx, cy);
+        let r = (radius * self.scale).max(1.0);
+        fill_ellipse_ss(self.dc, center.x as f32, center.y as f32, r, r, self.color)
+    }
 }
 
 fn make_icon(
@@ -2010,11 +1637,6 @@ fn make_icon(
         color,
         stroke_px: (stroke_dip * unit).round().max(1.0) as i32,
     }
-}
-
-fn draw_check_glyph(dc: HDC, cx: f32, cy: f32, size_ss: f32, unit: f32) -> Result<(), WinError> {
-    let painter = make_icon(dc, cx, cy, size_ss, unit, col!(white), 2.0);
-    painter.polyline(&[(6.0, 12.5), (10.2, 16.8), (18.2, 7.8)], 1.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2123,518 +1745,6 @@ fn draw_secondary_button(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_step_button(
-    dc: HDC,
-    rect: RectI,
-    unit: f32,
-    label: &str,
-    enabled: bool,
-    hovered: bool,
-    pressed: bool,
-    focused: bool,
-    font: &OwnedFont,
-) -> Result<(), WinError> {
-    if rect.is_empty() {
-        return Ok(());
-    }
-    let left = ss(rect.left);
-    let top = ss(rect.top);
-    let right = ss(rect.right);
-    let bottom = ss(rect.bottom);
-    let radius = 8.0 * unit;
-    if focused {
-        draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
-    }
-    let hovered = enabled && hovered;
-    let pressed = enabled && pressed;
-    let background = if pressed {
-        col!(button_pressed_bg)
-    } else if hovered {
-        col!(button_hover_bg)
-    } else {
-        col!(button_bg)
-    };
-    let border = if !enabled {
-        col!(divider)
-    } else if hovered || pressed {
-        col!(button_hover_border)
-    } else {
-        col!(button_border)
-    };
-    fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
-    stroke_round_rect_ss(
-        dc,
-        left,
-        top,
-        right,
-        bottom,
-        radius,
-        border,
-        (1.0 * unit).round().max(1.0) as i32,
-    )?;
-    let text_color = if !enabled {
-        col!(checkbox_border)
-    } else if hovered || pressed {
-        col!(text_primary)
-    } else {
-        col!(text_secondary)
-    };
-    draw_text_ss(
-        dc,
-        label,
-        left,
-        top,
-        right,
-        bottom,
-        font,
-        text_color,
-        single_center_vcenter(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_loupe_zoom_row(
-    dc: HDC,
-    layout: &SettingsLayout,
-    unit: f32,
-    label: &str,
-    value: &str,
-    decrease_enabled: bool,
-    increase_enabled: bool,
-    hovered: Option<SettingsControl>,
-    pressed: Option<SettingsControl>,
-    focused: Option<SettingsControl>,
-    fonts: &Fonts,
-) -> Result<(), WinError> {
-    let row = layout.loupe_zoom;
-    if row.is_empty() {
-        return Ok(());
-    }
-    let label_left = ss(row.left) + (34.0 * unit).round() as i32;
-    let label_right = ss(layout.loupe_zoom_decrease.left) - (8.0 * unit).round() as i32;
-    draw_text_ss(
-        dc,
-        label,
-        label_left,
-        ss(row.top),
-        label_right.max(label_left),
-        ss(row.bottom),
-        &fonts.label,
-        col!(text_primary),
-        single_left_vcenter_ellipsis(),
-    )?;
-
-    let value_left = ss(layout.loupe_zoom_value.left);
-    let value_top = ss(layout.loupe_zoom_value.top);
-    let value_right = ss(layout.loupe_zoom_value.right);
-    let value_bottom = ss(layout.loupe_zoom_value.bottom);
-    fill_round_rect_ss(
-        dc,
-        value_left,
-        value_top,
-        value_right,
-        value_bottom,
-        8.0 * unit,
-        col!(button_bg),
-    )?;
-    stroke_round_rect_ss(
-        dc,
-        value_left,
-        value_top,
-        value_right,
-        value_bottom,
-        8.0 * unit,
-        col!(button_border),
-        (1.0 * unit).round().max(1.0) as i32,
-    )?;
-    draw_text_ss(
-        dc,
-        value,
-        value_left,
-        value_top,
-        value_right,
-        value_bottom,
-        &fonts.label,
-        col!(text_primary),
-        single_center_vcenter(),
-    )?;
-
-    let decrease_hovered = hovered == Some(SettingsControl::LoupeZoomDecrease);
-    let decrease_pressed = pressed == Some(SettingsControl::LoupeZoomDecrease) && decrease_hovered;
-    draw_step_button(
-        dc,
-        layout.loupe_zoom_decrease,
-        unit,
-        "-",
-        decrease_enabled,
-        decrease_hovered,
-        decrease_pressed,
-        focused == Some(SettingsControl::LoupeZoomDecrease),
-        &fonts.label,
-    )?;
-    let increase_hovered = hovered == Some(SettingsControl::LoupeZoomIncrease);
-    let increase_pressed = pressed == Some(SettingsControl::LoupeZoomIncrease) && increase_hovered;
-    draw_step_button(
-        dc,
-        layout.loupe_zoom_increase,
-        unit,
-        "+",
-        increase_enabled,
-        increase_hovered,
-        increase_pressed,
-        focused == Some(SettingsControl::LoupeZoomIncrease),
-        &fonts.label,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_header_action_button(
-    dc: HDC,
-    rect: RectI,
-    unit: f32,
-    action: WindowAction,
-    hovered: bool,
-    pressed: bool,
-    focused: bool,
-) -> Result<(), WinError> {
-    if rect.is_empty() {
-        return Ok(());
-    }
-    let left = ss(rect.left);
-    let top = ss(rect.top);
-    let right = ss(rect.right);
-    let bottom = ss(rect.bottom);
-    let radius = 8.0 * unit;
-    if focused {
-        draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
-    }
-    let danger_active = action == WindowAction::Exit && (hovered || pressed);
-    let (background, foreground) = if danger_active {
-        (
-            Some(if pressed {
-                col!(danger_pressed)
-            } else {
-                col!(danger_soft)
-            }),
-            col!(danger),
-        )
-    } else if pressed {
-        (Some(col!(tab_pressed_bg)), col!(text_primary))
-    } else if hovered {
-        (Some(col!(tab_hover_bg)), col!(text_primary))
-    } else {
-        (None, col!(text_secondary))
-    };
-    if let Some(background) = background {
-        fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
-    }
-    // Compact icon instead of a text label (spec 2.0): a down-chevron into a
-    // tray for "hide to tray", a cross for "exit", drawn on the 24-DIP grid.
-    let painter = make_icon(
-        dc,
-        (left + right) as f32 / 2.0,
-        (top + bottom) as f32 / 2.0,
-        14.0 * unit,
-        unit,
-        foreground,
-        1.5,
-    );
-    let segments: &[&[(f32, f32)]] = if action == WindowAction::Exit {
-        &[&[(7.5, 7.5), (16.5, 16.5)], &[(16.5, 7.5), (7.5, 16.5)]]
-    } else {
-        &[
-            &[(5.5, 8.5), (12.0, 15.0), (18.5, 8.5)],
-            &[(4.5, 19.5), (19.5, 19.5)],
-        ]
-    };
-    for segment in segments {
-        painter.polyline(segment, 1.0)?;
-    }
-    Ok(())
-}
-
-fn draw_header_actions(
-    dc: HDC,
-    width: u32,
-    dpi: u32,
-    unit: f32,
-    header: &HeaderSurface,
-) -> Result<(), WinError> {
-    let layout = header_actions_layout(width, dpi);
-    for action in WindowAction::ALL {
-        let rect = layout.rect(action);
-        let hovered = header.hovered_action == Some(action);
-        let pressed = header.pressed_action == Some(action) && hovered;
-        let focused = header.focused_action == Some(action);
-        draw_header_action_button(dc, rect, unit, action, hovered, pressed, focused)?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_option_row(
-    dc: HDC,
-    row: RectI,
-    unit: f32,
-    title: &str,
-    checked: bool,
-    hovered: bool,
-    pressed: bool,
-    focused: bool,
-    fonts: &Fonts,
-) -> Result<(), WinError> {
-    if row.is_empty() {
-        return Ok(());
-    }
-    let left = ss(row.left);
-    let top = ss(row.top);
-    let right = ss(row.right);
-    let bottom = ss(row.bottom);
-    let radius = 8.0 * unit;
-    if pressed || hovered {
-        fill_round_rect_ss(
-            dc,
-            left,
-            top,
-            right,
-            bottom,
-            radius,
-            if pressed {
-                col!(row_pressed_bg)
-            } else {
-                col!(row_hover_bg)
-            },
-        )?;
-    }
-    if focused {
-        draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
-    }
-    let dpi_scale = unit;
-    let checkbox_size = (18.0 * dpi_scale).round() as i32;
-    let checkbox_left = left + (8.0 * unit).round() as i32;
-    let checkbox_top = top + ((bottom - top) - checkbox_size) / 2;
-    // Draw the checkbox using exact supersampled coordinates to avoid rounding.
-    let cb_left = checkbox_left;
-    let cb_top = checkbox_top;
-    let cb_right = cb_left + checkbox_size;
-    let cb_bottom = cb_top + checkbox_size;
-    let cb_radius = 6.0 * unit;
-    let cb_border = (1.5 * unit).round().max(1.0) as i32;
-    if checked {
-        fill_round_rect_ss(
-            dc,
-            cb_left,
-            cb_top,
-            cb_right,
-            cb_bottom,
-            cb_radius,
-            col!(accent),
-        )?;
-        stroke_round_rect_ss(
-            dc,
-            cb_left,
-            cb_top,
-            cb_right,
-            cb_bottom,
-            cb_radius,
-            col!(accent),
-            cb_border,
-        )?;
-        draw_check_glyph(
-            dc,
-            (cb_left + cb_right) as f32 * 0.5,
-            (cb_top + cb_bottom) as f32 * 0.5,
-            checkbox_size as f32,
-            unit,
-        )?;
-    } else {
-        fill_round_rect_ss(
-            dc,
-            cb_left,
-            cb_top,
-            cb_right,
-            cb_bottom,
-            cb_radius,
-            col!(white),
-        )?;
-        let border = if hovered {
-            col!(checkbox_hover_border)
-        } else {
-            col!(checkbox_border)
-        };
-        stroke_round_rect_ss(
-            dc, cb_left, cb_top, cb_right, cb_bottom, cb_radius, border, cb_border,
-        )?;
-    }
-
-    let text_left = cb_right + (8.0 * unit).round() as i32;
-    draw_text_ss(
-        dc,
-        title,
-        text_left,
-        top,
-        right - (8.0 * unit).round() as i32,
-        bottom,
-        &fonts.label,
-        col!(text_primary),
-        single_left_vcenter_ellipsis(),
-    )
-}
-
-/// Row whose right side carries an accent-colored action label (e.g. 检查更新
-/// / 下载并更新 vX.Y.Z) instead of a checkbox (interaction spec 3.8).
-#[allow(clippy::too_many_arguments)]
-fn draw_action_row(
-    dc: HDC,
-    row: RectI,
-    unit: f32,
-    title: &str,
-    action: &str,
-    hovered: bool,
-    pressed: bool,
-    focused: bool,
-    fonts: &Fonts,
-) -> Result<(), WinError> {
-    if row.is_empty() {
-        return Ok(());
-    }
-    let left = ss(row.left);
-    let top = ss(row.top);
-    let right = ss(row.right);
-    let bottom = ss(row.bottom);
-    let radius = 8.0 * unit;
-    if pressed || hovered {
-        fill_round_rect_ss(
-            dc,
-            left,
-            top,
-            right,
-            bottom,
-            radius,
-            if pressed {
-                col!(row_pressed_bg)
-            } else {
-                col!(row_hover_bg)
-            },
-        )?;
-    }
-    if focused {
-        draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
-    }
-    let text_left = left + (10.0 * unit).round() as i32;
-    let text_right = right - (10.0 * unit).round() as i32;
-    let mid = text_left + (text_right - text_left) / 2;
-    draw_text_ss(
-        dc,
-        title,
-        text_left,
-        top,
-        mid,
-        bottom,
-        &fonts.label,
-        col!(text_primary),
-        single_left_vcenter_ellipsis(),
-    )?;
-    draw_text_ss(
-        dc,
-        action,
-        mid,
-        top,
-        text_right,
-        bottom,
-        &fonts.label,
-        col!(accent),
-        single_right_vcenter_ellipsis(),
-    )?;
-    Ok(())
-}
-
-fn draw_tab_bar(
-    dc: HDC,
-    width: u32,
-    dpi: u32,
-    unit: f32,
-    fonts: &Fonts,
-    header: &HeaderSurface,
-) -> Result<(), WinError> {
-    let tabs = tab_bar_layout(width, dpi);
-    for tab in MainTab::ALL {
-        let rect = tabs.rect(tab);
-        let left = ss(rect.left);
-        let top = ss(rect.top);
-        let right = ss(rect.right);
-        let bottom = ss(rect.bottom);
-        let radius = 8.0 * unit;
-        let active = tab == header.active_tab;
-        let hovered = header.hovered_tab == Some(tab);
-        let pressed = header.pressed_tab == Some(tab) && hovered;
-        if header.focused_tab == Some(tab) {
-            draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
-        }
-        // Active state is a filled pill (Toolbox style); hover/press tint it
-        // one step darker on both active and inactive tabs.
-        if active || hovered || pressed {
-            fill_round_rect_ss(
-                dc,
-                left,
-                top,
-                right,
-                bottom,
-                radius,
-                if pressed {
-                    col!(tab_pressed_bg)
-                } else {
-                    col!(tab_hover_bg)
-                },
-            )?;
-        }
-        let foreground = if active {
-            col!(accent_text)
-        } else {
-            col!(text_secondary)
-        };
-        draw_text_ss(
-            dc,
-            tab.label(),
-            left,
-            top,
-            right,
-            bottom,
-            &fonts.label,
-            foreground,
-            single_center_vcenter(),
-        )?;
-    }
-    Ok(())
-}
-
-fn draw_window_header(
-    dc: HDC,
-    width: u32,
-    dpi: u32,
-    unit: f32,
-    fonts: &Fonts,
-    header: &HeaderSurface,
-) -> Result<(), WinError> {
-    // Header background strip: a full-width band in the card color with a
-    // hairline divider, so the tab row reads as its own surface (spec 2.0).
-    let tabs = tab_bar_layout(width, dpi);
-    let strip_bottom = tabs.bar.bottom + dip_px(CARD_GAP_DIP, dpi);
-    fill_rect_ss(dc, 0, 0, ss(width as i32), ss(strip_bottom), col!(card_bg))?;
-    let hairline = (1.0 * unit).round().max(1.0) as i32;
-    fill_rect_ss(
-        dc,
-        0,
-        ss(strip_bottom) - hairline,
-        ss(width as i32),
-        ss(strip_bottom),
-        col!(divider),
-    )?;
-    draw_tab_bar(dc, width, dpi, unit, fonts, header)?;
-    draw_header_actions(dc, width, dpi, unit, header)
-}
-
 fn draw_status_card(
     dc: HDC,
     rect: RectI,
@@ -2643,7 +1753,7 @@ fn draw_status_card(
     status: &str,
     tone: SettingsStatusTone,
 ) -> Result<(), WinError> {
-    if status.is_empty() {
+    if status.is_empty() || rect.is_empty() {
         return Ok(());
     }
     let warning = tone == SettingsStatusTone::Warning;
@@ -2651,9 +1761,20 @@ fn draw_status_card(
     let status_top = ss(rect.top);
     let status_right = ss(rect.right);
     let status_bottom = ss(rect.bottom);
+    // Rounded strip instead of a card: the status reads as its own layer
+    // between the rows and the footer (ADR-0044).
+    fill_round_rect_ss(
+        dc,
+        status_left,
+        status_top,
+        status_right,
+        status_bottom,
+        8.0 * unit,
+        col!(strip_bg),
+    )?;
     let dot_radius = 3.0 * unit;
-    let dot_cx = status_left as f32 + dot_radius + (2.0 * unit);
-    let dot_cy = status_top as f32 + (10.0 * unit);
+    let dot_cx = status_left as f32 + 14.0 * unit;
+    let dot_cy = status_top as f32 + 12.0 * unit;
     fill_ellipse_ss(
         dc,
         dot_cx,
@@ -2666,10 +1787,10 @@ fn draw_status_card(
             col!(status_dot)
         },
     )?;
-    let status_text_left = status_left + (14.0 * unit).round() as i32;
-    let status_text_right = status_right - (4.0 * unit).round() as i32;
-    let status_text_top = status_top + (2.0 * unit).round() as i32;
-    let status_text_bottom = status_bottom - (2.0 * unit).round() as i32;
+    let status_text_left = status_left + (24.0 * unit).round() as i32;
+    let status_text_right = status_right - (10.0 * unit).round() as i32;
+    let status_text_top = status_top + (4.0 * unit).round() as i32;
+    let status_text_bottom = status_bottom - (4.0 * unit).round() as i32;
     draw_text_ss(
         dc,
         status,
@@ -2687,75 +1808,52 @@ fn draw_status_card(
     )
 }
 
-fn draw_shortcut_reference_card(
+/// Read-only shortcut reference card. `interactive` adds the wheel hint and
+/// the proportional scrollbar (hotkey page only, ADR-0039/ADR-0044).
+#[allow(clippy::too_many_arguments)]
+fn draw_shortcut_card(
     dc: HDC,
-    layout: &HotkeyLayout,
+    card: RectI,
+    viewport: RectI,
     unit: f32,
     dpi: u32,
     fonts: &Fonts,
     scroll: usize,
+    interactive: bool,
 ) -> Result<(), WinError> {
     draw_card(
         dc,
-        layout.shortcuts_card,
-        12.0,
+        card,
+        ROW_RADIUS_DIP,
         unit,
         col!(card_bg),
         col!(card_border),
     )?;
-    if layout.shortcuts_card.is_empty() {
+    if card.is_empty() || viewport.is_empty() {
         return Ok(());
     }
-    let padding = dip_px(SHORTCUT_CARD_SIDE_PADDING_DIP, dpi);
-    let content_left = layout.shortcuts_card.left + padding;
-    let content_right = (layout.shortcuts_card.right - padding).max(content_left);
-    let title_top = layout.shortcuts_card.top + dip_px(SHORTCUT_CARD_PADDING_DIP, dpi);
-    let title_bottom =
-        (title_top + dip_px(SHORTCUT_CARD_TITLE_DIP, dpi)).min(layout.shortcuts_card.bottom);
-    draw_text_px(
-        dc,
-        "快捷键一览",
-        RectI::new(content_left, title_top, content_right, title_bottom),
-        &fonts.label,
-        col!(text_primary),
-        single_left_vcenter_ellipsis(),
-    )?;
-    let viewport = layout.shortcuts_viewport;
-    if viewport.is_empty() {
-        return Ok(());
-    }
-    let visible_rows = layout.shortcut_visible_rows();
+    let row_height = dip_px(SHORTCUT_ROW_HEIGHT_DIP, dpi).max(1);
+    let visible_rows = (viewport.height().max(0) / row_height) as usize;
     if visible_rows == 0 {
         return Ok(());
     }
-    let max_scroll = layout.shortcut_max_scroll();
+    let total_rows = shortcuts::fixed_shortcut_row_count();
+    let max_scroll = total_rows.saturating_sub(visible_rows);
     let scroll = scroll.min(max_scroll);
     let scrollbar_width = dip_px(3, dpi);
     let scrollbar_gap = dip_px(4, dpi);
-    let show_scrollbar = max_scroll > 0;
+    let show_scrollbar = interactive && max_scroll > 0;
     let row_content_right = if show_scrollbar {
         (viewport.right - scrollbar_width - scrollbar_gap).max(viewport.left)
     } else {
         viewport.right
     };
-    if show_scrollbar {
-        draw_text_px(
-            dc,
-            "滚轮浏览",
-            RectI::new(content_left, title_top, row_content_right, title_bottom),
-            &fonts.caption,
-            col!(text_secondary),
-            single_right_vcenter_ellipsis(),
-        )?;
-    }
     let content_width = row_content_right.saturating_sub(viewport.left);
     let action_width = content_width * 44 / 100;
     let action_right = viewport.left + action_width;
     let keys_left = (action_right + dip_px(6, dpi)).min(row_content_right);
-    let total_rows = shortcuts::fixed_shortcut_row_count();
     let start = scroll.min(total_rows);
     let end = (start + visible_rows).min(total_rows);
-    let row_height = layout.shortcut_row_height;
     let mut row_index = 0usize;
     for group in shortcuts::FIXED_SHORTCUT_GROUPS {
         let header_index = row_index;
@@ -2870,111 +1968,6 @@ fn draw_footer(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_hotkey_keycap(
-    dc: HDC,
-    rect: RectI,
-    unit: f32,
-    fonts: &Fonts,
-    caption: &str,
-    value: &str,
-    recording: bool,
-    modified: bool,
-    hovered: bool,
-    pressed: bool,
-    focused: bool,
-) -> Result<(), WinError> {
-    let left = ss(rect.left);
-    let top = ss(rect.top);
-    let right = ss(rect.right);
-    let bottom = ss(rect.bottom);
-    let radius = 8.0 * unit;
-    if focused {
-        draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
-    }
-    let (background, border, caption_color, value_color) = if recording {
-        let background = if pressed {
-            col!(accent_pressed)
-        } else if hovered {
-            col!(accent_hover)
-        } else {
-            col!(accent)
-        };
-        (
-            background,
-            background,
-            col!(recording_caption),
-            col!(recording_value),
-        )
-    } else {
-        let background = if pressed {
-            col!(key_pressed_bg)
-        } else if hovered {
-            col!(key_hover_bg)
-        } else {
-            col!(key_normal_bg)
-        };
-        let border = if modified {
-            col!(accent)
-        } else if hovered || pressed {
-            col!(key_hover_border)
-        } else {
-            col!(key_normal_border)
-        };
-        let caption_color = if modified {
-            col!(accent_text)
-        } else {
-            col!(key_normal_caption)
-        };
-        (background, border, caption_color, col!(text_primary))
-    };
-    fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
-    stroke_round_rect_ss(
-        dc,
-        left,
-        top,
-        right,
-        bottom,
-        radius,
-        border,
-        if modified && !recording {
-            (1.5 * unit).round().max(1.0) as i32
-        } else {
-            (1.0 * unit).round().max(1.0) as i32
-        },
-    )?;
-    let caption_top = top + (2.0 * unit).round() as i32;
-    let caption_bottom = caption_top + (12.0 * unit).round() as i32;
-    draw_text_ss(
-        dc,
-        caption,
-        left + (8.0 * unit).round() as i32,
-        caption_top,
-        right - (8.0 * unit).round() as i32,
-        caption_bottom,
-        &fonts.caption,
-        caption_color,
-        single_center_vcenter(),
-    )?;
-    draw_text_ss(
-        dc,
-        value,
-        left + (8.0 * unit).round() as i32,
-        caption_bottom,
-        right - (8.0 * unit).round() as i32,
-        bottom - (1.0 * unit).round() as i32,
-        &fonts.row_value,
-        value_color,
-        single_center_vcenter(),
-    )
-}
-
-fn downsample_canvas(canvas: &mut DibCanvas, width: u32, height: u32) -> Result<Bitmap, WinError> {
-    let data = canvas.downsample(width, height);
-    canvas.release_selection();
-    Bitmap::from_bgra8(width, height, data).map_err(|_| WinError::invalid("app ui bitmap"))
-}
-
 fn quantize_rgb(value: f32) -> u8 {
     (value + 0.5).clamp(0.0, 255.0) as u8
 }
@@ -3019,17 +2012,10 @@ fn sample_backdrop_rgb(bitmap: &Bitmap, x: u32, y: u32, width: u32, height: u32)
     output
 }
 
-fn downsample_overlay_canvas(
-    canvas: &mut DibCanvas,
-    white: &DibCanvas,
-    width: u32,
-    height: u32,
-    backdrop_alpha: u8,
-    backdrop: Option<&Bitmap>,
-) -> Result<Bitmap, WinError> {
-    let data = canvas.downsample_overlay(white, width, height, backdrop_alpha, backdrop);
+fn downsample_canvas(canvas: &mut DibCanvas, width: u32, height: u32) -> Result<Bitmap, WinError> {
+    let data = canvas.downsample(width, height);
     canvas.release_selection();
-    Bitmap::from_bgra8(width, height, data).map_err(|_| WinError::invalid("history overlay bitmap"))
+    Bitmap::from_bgra8(width, height, data).map_err(|_| WinError::invalid("app ui bitmap"))
 }
 
 pub fn render_main_window(surface: &MainWindowSurface<'_>) -> Result<Bitmap, WinError> {
@@ -3046,30 +2032,32 @@ pub fn render_main_window(surface: &MainWindowSurface<'_>) -> Result<Bitmap, Win
     let dc = canvas.memory.hdc;
     let unit = dpi as f32 / 96.0 * SS as f32;
     let fonts = Fonts::new(unit)?;
-    let layout = main_layout(surface.width, surface.height, dpi);
+    let status_visible = !surface.status.is_empty();
+    let layout = main_layout(surface.width, surface.height, dpi, status_visible);
 
     draw_window_header(dc, surface.width, dpi, unit, &fonts, &surface.header)?;
 
-    // Primary action card
-    draw_card(
-        dc,
-        layout.hero,
-        12.0,
-        unit,
-        col!(card_bg),
-        col!(card_border),
-    )?;
-    draw_text_px(
-        dc,
-        "开始截图",
-        layout.hero_title,
-        &fonts.heading,
-        col!(text_primary),
-        single_left_vcenter(),
-    )?;
+    // Primary action row (ADR-0044)
     let start_hovered = surface.hovered == Some(MainAction::StartCapture);
     let start_pressed = surface.pressed == Some(MainAction::StartCapture) && start_hovered;
     let start_focused = surface.focused == Some(MainAction::StartCapture);
+    let gap = dip_px(CARD_LABEL_GAP_DIP, dpi);
+    draw_list_row(
+        dc,
+        layout.hero,
+        layout.start.left - gap,
+        unit,
+        &fonts,
+        RowGlyph::Capture,
+        TINT_BLUE,
+        "截图",
+        &fonts.hero_title,
+        "框选屏幕区域，添加标注后复制或保存",
+        col!(text_secondary),
+        false,
+        false,
+        false,
+    )?;
     draw_primary_button(
         dc,
         layout.start,
@@ -3081,44 +2069,10 @@ pub fn render_main_window(surface: &MainWindowSurface<'_>) -> Result<Bitmap, Win
         &fonts.label,
     )?;
 
-    // Status line
-    if !surface.status.is_empty() {
+    // Status strip
+    if status_visible {
         let tone = status_tone_for_text(surface.status);
-        let warning = tone == SettingsStatusTone::Warning;
-        let status_left = ss(layout.status.left);
-        let status_top = ss(layout.status.top);
-        let status_right = ss(layout.status.right);
-        let status_bottom = ss(layout.status.bottom);
-        let dot_radius = 3.0 * unit;
-        let dot_cx = status_left as f32 + dot_radius + (2.0 * unit);
-        let dot_cy = (status_top + status_bottom) as f32 * 0.5;
-        fill_ellipse_ss(
-            dc,
-            dot_cx,
-            dot_cy,
-            dot_radius,
-            dot_radius,
-            if warning {
-                col!(warning_icon)
-            } else {
-                col!(status_dot)
-            },
-        )?;
-        draw_text_ss(
-            dc,
-            surface.status,
-            status_left + (14.0 * unit).round() as i32,
-            status_top,
-            status_right,
-            status_bottom,
-            &fonts.status,
-            if warning {
-                col!(warning_text)
-            } else {
-                col!(text_secondary)
-            },
-            single_left_vcenter_ellipsis(),
-        )?;
+        draw_status_card(dc, layout.status, unit, &fonts, surface.status, tone)?;
     }
 
     downsample_canvas(&mut canvas, surface.width, surface.height)
@@ -3147,20 +2101,14 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
 
     draw_window_header(dc, surface.width, dpi, unit, &fonts, &surface.header)?;
 
-    // Hotkey card with capture, pin, history, window and close-pins rows
-    draw_card(
-        dc,
-        layout.hotkey_card,
-        12.0,
-        unit,
-        col!(card_bg),
-        col!(card_border),
-    )?;
+    // Five hotkey rows, each its own list card (ADR-0044).
     let hotkey_rows = [
         (
             "截图热键",
+            "截取屏幕区域",
             HotkeyControl::Hotkey,
-            layout.hotkey_title,
+            RowGlyph::Capture,
+            TINT_BLUE,
             layout.hotkey,
             surface.hotkey_caption,
             surface.hotkey_value,
@@ -3169,8 +2117,10 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
         ),
         (
             "贴图热键",
+            "把剪贴板内容贴到屏幕上",
             HotkeyControl::PinHotkey,
-            layout.pin_hotkey_title,
+            RowGlyph::Pin,
+            TINT_VIOLET,
             layout.pin_hotkey,
             surface.pin_caption,
             surface.pin_value,
@@ -3179,8 +2129,10 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
         ),
         (
             "历史热键",
+            "打开复制历史浮层",
             HotkeyControl::HistoryHotkey,
-            layout.history_hotkey_title,
+            RowGlyph::History,
+            TINT_TEAL,
             layout.history_hotkey,
             surface.history_caption,
             surface.history_value,
@@ -3189,8 +2141,10 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
         ),
         (
             "窗口热键",
+            "显示或隐藏主窗口",
             HotkeyControl::ToggleMainHotkey,
-            layout.toggle_main_hotkey_title,
+            RowGlyph::ToggleMain,
+            TINT_AMBER,
             layout.toggle_main_hotkey,
             surface.toggle_main_caption,
             surface.toggle_main_value,
@@ -3199,8 +2153,10 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
         ),
         (
             "关闭贴图",
+            "关闭全部贴图窗口",
             HotkeyControl::ClosePinsHotkey,
-            layout.close_pins_hotkey_title,
+            RowGlyph::ClosePins,
+            TINT_RED,
             layout.close_pins_hotkey,
             surface.close_pins_caption,
             surface.close_pins_value,
@@ -3208,14 +2164,35 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
             surface.close_pins_modified,
         ),
     ];
-    for (title, control, title_rect, key_rect, caption, value, recording, modified) in hotkey_rows {
-        draw_text_px(
-            dc,
+    let gap = dip_px(CARD_LABEL_GAP_DIP, dpi);
+    for (index, row) in hotkey_rows.into_iter().enumerate() {
+        let (
             title,
-            title_rect,
-            &fonts.heading,
-            col!(text_primary),
-            single_left_vcenter(),
+            description,
+            control,
+            glyph,
+            tint,
+            key_rect,
+            caption,
+            value,
+            recording,
+            modified,
+        ) = row;
+        draw_list_row(
+            dc,
+            layout.row_card(index),
+            key_rect.left - gap,
+            unit,
+            &fonts,
+            glyph,
+            tint,
+            title,
+            &fonts.row_title,
+            description,
+            col!(text_secondary),
+            false,
+            false,
+            false,
         )?;
         let key_hovered = surface.hovered == Some(control);
         let key_pressed = surface.pressed == Some(control) && key_hovered;
@@ -3242,7 +2219,17 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
         surface.status,
         surface.status_tone,
     )?;
-    draw_shortcut_reference_card(dc, &layout, unit, dpi, &fonts, surface.shortcut_scroll)?;
+    draw_secondary_button(
+        dc,
+        layout.shortcuts,
+        unit,
+        "快捷键一览",
+        surface.hovered == Some(HotkeyControl::ShowShortcuts),
+        surface.pressed == Some(HotkeyControl::ShowShortcuts)
+            && surface.hovered == Some(HotkeyControl::ShowShortcuts),
+        surface.focused == Some(HotkeyControl::ShowShortcuts),
+        &fonts.label,
+    )?;
 
     let cancel_hovered = surface.hovered == Some(HotkeyControl::Cancel);
     let cancel_pressed = surface.pressed == Some(HotkeyControl::Cancel) && cancel_hovered;
@@ -3283,15 +2270,7 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
 
     draw_window_header(dc, surface.width, dpi, unit, &fonts, &surface.header)?;
 
-    // Options card
-    draw_card(
-        dc,
-        layout.options_card,
-        12.0,
-        unit,
-        col!(card_bg),
-        col!(card_border),
-    )?;
+    // Seven option rows, each its own list card (ADR-0044, ADR-0046)
     let autostart_hovered = surface.hovered == Some(SettingsControl::Autostart);
     let autostart_pressed =
         surface.pressed == Some(SettingsControl::Autostart) && autostart_hovered;
@@ -3299,21 +2278,14 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         dc,
         layout.autostart,
         unit,
+        &fonts,
+        RowGlyph::Power,
+        TINT_GREEN,
         "开机自动启动",
         surface.autostart,
         autostart_hovered,
         autostart_pressed,
         surface.focused == Some(SettingsControl::Autostart),
-        &fonts,
-    )?;
-    let divider_y = ss(layout.autostart.bottom);
-    fill_rect_ss(
-        dc,
-        ss(layout.options_card.left + dip_px(14, dpi)),
-        divider_y,
-        ss(layout.options_card.right - dip_px(14, dpi)),
-        divider_y + (1.0 * unit).round().max(1.0) as i32,
-        col!(divider),
     )?;
     let hide_ui_hovered = surface.hovered == Some(SettingsControl::HideUi);
     let hide_ui_pressed = surface.pressed == Some(SettingsControl::HideUi) && hide_ui_hovered;
@@ -3321,21 +2293,14 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         dc,
         layout.hide_ui,
         unit,
+        &fonts,
+        RowGlyph::HideUi,
+        TINT_BLUE,
         "截图前自动隐藏 Dimple 窗口",
         surface.hide_ui,
         hide_ui_hovered,
         hide_ui_pressed,
         surface.focused == Some(SettingsControl::HideUi),
-        &fonts,
-    )?;
-    let divider_y = ss(layout.hide_ui.bottom);
-    fill_rect_ss(
-        dc,
-        ss(layout.options_card.left + dip_px(14, dpi)),
-        divider_y,
-        ss(layout.options_card.right - dip_px(14, dpi)),
-        divider_y + (1.0 * unit).round().max(1.0) as i32,
-        col!(divider),
     )?;
     let disable_notifications_hovered =
         surface.hovered == Some(SettingsControl::DisableNotifications);
@@ -3346,27 +2311,109 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         dc,
         layout.disable_notifications,
         unit,
+        &fonts,
+        RowGlyph::Bell,
+        TINT_AMBER,
         "禁止通知",
         surface.disable_notifications,
         disable_notifications_hovered,
         disable_notifications_pressed,
         surface.focused == Some(SettingsControl::DisableNotifications),
-        &fonts,
     )?;
-    let divider_y = ss(layout.disable_notifications.bottom);
-    fill_rect_ss(
+
+    // Exit-button behavior row: two mutually exclusive choices (ADR-0046).
+    let exit_program_hovered = surface.hovered == Some(SettingsControl::ExitProgram);
+    let exit_program_pressed =
+        surface.pressed == Some(SettingsControl::ExitProgram) && exit_program_hovered;
+    let exit_tray_hovered = surface.hovered == Some(SettingsControl::ExitToTray);
+    let exit_tray_pressed =
+        surface.pressed == Some(SettingsControl::ExitToTray) && exit_tray_hovered;
+    let gap = dip_px(CARD_LABEL_GAP_DIP, dpi);
+    draw_list_row(
         dc,
-        ss(layout.options_card.left + dip_px(14, dpi)),
-        divider_y,
-        ss(layout.options_card.right - dip_px(14, dpi)),
-        divider_y + (1.0 * unit).round().max(1.0) as i32,
-        col!(divider),
+        layout.exit_action,
+        layout.exit_program.left - gap,
+        unit,
+        &fonts,
+        RowGlyph::Power,
+        TINT_RED,
+        "退出按钮行为",
+        &fonts.row_title,
+        "",
+        col!(text_secondary),
+        false,
+        false,
+        false,
+    )?;
+    if surface.exit_hides_to_tray {
+        draw_secondary_button(
+            dc,
+            layout.exit_program,
+            unit,
+            "退出主程序",
+            exit_program_hovered,
+            exit_program_pressed,
+            surface.focused == Some(SettingsControl::ExitProgram),
+            &fonts.label,
+        )?;
+        draw_primary_button(
+            dc,
+            layout.exit_tray,
+            unit,
+            "最小化到托盘",
+            exit_tray_hovered,
+            exit_tray_pressed,
+            surface.focused == Some(SettingsControl::ExitToTray),
+            &fonts.label,
+        )?;
+    } else {
+        draw_primary_button(
+            dc,
+            layout.exit_program,
+            unit,
+            "退出主程序",
+            exit_program_hovered,
+            exit_program_pressed,
+            surface.focused == Some(SettingsControl::ExitProgram),
+            &fonts.label,
+        )?;
+        draw_secondary_button(
+            dc,
+            layout.exit_tray,
+            unit,
+            "最小化到托盘",
+            exit_tray_hovered,
+            exit_tray_pressed,
+            surface.focused == Some(SettingsControl::ExitToTray),
+            &fonts.label,
+        )?;
+    }
+
+    // Magnifier zoom row: shared row card plus the -/value/+ stepper.
+    let zoom_focused = matches!(
+        surface.focused,
+        Some(SettingsControl::LoupeZoomDecrease | SettingsControl::LoupeZoomIncrease)
+    );
+    draw_list_row(
+        dc,
+        layout.loupe_zoom,
+        layout.loupe_zoom_decrease.left - gap,
+        unit,
+        &fonts,
+        RowGlyph::Loupe,
+        TINT_VIOLET,
+        "放大镜倍数",
+        &fonts.row_title,
+        "",
+        col!(text_secondary),
+        false,
+        false,
+        zoom_focused,
     )?;
     draw_loupe_zoom_row(
         dc,
         &layout,
         unit,
-        "放大镜倍数",
         surface.loupe_zoom_label,
         surface.loupe_zoom_decrease_enabled,
         surface.loupe_zoom_increase_enabled,
@@ -3376,36 +2423,22 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         &fonts,
     )?;
 
-    // Update card (ADR-0024)
-    draw_card(
-        dc,
-        layout.update_card,
-        12.0,
-        unit,
-        col!(card_bg),
-        col!(card_border),
-    )?;
+    // Update rows (ADR-0024)
     let update_hovered = surface.hovered == Some(SettingsControl::Update);
     let update_pressed = surface.pressed == Some(SettingsControl::Update) && update_hovered;
     draw_action_row(
         dc,
         layout.update,
         unit,
+        dpi,
+        &fonts,
+        RowGlyph::Update,
+        TINT_TEAL,
         surface.update_title,
         surface.update_label,
         update_hovered,
         update_pressed,
         surface.focused == Some(SettingsControl::Update),
-        &fonts,
-    )?;
-    let divider_y = ss(layout.update.bottom);
-    fill_rect_ss(
-        dc,
-        ss(layout.update_card.left + dip_px(14, dpi)),
-        divider_y,
-        ss(layout.update_card.right - dip_px(14, dpi)),
-        divider_y + (1.0 * unit).round().max(1.0) as i32,
-        col!(divider),
     )?;
     let auto_update_hovered = surface.hovered == Some(SettingsControl::AutoUpdate);
     let auto_update_pressed =
@@ -3414,12 +2447,14 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         dc,
         layout.auto_update,
         unit,
+        &fonts,
+        RowGlyph::Update,
+        TINT_TEAL,
         "启动时检查更新",
         surface.auto_update,
         auto_update_hovered,
         auto_update_pressed,
         surface.focused == Some(SettingsControl::AutoUpdate),
-        &fonts,
     )?;
 
     draw_status_card(
@@ -3452,1760 +2487,204 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
     downsample_canvas(&mut canvas, surface.width, surface.height)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_history_button(
+/// Standalone shortcut-reference dialog size (ADR-0045).
+pub const SHORTCUTS_CLIENT_WIDTH_DIP: i32 = 400;
+pub const SHORTCUTS_CLIENT_HEIGHT_DIP: i32 = 480;
+const DIALOG_TITLE_HEIGHT_DIP: i32 = 48;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ShortcutsWindowSurface {
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub theme: Theme,
+    pub scroll: usize,
+    pub close_hovered: bool,
+    pub close_pressed: bool,
+    pub close_focused: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ShortcutsLayout {
+    pub close: RectI,
+    card: RectI,
+    viewport: RectI,
+    row_height: i32,
+}
+
+impl ShortcutsLayout {
+    pub fn hit_test(&self, point: PointI) -> bool {
+        self.close.contains_point(point)
+    }
+
+    pub fn visible_rows(&self) -> usize {
+        if self.row_height <= 0 {
+            return 0;
+        }
+        (self.viewport.height().max(0) / self.row_height) as usize
+    }
+
+    pub fn max_scroll(&self) -> usize {
+        shortcuts::fixed_shortcut_row_count().saturating_sub(self.visible_rows())
+    }
+}
+
+pub fn shortcuts_layout(width: u32, height: u32, dpi: u32) -> ShortcutsLayout {
+    let dpi = dpi.max(96);
+    let width_i = i32::try_from(width).unwrap_or(0).max(0);
+    let height_i = i32::try_from(height).unwrap_or(0).max(0);
+    let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
+    let left = margin;
+    let right = (width_i - margin).max(left);
+    let title_height = dip_px(DIALOG_TITLE_HEIGHT_DIP, dpi);
+    let close_size = dip_px(26, dpi);
+    let close_top = (title_height - close_size).max(0) / 2;
+    let close = RectI::new(
+        (right - close_size).max(left),
+        close_top,
+        right,
+        close_top + close_size,
+    );
+    let card_top = title_height + dip_px(CARD_GAP_DIP * 2, dpi);
+    let card = RectI::new(left, card_top, right, (height_i - margin).max(card_top));
+    let viewport = shortcut_viewport(card, dpi);
+    ShortcutsLayout {
+        close,
+        card,
+        viewport,
+        row_height: dip_px(SHORTCUT_ROW_HEIGHT_DIP, dpi).max(1),
+    }
+}
+
+fn draw_dialog_close_button(
     dc: HDC,
     rect: RectI,
     unit: f32,
-    fonts: &Fonts,
-    label: &str,
-    primary: bool,
-    danger: bool,
-    enabled: bool,
     hovered: bool,
     pressed: bool,
+    focused: bool,
 ) -> Result<(), WinError> {
-    if rect.is_empty() {
-        return Ok(());
-    }
     let left = ss(rect.left);
     let top = ss(rect.top);
     let right = ss(rect.right);
     let bottom = ss(rect.bottom);
     let radius = 8.0 * unit;
-    if primary {
-        let (background, text_color) = if !enabled {
-            (col!(button_pressed_bg), col!(text_disabled))
-        } else if danger {
-            (col!(danger), col!(white))
-        } else if pressed {
-            (col!(accent_pressed), col!(white))
-        } else if hovered {
-            (col!(accent_hover), col!(white))
-        } else {
-            (col!(accent), col!(white))
-        };
-        fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
-        return draw_text_ss(
+    if focused {
+        draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
+    }
+    if hovered || pressed {
+        fill_round_rect_ss(
             dc,
-            label,
             left,
             top,
             right,
             bottom,
-            &fonts.label,
-            text_color,
-            single_center_vcenter(),
-        );
+            radius,
+            if pressed {
+                col!(row_pressed_bg)
+            } else {
+                col!(row_hover_bg)
+            },
+        )?;
     }
-    let background = if !enabled {
-        col!(button_bg)
-    } else if pressed {
-        col!(button_pressed_bg)
-    } else if hovered {
-        col!(button_hover_bg)
-    } else {
-        col!(button_bg)
-    };
-    let border = if enabled && (hovered || pressed) {
-        col!(button_hover_border)
-    } else {
-        col!(button_border)
-    };
-    let text_color = if !enabled {
-        col!(text_disabled)
-    } else if danger {
-        col!(danger)
-    } else if hovered || pressed {
+    let foreground = if hovered || pressed {
         col!(text_primary)
     } else {
         col!(text_secondary)
     };
-    fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
-    stroke_round_rect_ss(
+    let painter = make_icon(
         dc,
-        left,
-        top,
-        right,
-        bottom,
-        radius,
-        border,
-        (1.0 * unit).round().max(1.0) as i32,
-    )?;
-    draw_text_ss(
-        dc,
-        label,
-        left,
-        top,
-        right,
-        bottom,
-        &fonts.label,
-        text_color,
-        single_center_vcenter(),
-    )
+        (left + right) as f32 / 2.0,
+        (top + bottom) as f32 / 2.0,
+        14.0 * unit,
+        unit,
+        foreground,
+        1.5,
+    );
+    painter.polyline(&[(7.5, 7.5), (16.5, 16.5)], 1.0)?;
+    painter.polyline(&[(16.5, 7.5), (7.5, 16.5)], 1.0)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_history_row(
-    dc: HDC,
-    rect: RectI,
-    unit: f32,
-    fonts: &Fonts,
-    row: &HistoryPanelRow<'_>,
-    selected: bool,
-    hovered: bool,
-    pressed: bool,
-) -> Result<(), WinError> {
-    if rect.is_empty() || rect.width() <= 0 || rect.height() <= 0 {
-        return Ok(());
-    }
-    let left = ss(rect.left);
-    let top = ss(rect.top);
-    let right = ss(rect.right);
-    let bottom = ss(rect.bottom);
-    let radius = 8.0 * unit;
-    if pressed || hovered || selected {
-        let background = if pressed && hovered {
-            col!(row_pressed_bg)
-        } else if selected {
-            col!(selection_bg)
-        } else {
-            col!(row_hover_bg)
-        };
-        fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
-    }
-    let padding = (8.0 * unit).round() as i32;
-    let slot_side = ((HISTORY_THUMBNAIL_SLOT_DIP as f32 * unit).round() as i32).max(1);
-    let slot_left = left + padding;
-    let slot_top = top + ((bottom - top) - slot_side) / 2;
-    if let Some(thumbnail) = row.thumbnail.filter(|bitmap| !bitmap.is_empty()) {
-        let source_width = i64::from(thumbnail.width().max(1));
-        let source_height = i64::from(thumbnail.height().max(1));
-        let slot = i64::from(slot_side);
-        let scale = (slot as f64 / source_width as f64).min(slot as f64 / source_height as f64);
-        let dest_width = ((source_width as f64 * scale).round() as i32).clamp(1, slot_side);
-        let dest_height = ((source_height as f64 * scale).round() as i32).clamp(1, slot_side);
-        let dest_left = slot_left + (slot_side - dest_width) / 2;
-        let dest_top = slot_top + (slot_side - dest_height) / 2;
-        draw_scaled_bitmap_ss(
-            dc,
-            thumbnail,
-            RectI::new(
-                dest_left,
-                dest_top,
-                dest_left + dest_width,
-                dest_top + dest_height,
-            ),
-        )?;
-    } else {
-        let badge_width = (32.0 * unit).round() as i32;
-        let badge_height = (22.0 * unit).round() as i32;
-        let badge_left = slot_left + (slot_side - badge_width) / 2;
-        let badge_top = top + ((bottom - top) - badge_height) / 2;
-        let badge_background = if selected {
-            col!(accent)
-        } else {
-            col!(preview_bg)
-        };
-        let badge_text = if selected {
-            col!(white)
-        } else {
-            col!(text_secondary)
-        };
-        fill_round_rect_ss(
-            dc,
-            badge_left,
-            badge_top,
-            badge_left + badge_width,
-            badge_top + badge_height,
-            6.0 * unit,
-            badge_background,
-        )?;
-        draw_text_ss(
-            dc,
-            row.badge,
-            badge_left,
-            badge_top,
-            badge_left + badge_width,
-            badge_top + badge_height,
-            &fonts.caption,
-            badge_text,
-            single_center_vcenter(),
-        )?;
-    }
-    let text_left = slot_left + slot_side + (10.0 * unit).round() as i32;
-    let text_right = right - (10.0 * unit).round() as i32;
-    let text_inset = (6.0 * unit).round() as i32;
-    let split = top + (bottom - top) * 54 / 100;
-    draw_text_ss(
-        dc,
-        row.title,
-        text_left,
-        top + text_inset,
-        text_right,
-        split,
-        &fonts.label,
-        col!(text_primary),
-        single_left_vcenter_ellipsis(),
-    )?;
-    draw_text_ss(
-        dc,
-        row.meta,
-        text_left,
-        split,
-        text_right,
-        bottom - text_inset,
-        &fonts.status,
-        col!(text_secondary),
-        single_left_vcenter_ellipsis(),
-    )
-}
-
-fn draw_history_scrollbar(
-    dc: HDC,
-    list_rect: RectI,
-    rows_rect: RectI,
-    unit: f32,
-    total: usize,
-    visible: usize,
-    row_start: usize,
-) -> Result<(), WinError> {
-    if total <= visible || visible == 0 {
-        return Ok(());
-    }
-    let track_width = (4.0 * unit).round().max(2.0) as i32;
-    let track_right = ss(list_rect.right) - (5.0 * unit).round() as i32;
-    let track_left = track_right - track_width;
-    let track_inset = (2.0 * unit).round() as i32;
-    let track_top = ss(rows_rect.top) + track_inset;
-    let track_bottom = ss(rows_rect.bottom) - track_inset;
-    let track_height = track_bottom - track_top;
-    if track_height <= 0 {
-        return Ok(());
-    }
-    let radius = track_width as f32 * 0.5;
-    fill_round_rect_ss(
-        dc,
-        track_left,
-        track_top,
-        track_right,
-        track_bottom,
-        radius,
-        col!(divider),
-    )?;
-    let min_thumb = ((24.0 * unit).round() as i32).min(track_height);
-    let thumb_height = ((track_height as usize * visible / total) as i32)
-        .max(min_thumb)
-        .min(track_height);
-    let max_scroll = total.saturating_sub(visible) as i64;
-    let offset =
-        (track_height - thumb_height) as i64 * row_start.min(total) as i64 / max_scroll.max(1);
-    let thumb_top = track_top + offset as i32;
-    fill_round_rect_ss(
-        dc,
-        track_left,
-        thumb_top,
-        track_right,
-        thumb_top + thumb_height,
-        radius,
-        col!(checkbox_border),
-    )
-}
-
-fn draw_scaled_bitmap_ss(dc: HDC, bitmap: &Bitmap, dest: RectI) -> Result<(), WinError> {
-    if bitmap.is_empty() || dest.is_empty() || dest.width() <= 0 || dest.height() <= 0 {
-        return Ok(());
-    }
-    let width =
-        i32::try_from(bitmap.width()).map_err(|_| WinError::invalid("preview bitmap width"))?;
-    let height =
-        i32::try_from(bitmap.height()).map_err(|_| WinError::invalid("preview bitmap height"))?;
-    let memory = MemoryDc::new(dc)?;
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..BITMAPINFOHEADER::default()
-        },
-        ..BITMAPINFO::default()
-    };
-    let mut bits: *mut c_void = std::ptr::null_mut();
-    // SAFETY: `info` describes the top-down BGRA DIB that receives the copy.
-    let raw = unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
-        .context("CreateDIBSection(history preview)")?;
-    if bits.is_null() {
-        return Err(WinError::invalid("history preview DIB bits"));
-    }
-    let dib = OwnedBitmap::from_raw(raw);
-    let _selection = SelectedBitmapGuard::select(memory.hdc, dib.raw)?;
-    // SAFETY: `bits` owns width * height * 4 bytes and `bitmap.data()` has the
-    // same tightly packed layout; both regions are live and disjoint.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            bitmap.data().as_ptr(),
-            bits.cast::<u8>(),
-            bitmap.data().len(),
-        );
-    }
-    let blend = BLENDFUNCTION {
-        BlendOp: AC_SRC_OVER as u8,
-        BlendFlags: 0,
-        SourceConstantAlpha: 255,
-        AlphaFormat: AC_SRC_ALPHA as u8,
-    };
-    // SAFETY: Both DCs are live, the source bitmap is selected into `memory`,
-    // and `dest` is expressed in supersampled destination coordinates.
-    let blended = unsafe {
-        GdiAlphaBlend(
-            dc,
-            dest.left,
-            dest.top,
-            dest.width(),
-            dest.height(),
-            memory.hdc,
-            0,
-            0,
-            width,
-            height,
-            blend,
-        )
-    };
-    if !blended.as_bool() {
-        return Err(WinError::last_os_error("GdiAlphaBlend(history preview)"));
-    }
-    Ok(())
-}
-
-fn draw_history_preview_content(
-    dc: HDC,
-    layout: &HistoryPanelLayout,
-    unit: f32,
-    fonts: &Fonts,
-    preview: Option<HistoryPreviewContent<'_>>,
-) -> Result<(), WinError> {
-    let rect = layout.preview_image_rect;
-    if rect.is_empty() || rect.width() <= 0 || rect.height() <= 0 {
-        return Ok(());
-    }
-    let center_x_left = ss(rect.left);
-    let center_x_right = ss(rect.right);
-    match preview {
-        None => {
-            let mid = (ss(rect.top) + ss(rect.bottom)) / 2;
-            let line = (10.0 * unit).round() as i32;
-            draw_text_ss(
-                dc,
-                "选择一条历史内容预览",
-                center_x_left,
-                mid - line * 2,
-                center_x_right,
-                mid,
-                &fonts.label,
-                col!(text_secondary),
-                single_center_vcenter(),
-            )?;
-            draw_text_ss(
-                dc,
-                "点击列表中的条目查看图片或文字",
-                center_x_left,
-                mid,
-                center_x_right,
-                mid + line * 2,
-                &fonts.status,
-                col!(text_secondary),
-                single_center_vcenter(),
-            )
-        }
-        Some(HistoryPreviewContent::Image {
-            bitmap: Some(bitmap),
-            ..
-        }) => {
-            if bitmap.is_empty() {
-                return Ok(());
-            }
-            let inset = (8.0 * unit).round() as i32;
-            let available_width = ss(rect.width()) - 2 * inset;
-            let available_height = ss(rect.height()) - 2 * inset;
-            if available_width <= 0 || available_height <= 0 {
-                return Ok(());
-            }
-            let source_width = bitmap.width() as i64;
-            let source_height = bitmap.height() as i64;
-            let (dest_width, dest_height) = if available_width as i64 * source_height
-                <= available_height as i64 * source_width
-            {
-                let height = (source_height * available_width as i64 / source_width)
-                    .max(1)
-                    .min(available_height as i64) as i32;
-                (available_width, height)
-            } else {
-                let width = (source_width * available_height as i64 / source_height)
-                    .max(1)
-                    .min(available_width as i64) as i32;
-                (width, available_height)
-            };
-            let dest_left = ss(rect.left) + inset + (available_width - dest_width) / 2;
-            let dest_top = ss(rect.top) + inset + (available_height - dest_height) / 2;
-            draw_scaled_bitmap_ss(
-                dc,
-                bitmap,
-                RectI::new(
-                    dest_left,
-                    dest_top,
-                    dest_left + dest_width,
-                    dest_top + dest_height,
-                ),
-            )
-        }
-        Some(HistoryPreviewContent::Image {
-            bitmap: None,
-            loading: true,
-        }) => {
-            let mid = (ss(rect.top) + ss(rect.bottom)) / 2;
-            let line = (10.0 * unit).round() as i32;
-            draw_text_ss(
-                dc,
-                "正在解码预览…",
-                center_x_left,
-                mid - line,
-                center_x_right,
-                mid + line,
-                &fonts.status,
-                col!(text_secondary),
-                single_center_vcenter(),
-            )
-        }
-        Some(HistoryPreviewContent::Image {
-            bitmap: None,
-            loading: false,
-        }) => {
-            let mid = (ss(rect.top) + ss(rect.bottom)) / 2;
-            let line = (10.0 * unit).round() as i32;
-            draw_text_ss(
-                dc,
-                "无法解码预览图片",
-                center_x_left,
-                mid - line,
-                center_x_right,
-                mid + line,
-                &fonts.status,
-                col!(warning_text),
-                single_center_vcenter(),
-            )
-        }
-        Some(HistoryPreviewContent::Text { text }) => {
-            let inset = (10.0 * unit).round() as i32;
-            let left = ss(rect.left) + inset;
-            let top = ss(rect.top) + inset;
-            let right = ss(rect.right) - inset;
-            let bottom = ss(rect.bottom) - inset;
-            if right <= left || bottom <= top {
-                return Ok(());
-            }
-            if text.is_empty() {
-                draw_text_ss(
-                    dc,
-                    "（空文字）",
-                    left,
-                    top,
-                    right,
-                    bottom,
-                    &fonts.status,
-                    col!(text_secondary),
-                    single_center_vcenter(),
-                )
-            } else {
-                draw_text_ss(
-                    dc,
-                    text,
-                    left,
-                    top,
-                    right,
-                    bottom,
-                    &fonts.status,
-                    col!(text_primary),
-                    wrap_left_top(),
-                )
-            }
-        }
-    }
-}
-
-pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap, WinError> {
-    // Without card backgrounds, foreground content must stay legible on the dark mask.
-    set_palette(Theme::Dark);
+/// Renders the standalone shortcut-reference dialog (ADR-0045): a title row
+/// with a close button above the same grouped, scrollable shortcut list.
+pub fn render_shortcuts_window(surface: &ShortcutsWindowSurface) -> Result<Bitmap, WinError> {
+    set_palette(surface.theme);
     if surface.width == 0 || surface.height == 0 {
-        return Err(WinError::invalid("history panel bitmap dimensions"));
+        return Err(WinError::invalid("shortcut dialog dimensions"));
     }
     let dpi = surface.dpi.max(1);
     let width_i =
-        i32::try_from(surface.width).map_err(|_| WinError::invalid("history panel width"))?;
+        i32::try_from(surface.width).map_err(|_| WinError::invalid("shortcut dialog width"))?;
     let height_i =
-        i32::try_from(surface.height).map_err(|_| WinError::invalid("history panel height"))?;
-    let scale = if u64::from(surface.width) * u64::from(surface.height)
-        <= HISTORY_OVERLAY_SUPERSAMPLE_MAX_PIXELS
-    {
-        2
-    } else {
-        1
-    };
-    let _scale_guard = RenderScaleGuard::enter(scale);
+        i32::try_from(surface.height).map_err(|_| WinError::invalid("shortcut dialog height"))?;
     let mut canvas = DibCanvas::new(width_i, height_i)?;
-    let mut white_canvas = DibCanvas::new(width_i, height_i)?;
-    canvas.fill_solid_color(rgb(0x00, 0x00, 0x00));
-    white_canvas.fill_solid_color(rgb(255, 255, 255));
-    let unit = dpi as f32 / 96.0 * render_scale() as f32;
+    let dc = canvas.memory.hdc;
+    let unit = dpi as f32 / 96.0 * SS as f32;
     let fonts = Fonts::new(unit)?;
-    let layout = history_panel_layout(
-        surface.width,
-        surface.height,
+    let layout = shortcuts_layout(surface.width, surface.height, dpi);
+
+    let title_height = dip_px(DIALOG_TITLE_HEIGHT_DIP, dpi);
+    fill_rect_ss(dc, 0, 0, ss(width_i), ss(title_height), col!(bg))?;
+    let hairline = (1.0 * unit).round().max(1.0) as i32;
+    fill_rect_ss(
+        dc,
+        0,
+        ss(title_height) - hairline,
+        ss(width_i),
+        ss(title_height),
+        col!(divider),
+    )?;
+    let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
+    draw_text_ss(
+        dc,
+        "快捷键一览",
+        ss(margin),
+        0,
+        ss(layout.close.left - dip_px(8, dpi)),
+        ss(title_height),
+        &fonts.hero_title,
+        col!(text_primary),
+        single_left_vcenter(),
+    )?;
+    draw_dialog_close_button(
+        dc,
+        layout.close,
+        unit,
+        surface.close_hovered,
+        surface.close_pressed && surface.close_hovered,
+        surface.close_focused,
+    )?;
+    draw_shortcut_card(
+        dc,
+        layout.card,
+        layout.viewport,
+        unit,
         dpi,
-        surface.rows.len(),
+        &fonts,
         surface.scroll,
-    );
-
-    let draw_contents = |dc: HDC| -> Result<(), WinError> {
-        let list_padding = dip_px(HISTORY_LIST_PADDING_DIP, dpi);
-        let header_top = layout.list_rect.top + list_padding;
-        let header_height = dip_px(HISTORY_HEADER_HEIGHT_DIP, dpi);
-        let title_left = layout.list_rect.left + list_padding;
-        let title_right = (title_left + dip_px(72, dpi)).min(layout.clear_button.left);
-        draw_text_px(
-            dc,
-            "复制历史",
-            RectI::new(
-                title_left,
-                header_top,
-                title_right,
-                header_top + header_height,
-            ),
-            &fonts.heading,
-            col!(text_primary),
-            single_left_vcenter(),
-        )?;
-        let count_text = format!("{} 条", surface.rows.len());
-        let count_left = (title_left + dip_px(76, dpi)).min(layout.clear_button.left);
-        let count_right = (layout.clear_button.left - dip_px(8, dpi)).max(count_left);
-        draw_text_px(
-            dc,
-            &count_text,
-            RectI::new(
-                count_left,
-                header_top,
-                count_right,
-                header_top + header_height,
-            ),
-            &fonts.status,
-            col!(text_secondary),
-            single_left_vcenter(),
-        )?;
-
-        let clear_hovered = surface.hovered == Some(HistoryAction::Clear);
-        let clear_pressed = surface.pressed == Some(HistoryAction::Clear) && clear_hovered;
-        draw_history_button(
-            dc,
-            layout.rect(HistoryAction::Clear),
-            unit,
-            &fonts,
-            if surface.clear_confirm {
-                "确认清空？"
-            } else {
-                "清空"
-            },
-            surface.clear_confirm,
-            surface.clear_confirm,
-            surface.clear_enabled,
-            clear_hovered,
-            clear_pressed,
-        )?;
-        let close_hovered = surface.hovered == Some(HistoryAction::Close);
-        let close_pressed = surface.pressed == Some(HistoryAction::Close) && close_hovered;
-        draw_history_button(
-            dc,
-            layout.rect(HistoryAction::Close),
-            unit,
-            &fonts,
-            "关闭",
-            false,
-            false,
-            true,
-            close_hovered,
-            close_pressed,
-        )?;
-
-        if surface.rows.is_empty() {
-            let empty_rect = if layout.rows_rect.height() > 0 {
-                layout.rows_rect
-            } else {
-                layout.list_rect
-            };
-            let mid = (ss(empty_rect.top) + ss(empty_rect.bottom)) / 2;
-            let line = (10.0 * unit).round() as i32;
-            draw_text_ss(
-                dc,
-                "暂无复制历史",
-                ss(empty_rect.left),
-                mid - line * 2,
-                ss(empty_rect.right),
-                mid,
-                &fonts.label,
-                col!(text_secondary),
-                single_center_vcenter(),
-            )?;
-            draw_text_ss(
-                dc,
-                "复制图片或文字后会记录在这里",
-                ss(empty_rect.left),
-                mid,
-                ss(empty_rect.right),
-                mid + line * 2,
-                &fonts.status,
-                col!(text_secondary),
-                single_center_vcenter(),
-            )?;
-        } else {
-            for offset in 0..layout.visible_rows() {
-                let index = layout.row_start + offset;
-                let Some(row) = surface.rows.get(index) else {
-                    continue;
-                };
-                let Some(rect) = layout.rows.get(offset).copied() else {
-                    continue;
-                };
-                let selected = surface.selected == Some(index);
-                let hovered = surface.hovered == Some(HistoryAction::Select(index));
-                let pressed = surface.pressed == Some(HistoryAction::Select(index)) && hovered;
-                draw_history_row(dc, rect, unit, &fonts, row, selected, hovered, pressed)?;
-            }
-            draw_history_scrollbar(
-                dc,
-                layout.list_rect,
-                layout.rows_rect,
-                unit,
-                surface.rows.len(),
-                layout.visible_rows(),
-                layout.row_start,
-            )?;
-        }
-
-        if surface.preview.is_some() {
-            let padding = dip_px(HISTORY_PREVIEW_PADDING_DIP, dpi);
-            let header_gap = dip_px(HISTORY_PREVIEW_HEADER_GAP_DIP, dpi);
-            let header_height = dip_px(HISTORY_PREVIEW_HEADER_DIP, dpi);
-            let header_top = layout.preview_rect.top + padding;
-            let header = RectI::new(
-                layout.preview_rect.left + padding,
-                header_top,
-                layout.preview_rect.right - padding,
-                header_top + header_height,
-            );
-            let meta_width = if surface.preview_meta.is_empty() {
-                0
-            } else {
-                (header.width() * 2 / 5).max(0)
-            };
-            let title_rect = RectI::new(
-                header.left,
-                header.top,
-                header.right - meta_width - if meta_width > 0 { header_gap } else { 0 },
-                header.bottom,
-            );
-            draw_text_px(
-                dc,
-                surface.preview_title,
-                title_rect,
-                &fonts.label,
-                col!(text_primary),
-                single_left_vcenter(),
-            )?;
-            if meta_width > 0 {
-                let meta_rect = RectI::new(
-                    header.right - meta_width,
-                    header.top,
-                    header.right,
-                    header.bottom,
-                );
-                draw_text_px(
-                    dc,
-                    surface.preview_meta,
-                    meta_rect,
-                    &fonts.status,
-                    col!(text_secondary),
-                    single_right_vcenter_ellipsis(),
-                )?;
-            }
-            draw_history_preview_content(dc, &layout, unit, &fonts, surface.preview)?;
-            if !surface.status.is_empty() {
-                let warning = status_tone_for_text(surface.status) == SettingsStatusTone::Warning;
-                let rect = layout.preview_status_rect;
-                if !rect.is_empty() && rect.width() > 0 && rect.height() > 0 {
-                    let left = ss(rect.left);
-                    let top = ss(rect.top);
-                    let right = ss(rect.right);
-                    let bottom = ss(rect.bottom);
-                    let dot_radius = 3.0 * unit;
-                    let dot_cx = left as f32 + dot_radius + (2.0 * unit);
-                    let dot_cy = (top + bottom) as f32 * 0.5;
-                    fill_ellipse_ss(
-                        dc,
-                        dot_cx,
-                        dot_cy,
-                        dot_radius,
-                        dot_radius,
-                        if warning {
-                            col!(warning_icon)
-                        } else {
-                            col!(status_dot)
-                        },
-                    )?;
-                    draw_text_ss(
-                        dc,
-                        surface.status,
-                        left + (14.0 * unit).round() as i32,
-                        top,
-                        right,
-                        bottom,
-                        &fonts.status,
-                        if warning {
-                            col!(warning_text)
-                        } else {
-                            col!(text_secondary)
-                        },
-                        single_left_vcenter_ellipsis(),
-                    )?;
-                }
-            }
-        } else {
-            draw_history_preview_content(dc, &layout, unit, &fonts, None)?;
-        }
-
-        let delete_hovered = surface.hovered == Some(HistoryAction::Delete);
-        let delete_pressed = surface.pressed == Some(HistoryAction::Delete) && delete_hovered;
-        draw_history_button(
-            dc,
-            layout.rect(HistoryAction::Delete),
-            unit,
-            &fonts,
-            "删除",
-            false,
-            true,
-            surface.delete_enabled,
-            delete_hovered,
-            delete_pressed,
-        )?;
-        let pin_hovered = surface.hovered == Some(HistoryAction::Pin);
-        let pin_pressed = surface.pressed == Some(HistoryAction::Pin) && pin_hovered;
-        draw_history_button(
-            dc,
-            layout.rect(HistoryAction::Pin),
-            unit,
-            &fonts,
-            "贴图",
-            true,
-            false,
-            surface.pin_enabled,
-            pin_hovered,
-            pin_pressed,
-        )?;
-
-        Ok(())
-    };
-    draw_contents(canvas.memory.hdc)?;
-    draw_contents(white_canvas.memory.hdc)?;
-    downsample_overlay_canvas(
-        &mut canvas,
-        &white_canvas,
-        surface.width,
-        surface.height,
-        HISTORY_OVERLAY_BACKDROP_ALPHA,
-        surface.backdrop,
-    )
+        true,
+    )?;
+    downsample_canvas(&mut canvas, surface.width, surface.height)
 }
+
+mod header;
+mod history;
+mod rows;
+use header::{HEADER_HEIGHT_DIP, draw_window_header};
+pub use header::{
+    HeaderActionsLayout, HeaderSurface, TabBarLayout, WindowAction, header_actions_layout,
+    tab_bar_layout,
+};
+use rows::{
+    RowGlyph, draw_action_row, draw_hotkey_keycap, draw_list_row, draw_loupe_zoom_row,
+    draw_option_row, px_per_dip,
+};
+
+pub use history::{
+    HISTORY_LIST_WIDTH_DIP, HISTORY_OVERLAY_BACKDROP_ALPHA, HISTORY_THUMBNAIL_SLOT_DIP,
+    HistoryAction, HistoryPanelLayout, HistoryPanelRow, HistoryPanelSurface, HistoryPreviewContent,
+    history_panel_layout, render_history_panel,
+};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tab_bar_layout_hit_tests_every_tab_and_scales_with_dpi() {
-        let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-        assert_eq!(tabs.bar.left, 12);
-        assert_eq!(tabs.bar.right, 168);
-        assert_eq!(tabs.bar.top, 8);
-        assert_eq!(tabs.bar.bottom, 36);
-        assert_eq!(tabs.home.right, tabs.hotkey.left);
-        assert_eq!(tabs.hotkey.right, tabs.settings.left);
-        assert_eq!(tabs.settings.right, tabs.bar.right - 3);
-        for tab in MainTab::ALL {
-            let rect = tabs.rect(tab);
-            assert!(rect.width() > 0 && rect.height() > 0);
-            let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
-            assert_eq!(tabs.hit_test(center), Some(tab));
-        }
-        assert_eq!(tabs.hit_test(PointI::new(4, 4)), None);
-
-        let scaled = tab_bar_layout(780, 144);
-        assert!(scaled.bar.width() > tabs.bar.width());
-        assert_eq!(scaled.home.right, scaled.hotkey.left);
-        assert_eq!(scaled.hotkey.right, scaled.settings.left);
-        assert_eq!(scaled.settings.right, scaled.bar.right - 5);
-        assert_eq!(scaled.bar.left, 18);
-        assert_eq!(scaled.bar.right, 252);
-        assert_eq!(scaled.bar.top, 12);
-        assert_eq!(scaled.bar.bottom, 54);
-        for tab in MainTab::ALL {
-            let rect = scaled.rect(tab);
-            let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
-            assert_eq!(scaled.hit_test(center), Some(tab));
-        }
-    }
-
-    #[test]
-    fn header_actions_layout_places_buttons_right_aligned_and_scales_with_dpi() {
-        // Geometry at a width that fits: buttons hug the right edge, clear of
-        // the tab strip, and every button hit-tests its own center.
-        let wide = 600i32;
-        let tabs = tab_bar_layout(wide as u32, 96);
-        let actions = header_actions_layout(wide as u32, 96);
-        assert_eq!(actions.hide.left, wide - 68);
-        assert_eq!(actions.hide.width(), 26);
-        assert_eq!(actions.hide.height(), 26);
-        assert_eq!(actions.hide.top, 9);
-        assert_eq!(actions.hide.bottom, 35);
-        assert_eq!(actions.hide.right + 4, actions.exit.left);
-        assert_eq!(actions.exit.left, wide - 38);
-        assert_eq!(actions.exit.width(), 26);
-        assert_eq!(actions.exit.right, wide - 12);
-        assert_eq!(
-            tabs.bar.top + tabs.bar.height() / 2,
-            actions.hide.top + actions.hide.height() / 2
-        );
-        for action in WindowAction::ALL {
-            let rect = actions.rect(action);
-            assert!(rect.width() > 0 && rect.height() > 0);
-            let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
-            assert_eq!(actions.hit_test(center), Some(action));
-        }
-        assert_eq!(actions.hit_test(PointI::new(4, 4)), None);
-        assert_eq!(actions.hit_test(PointI::new(tabs.bar.right + 8, 42)), None);
-
-        // Too narrow: the group collapses to empty rects so it can never sit
-        // on top of the tabs; the tray menu keeps both functions.
-        let narrow = header_actions_layout(240, 96);
-        assert_eq!(narrow.hide.width(), 0);
-        assert_eq!(narrow.exit.width(), 0);
-        for action in WindowAction::ALL {
-            let rect = narrow.rect(action);
-            assert_eq!(
-                narrow.hit_test(PointI::new(
-                    rect.left + rect.width() / 2,
-                    rect.top + rect.height() / 2
-                )),
-                None
-            );
-        }
-
-        // Whatever the product width is, the invariant holds: either the
-        // actions are hidden, or they start at least 12 DIP clear of the tabs.
-        let current_tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-        let current = header_actions_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-        assert!(current.hide.width() == 0 || current.hide.left >= current_tabs.bar.right + 12);
-
-        let scaled_tabs = tab_bar_layout(780, 144);
-        let scaled = header_actions_layout(780, 144);
-        assert!(scaled.hide.left > scaled_tabs.bar.right);
-        assert!(scaled.hide.width() > actions.hide.width());
-        assert_eq!(scaled.exit.right, 780 - 18);
-        assert_eq!(scaled.hide.right + 6, scaled.exit.left);
-        for action in WindowAction::ALL {
-            let rect = scaled.rect(action);
-            let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
-            assert_eq!(scaled.hit_test(center), Some(action));
-        }
-    }
-
-    #[test]
-    fn main_layout_hit_tests_actions_and_scales_with_dpi() {
-        let layout = main_layout(MAIN_CLIENT_WIDTH_DIP as u32, 280, 96);
-        assert_eq!(layout.start.width(), 112);
-        assert_eq!(layout.start.height(), 30);
-        assert_eq!(layout.hero_title.left, 26);
-        assert_eq!(layout.hero_title.right + 10, layout.start.left);
-        assert_eq!(layout.start.left, MAIN_CLIENT_WIDTH_DIP - 136);
-        assert_eq!(layout.start.right, MAIN_CLIENT_WIDTH_DIP - 24);
-        assert_eq!(layout.start.top, 57);
-        assert_eq!(layout.start.bottom, 87);
-        assert_eq!(layout.hero.top, 48);
-        assert_eq!(layout.hero.bottom, 96);
-        assert_eq!(layout.status.top, 102);
-        assert_eq!(layout.status.bottom, 124);
-        let center = PointI::new(
-            layout.start.left + layout.start.width() / 2,
-            layout.start.top + layout.start.height() / 2,
-        );
-        assert_eq!(layout.hit_test(center), Some(MainAction::StartCapture));
-        assert_eq!(layout.hit_test(PointI::new(2, 2)), None);
-        assert_eq!(layout.hit_test(PointI::new(100, 140)), None);
-
-        let scaled = main_layout(MAIN_CLIENT_WIDTH_DIP as u32 * 144 / 96, 420, 144);
-        assert_eq!(
-            scaled.start.left,
-            (layout.start.left as f32 * 1.5).round() as i32
-        );
-        assert!(scaled.start.width() > layout.start.width());
-        assert_eq!(scaled.start.right, (MAIN_CLIENT_WIDTH_DIP - 24) * 144 / 96);
-        assert_eq!(
-            scaled.status.bottom,
-            (layout.status.bottom as f32 * 1.5).round() as i32
-        );
-        assert!(scaled.status.top > scaled.hero.bottom);
-    }
-
-    #[test]
-    fn hotkey_layout_hit_tests_every_control() {
-        let layout = hotkey_layout(
-            MAIN_CLIENT_WIDTH_DIP as u32,
-            MAIN_CLIENT_HEIGHT_DIP as u32,
-            96,
-            false,
-        );
-        assert_eq!(layout.hotkey_card.left, 12);
-        assert_eq!(layout.hotkey_card.right, MAIN_CLIENT_WIDTH_DIP - 12);
-        assert_eq!(layout.hotkey_card.top, 48);
-        assert_eq!(layout.hotkey_card.bottom, 242);
-        assert_eq!(layout.hotkey_title.left, 26);
-        assert_eq!(layout.hotkey_title.right + 10, layout.hotkey.left);
-        assert_eq!(layout.pin_hotkey_title.left, 26);
-        assert_eq!(layout.pin_hotkey_title.right + 10, layout.pin_hotkey.left);
-        assert_eq!(layout.history_hotkey_title.left, 26);
-        assert_eq!(
-            layout.history_hotkey_title.right + 10,
-            layout.history_hotkey.left
-        );
-        assert_eq!(layout.toggle_main_hotkey_title.left, 26);
-        assert_eq!(
-            layout.toggle_main_hotkey_title.right + 10,
-            layout.toggle_main_hotkey.left
-        );
-        assert_eq!(layout.close_pins_hotkey_title.left, 26);
-        assert_eq!(
-            layout.close_pins_hotkey_title.right + 10,
-            layout.close_pins_hotkey.left
-        );
-        assert_eq!(layout.hotkey.left, MAIN_CLIENT_WIDTH_DIP - 192);
-        assert_eq!(layout.hotkey.right, MAIN_CLIENT_WIDTH_DIP - 24);
-        assert_eq!(layout.hotkey.width(), 168);
-        assert_eq!(layout.hotkey.height(), 36);
-        assert_eq!(layout.hotkey.top, 51);
-        assert_eq!(layout.hotkey.bottom, 87);
-        assert_eq!(layout.pin_hotkey.left, MAIN_CLIENT_WIDTH_DIP - 192);
-        assert_eq!(layout.pin_hotkey.right, MAIN_CLIENT_WIDTH_DIP - 24);
-        assert_eq!(layout.pin_hotkey.top, 89);
-        assert_eq!(layout.pin_hotkey.bottom, 125);
-        assert_eq!(layout.history_hotkey.left, MAIN_CLIENT_WIDTH_DIP - 192);
-        assert_eq!(layout.history_hotkey.right, MAIN_CLIENT_WIDTH_DIP - 24);
-        assert_eq!(layout.history_hotkey.top, 127);
-        assert_eq!(layout.history_hotkey.bottom, 163);
-        assert_eq!(layout.toggle_main_hotkey.left, MAIN_CLIENT_WIDTH_DIP - 192);
-        assert_eq!(layout.toggle_main_hotkey.right, MAIN_CLIENT_WIDTH_DIP - 24);
-        assert_eq!(layout.toggle_main_hotkey.top, 165);
-        assert_eq!(layout.toggle_main_hotkey.bottom, 201);
-        assert_eq!(layout.close_pins_hotkey.left, MAIN_CLIENT_WIDTH_DIP - 192);
-        assert_eq!(layout.close_pins_hotkey.right, MAIN_CLIENT_WIDTH_DIP - 24);
-        assert_eq!(layout.close_pins_hotkey.top, 203);
-        assert_eq!(layout.close_pins_hotkey.bottom, 239);
-        assert_eq!(layout.save.top, MAIN_CLIENT_HEIGHT_DIP - 40);
-        assert_eq!(layout.save.bottom, MAIN_CLIENT_HEIGHT_DIP - 10);
-        assert!(layout.status_card.is_empty());
-        assert_eq!(layout.shortcuts_card.left, 12);
-        assert_eq!(layout.shortcuts_card.right, MAIN_CLIENT_WIDTH_DIP - 12);
-        assert_eq!(layout.shortcuts_card.top, 248);
-        assert_eq!(layout.shortcuts_card.bottom, 410);
-        assert_eq!(
-            layout.shortcuts_viewport,
-            RectI::new(24, 270, MAIN_CLIENT_WIDTH_DIP - 24, 405)
-        );
-        assert_eq!(layout.shortcut_row_height, 15);
-        assert_eq!(layout.shortcut_visible_rows(), 9);
-        assert_eq!(
-            layout.shortcut_max_scroll(),
-            crate::shortcuts::fixed_shortcut_row_count() - 9
-        );
-        let with_status = hotkey_layout(
-            MAIN_CLIENT_WIDTH_DIP as u32,
-            MAIN_CLIENT_HEIGHT_DIP as u32,
-            96,
-            true,
-        );
-        assert_eq!(with_status.status_card.top, 248);
-        assert_eq!(with_status.status_card.bottom, 300);
-        assert_eq!(with_status.shortcuts_card.top, 306);
-        assert_eq!(with_status.shortcuts_card.bottom, 410);
-        assert_eq!(
-            with_status.shortcuts_viewport,
-            RectI::new(24, 328, MAIN_CLIENT_WIDTH_DIP - 24, 405)
-        );
-        assert_eq!(with_status.shortcut_visible_rows(), 5);
-        assert_eq!(
-            with_status.shortcut_max_scroll(),
-            crate::shortcuts::fixed_shortcut_row_count() - 5
-        );
-        assert!(layout.hotkey.left > layout.hotkey_card.left);
-        assert!(layout.hotkey.right < layout.hotkey_card.right);
-        assert!(layout.shortcuts_card.top > layout.hotkey_card.bottom);
-        assert!(with_status.status_card.top > with_status.hotkey_card.bottom);
-        for control in HotkeyControl::TAB_ORDER {
-            let rect = layout.rect(control);
-            assert!(rect.width() > 0 && rect.height() > 0);
-            let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
-            assert_eq!(layout.hit_test(center), Some(control));
-        }
-        assert_eq!(layout.hit_test(PointI::new(4, 4)), None);
-        assert!(layout.cancel.right < layout.save.left);
-        let scaled = hotkey_layout(780, 450, 144, false);
-        assert!(scaled.hotkey.width() > layout.hotkey.width());
-        assert_eq!(scaled.hotkey.width(), 252);
-        assert_eq!(scaled.hotkey.height(), 54);
-        assert_eq!(scaled.pin_hotkey.top, scaled.hotkey.bottom + 3);
-        assert_eq!(scaled.history_hotkey.top, scaled.pin_hotkey.bottom + 3);
-        assert_eq!(
-            scaled.toggle_main_hotkey.top,
-            scaled.history_hotkey.bottom + 3
-        );
-        assert_eq!(
-            scaled.close_pins_hotkey.top,
-            scaled.toggle_main_hotkey.bottom + 3
-        );
-        let center = PointI::new(
-            scaled.hotkey.left + scaled.hotkey.width() / 2,
-            scaled.hotkey.top + scaled.hotkey.height() / 2,
-        );
-        assert_eq!(scaled.hit_test(center), Some(HotkeyControl::Hotkey));
-    }
-
-    #[test]
-    fn settings_layout_hit_tests_every_control() {
-        let layout = settings_layout(
-            SETTINGS_CLIENT_WIDTH_DIP as u32,
-            SETTINGS_CLIENT_HEIGHT_DIP as u32,
-            96,
-        );
-        assert_eq!(layout.options_card.left, 12);
-        assert_eq!(layout.options_card.right, MAIN_CLIENT_WIDTH_DIP - 12);
-        assert_eq!(layout.options_card.top, 48);
-        assert_eq!(layout.options_card.bottom, 184);
-        assert_eq!(layout.autostart.height(), 32);
-        assert_eq!(layout.hide_ui.height(), 32);
-        assert_eq!(layout.disable_notifications.height(), 32);
-        assert_eq!(layout.loupe_zoom.height(), 32);
-        assert_eq!(layout.autostart.top, 52);
-        assert_eq!(layout.autostart.bottom, 84);
-        assert_eq!(layout.hide_ui.top, 84);
-        assert_eq!(layout.hide_ui.bottom, 116);
-        assert_eq!(layout.disable_notifications.top, 116);
-        assert_eq!(layout.disable_notifications.bottom, 148);
-        assert_eq!(layout.loupe_zoom.top, 148);
-        assert_eq!(layout.loupe_zoom.bottom, 180);
-        assert_eq!(layout.loupe_zoom_decrease.width(), 28);
-        assert_eq!(layout.loupe_zoom_decrease.height(), 26);
-        assert_eq!(layout.loupe_zoom_increase.width(), 28);
-        assert_eq!(layout.loupe_zoom_increase.height(), 26);
-        assert!(layout.loupe_zoom_decrease.right < layout.loupe_zoom_value.left);
-        assert!(layout.loupe_zoom_value.right < layout.loupe_zoom_increase.left);
-        assert!(layout.loupe_zoom_increase.right < layout.loupe_zoom.right);
-        assert_eq!(layout.update.top, 194);
-        assert_eq!(layout.auto_update.bottom, 258);
-        // The footer adapts: it never rides over the status card and keeps
-        // its edge margin in short windows (spec 7.1).
-        assert!(layout.save.top > layout.status_card.bottom);
-        assert!(layout.save.bottom <= MAIN_CLIENT_HEIGHT_DIP - 8);
-        assert_eq!(layout.save.top, 416);
-        assert_eq!(layout.save.bottom, 446);
-        assert_eq!(layout.status_card.top, 268);
-        assert_eq!(layout.status_card.bottom, 320);
-        for control in SettingsControl::TAB_ORDER {
-            let rect = layout.rect(control);
-            assert!(rect.width() > 0 && rect.height() > 0);
-            let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
-            assert_eq!(layout.hit_test(center), Some(control));
-        }
-        assert_eq!(layout.hit_test(PointI::new(4, 4)), None);
-        assert!(layout.cancel.right < layout.save.left);
-        assert_eq!(layout.autostart.bottom, layout.hide_ui.top);
-        assert!(layout.status_card.top > layout.options_card.bottom);
-        assert!(layout.hide_ui.right > layout.hide_ui.left);
-        let scaled = settings_layout(780, 450, 144);
-        assert_eq!(scaled.options_card.left, 18);
-        assert_eq!(scaled.options_card.right, 780 - 18);
-        assert_eq!(scaled.autostart.height(), 48);
-    }
-
-    #[test]
-    fn control_tab_orders_cycle_both_ways() {
-        assert_eq!(WindowAction::HideToTray.next(false), WindowAction::Exit);
-        assert_eq!(WindowAction::HideToTray.next(true), WindowAction::Exit);
-        assert_eq!(HotkeyControl::Hotkey.next(false), HotkeyControl::PinHotkey);
-        assert_eq!(HotkeyControl::Hotkey.next(true), HotkeyControl::Save);
-        assert_eq!(
-            HotkeyControl::PinHotkey.next(false),
-            HotkeyControl::HistoryHotkey
-        );
-        assert_eq!(
-            HotkeyControl::HistoryHotkey.next(false),
-            HotkeyControl::ToggleMainHotkey
-        );
-        assert_eq!(
-            HotkeyControl::ToggleMainHotkey.next(false),
-            HotkeyControl::ClosePinsHotkey
-        );
-        assert_eq!(
-            HotkeyControl::ClosePinsHotkey.next(false),
-            HotkeyControl::Cancel
-        );
-        assert_eq!(HotkeyControl::Save.next(false), HotkeyControl::Hotkey);
-        assert_eq!(
-            SettingsControl::Autostart.next(false),
-            SettingsControl::HideUi
-        );
-        assert_eq!(SettingsControl::Autostart.next(true), SettingsControl::Save);
-        assert_eq!(
-            SettingsControl::Save.next(false),
-            SettingsControl::Autostart
-        );
-
-        assert_eq!(
-            MainControl::first_for_tab(MainTab::Home),
-            MainControl::Home(MainAction::StartCapture)
-        );
-        assert_eq!(
-            MainControl::last_for_tab(MainTab::Home),
-            MainControl::Home(MainAction::StartCapture)
-        );
-        assert_eq!(
-            MainControl::Tab(MainTab::Home).next_in_tab(MainTab::Home, false),
-            MainControl::Tab(MainTab::Hotkey)
-        );
-        assert_eq!(
-            MainControl::Tab(MainTab::Home).next_in_tab(MainTab::Home, true),
-            MainControl::Home(MainAction::StartCapture)
-        );
-        assert_eq!(
-            MainControl::Tab(MainTab::Hotkey).next_in_tab(MainTab::Home, false),
-            MainControl::Tab(MainTab::Settings)
-        );
-        assert_eq!(
-            MainControl::Tab(MainTab::Settings).next_in_tab(MainTab::Home, false),
-            MainControl::Window(WindowAction::HideToTray)
-        );
-        assert_eq!(
-            MainControl::Window(WindowAction::HideToTray).next_in_tab(MainTab::Home, false),
-            MainControl::Window(WindowAction::Exit)
-        );
-        assert_eq!(
-            MainControl::Window(WindowAction::Exit).next_in_tab(MainTab::Home, false),
-            MainControl::Home(MainAction::StartCapture)
-        );
-        assert_eq!(
-            MainControl::Home(MainAction::StartCapture).next_in_tab(MainTab::Home, false),
-            MainControl::Tab(MainTab::Home)
-        );
-        assert_eq!(
-            MainControl::Home(MainAction::StartCapture).next_in_tab(MainTab::Home, true),
-            MainControl::Window(WindowAction::Exit)
-        );
-        assert_eq!(
-            MainControl::Window(WindowAction::HideToTray).next_in_tab(MainTab::Home, true),
-            MainControl::Tab(MainTab::Settings)
-        );
-        assert_eq!(
-            MainControl::first_for_tab(MainTab::Hotkey),
-            MainControl::Hotkey(HotkeyControl::Hotkey)
-        );
-        assert_eq!(
-            MainControl::last_for_tab(MainTab::Hotkey),
-            MainControl::Hotkey(HotkeyControl::Save)
-        );
-        assert_eq!(
-            MainControl::first_for_tab(MainTab::Settings),
-            MainControl::Setting(SettingsControl::Autostart)
-        );
-        assert_eq!(
-            MainControl::last_for_tab(MainTab::Settings),
-            MainControl::Setting(SettingsControl::Save)
-        );
-        assert_eq!(
-            MainControl::Tab(MainTab::Settings).next_in_tab(MainTab::Hotkey, true),
-            MainControl::Tab(MainTab::Hotkey)
-        );
-        assert_eq!(
-            MainControl::Tab(MainTab::Settings).next_in_tab(MainTab::Hotkey, false),
-            MainControl::Window(WindowAction::HideToTray)
-        );
-        assert_eq!(
-            MainControl::Window(WindowAction::Exit).next_in_tab(MainTab::Settings, false),
-            MainControl::Setting(SettingsControl::Autostart)
-        );
-    }
-
-    #[test]
-    fn status_tone_flags_warning_keywords() {
-        assert_eq!(
-            status_tone_for_text("正在录制截图热键。"),
-            SettingsStatusTone::Info
-        );
-        assert_eq!(
-            status_tone_for_text("无法注册截图热键：冲突"),
-            SettingsStatusTone::Warning
-        );
-        assert_eq!(
-            status_tone_for_text("设置保存失败；已回滚。"),
-            SettingsStatusTone::Warning
-        );
-    }
-
-    fn sample_header(active_tab: MainTab) -> HeaderSurface {
-        HeaderSurface {
-            active_tab,
-            hovered_tab: Some(MainTab::Hotkey),
-            pressed_tab: None,
-            focused_tab: Some(active_tab),
-            hovered_action: None,
-            pressed_action: None,
-            focused_action: None,
-        }
-    }
-
-    fn sample_main_surface<'a>() -> MainWindowSurface<'a> {
-        MainWindowSurface {
-            width: MAIN_CLIENT_WIDTH_DIP as u32,
-            height: MAIN_CLIENT_HEIGHT_DIP as u32,
-            dpi: 96,
-            theme: Theme::Light,
-            header: sample_header(MainTab::Home),
-            status: "设置已保存。",
-            hovered: Some(MainAction::StartCapture),
-            pressed: None,
-            focused: Some(MainAction::StartCapture),
-        }
-    }
-
-    fn assert_accent_pixel(bitmap: &Bitmap, x: usize, y: usize) {
-        let index = (y * bitmap.width() as usize + x) * 4;
-        let blue = u32::from(bitmap.data()[index]);
-        let red = u32::from(bitmap.data()[index + 2]);
-        assert!(
-            blue > red + 80,
-            "expected accent-colored pixels, got blue={blue} red={red}"
-        );
-    }
-
-    fn assert_accent_at(bitmap: &Bitmap, rect: RectI) {
-        assert_accent_pixel(
-            bitmap,
-            rect.left as usize + 10,
-            rect.top as usize + rect.height() as usize / 2,
-        );
-    }
-
-    /// The active tab is a filled pill (spec 2.0): probe its background just
-    /// inside the left edge, clear of the centered label.
-    fn assert_active_tab_pill(bitmap: &Bitmap, tab: RectI, pill: COLORREF) {
-        let x = (tab.left + 3) as usize;
-        let y = (tab.top + tab.height() / 2) as usize;
-        let index = (y * bitmap.width() as usize + x) * 4;
-        let expected = (
-            u32::from((pill.0 & 0xFF) as u8),
-            u32::from(((pill.0 >> 8) & 0xFF) as u8),
-            u32::from(((pill.0 >> 16) & 0xFF) as u8),
-        );
-        let actual = (
-            u32::from(bitmap.data()[index + 2]),
-            u32::from(bitmap.data()[index + 1]),
-            u32::from(bitmap.data()[index]),
-        );
-        assert_eq!(actual, expected, "expected active-tab pill background");
-    }
-
-    #[test]
-    fn shortcut_wheel_scrolls_by_two_rows_and_clamps() {
-        let max = 24;
-        assert_eq!(scroll_shortcut_rows(0, -120, max), 2);
-        assert_eq!(scroll_shortcut_rows(0, -240, max), 4);
-        assert_eq!(scroll_shortcut_rows(4, 120, max), 2);
-        assert_eq!(scroll_shortcut_rows(0, 120, max), 0);
-        assert_eq!(scroll_shortcut_rows(23, -120, max), 24);
-        assert_eq!(scroll_shortcut_rows(24, -240, max), 24);
-        assert_eq!(scroll_shortcut_rows(10, 60, max), 10);
-        assert_eq!(scroll_shortcut_rows(30, 0, max), 24);
-        assert_eq!(scroll_shortcut_rows(2, -120, 1), 1);
-        assert_eq!(scroll_shortcut_rows(2, 120, 0), 0);
-    }
-
-    #[test]
-    fn renders_opaque_main_hotkey_and_settings_frames() {
-        let main = render_main_window(&sample_main_surface()).expect("render main");
-        assert_eq!(
-            (main.width(), main.height()),
-            (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
-        );
-        let top_left = &main.data()[0..4];
-        assert_eq!(top_left[3], 255);
-        assert!(top_left[2] > 240 && top_left[1] > 240 && top_left[0] > 240);
-        let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-        assert_active_tab_pill(&main, tabs.home, rgb(0xEC, 0xEE, 0xF2));
-
-        let hotkey_surface = HotkeyWindowSurface {
-            width: MAIN_CLIENT_WIDTH_DIP as u32,
-            height: MAIN_CLIENT_HEIGHT_DIP as u32,
-            dpi: 96,
-            theme: Theme::Light,
-            header: sample_header(MainTab::Hotkey),
-            hotkey_caption: "正在录制",
-            hotkey_value: "请按下快捷键…",
-            hotkey_recording: true,
-            hotkey_modified: false,
-            pin_caption: "当前热键",
-            pin_value: "Alt+P",
-            pin_recording: false,
-            pin_modified: true,
-            history_caption: "当前热键",
-            history_value: "Alt+H",
-            history_recording: false,
-            history_modified: false,
-            toggle_main_caption: "当前热键",
-            toggle_main_value: "Alt+W",
-            toggle_main_recording: false,
-            toggle_main_modified: false,
-            close_pins_caption: "当前热键",
-            close_pins_value: "Alt+X",
-            close_pins_recording: false,
-            close_pins_modified: false,
-            status: "请按下新的快捷键；按 Esc 取消录制。",
-            status_tone: SettingsStatusTone::Info,
-            hovered: Some(HotkeyControl::Hotkey),
-            pressed: Some(HotkeyControl::Hotkey),
-            focused: Some(HotkeyControl::Hotkey),
-            shortcut_scroll: 0,
-        };
-        let hotkey = render_hotkey_window(&hotkey_surface).expect("render hotkey");
-        assert_eq!(
-            (hotkey.width(), hotkey.height()),
-            (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
-        );
-        assert_eq!(hotkey.data()[3], 255);
-        assert_active_tab_pill(&hotkey, tabs.hotkey, rgb(0xEC, 0xEE, 0xF2));
-        assert_accent_at(
-            &hotkey,
-            hotkey_layout(
-                MAIN_CLIENT_WIDTH_DIP as u32,
-                MAIN_CLIENT_HEIGHT_DIP as u32,
-                96,
-                true,
-            )
-            .save,
-        );
-        let mut scrolled_surface = hotkey_surface;
-        scrolled_surface.shortcut_scroll = 24;
-        let scrolled = render_hotkey_window(&scrolled_surface).expect("render scrolled hotkey");
-        assert_ne!(hotkey.data(), scrolled.data());
-        scrolled_surface.shortcut_scroll = usize::MAX;
-        let clamped = render_hotkey_window(&scrolled_surface).expect("render clamped hotkey");
-        assert_eq!(scrolled.data(), clamped.data());
-
-        let settings_surface = SettingsWindowSurface {
-            width: SETTINGS_CLIENT_WIDTH_DIP as u32,
-            height: SETTINGS_CLIENT_HEIGHT_DIP as u32,
-            dpi: 96,
-            theme: Theme::Light,
-            header: sample_header(MainTab::Settings),
-            autostart: true,
-            hide_ui: false,
-            disable_notifications: false,
-            loupe_zoom_label: "8×",
-            loupe_zoom_decrease_enabled: true,
-            loupe_zoom_increase_enabled: false,
-            auto_update: false,
-            update_title: "当前版本 0.1.0",
-            update_label: "检查更新",
-            status: "无法注册截图热键：冲突。请重新输入，或按 Esc 取消。",
-            status_tone: SettingsStatusTone::Warning,
-            hovered: Some(SettingsControl::Save),
-            pressed: Some(SettingsControl::HideUi),
-            focused: Some(SettingsControl::Autostart),
-        };
-        let settings = render_settings_window(&settings_surface).expect("render settings");
-        assert_eq!(
-            (settings.width(), settings.height()),
-            (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
-        );
-        assert_eq!(settings.data()[3], 255);
-        assert_active_tab_pill(&settings, tabs.settings, rgb(0xEC, 0xEE, 0xF2));
-        assert_accent_at(
-            &settings,
-            settings_layout(
-                MAIN_CLIENT_WIDTH_DIP as u32,
-                MAIN_CLIENT_HEIGHT_DIP as u32,
-                96,
-            )
-            .save,
-        );
-    }
-
-    #[test]
-    fn dark_theme_uses_dark_surfaces_and_keeps_accent() {
-        let mut surface = sample_main_surface();
-        surface.theme = Theme::Dark;
-        let dark = render_main_window(&surface).expect("render dark main");
-        assert_eq!(
-            (dark.width(), dark.height()),
-            (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
-        );
-        let top_left = &dark.data()[0..4];
-        assert_eq!(top_left[3], 255);
-        assert!(top_left[0] < 60 && top_left[1] < 60 && top_left[2] < 60);
-        let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
-        assert_active_tab_pill(&dark, tabs.home, rgb(0x2C, 0x30, 0x38));
-        assert_accent_at(
-            &dark,
-            main_layout(
-                MAIN_CLIENT_WIDTH_DIP as u32,
-                MAIN_CLIENT_HEIGHT_DIP as u32,
-                96,
-            )
-            .start,
-        );
-
-        let light_surface = sample_main_surface();
-        let light = render_main_window(&light_surface).expect("render light main");
-        assert_ne!(light.data()[0..3], dark.data()[0..3]);
-        let _ = SETTINGS_CLIENT_HEIGHT_DIP;
-    }
-
-    fn sample_history_rows<'a>() -> [HistoryPanelRow<'a>; 2] {
-        [
-            HistoryPanelRow {
-                badge: "图",
-                title: "图片 1920 × 1080",
-                meta: "PNG · 2.0 MB",
-                thumbnail: None,
-            },
-            HistoryPanelRow {
-                badge: "文",
-                title: "一段复制的文字摘要",
-                meta: "12 字 · 1 行",
-                thumbnail: None,
-            },
-        ]
-    }
-
-    fn sample_history_surface<'a>(
-        rows: &'a [HistoryPanelRow<'a>],
-        preview: Option<HistoryPreviewContent<'a>>,
-    ) -> HistoryPanelSurface<'a> {
-        HistoryPanelSurface {
-            width: 1280,
-            height: 720,
-            dpi: 96,
-            theme: Theme::Light,
-            rows,
-            scroll: 0,
-            selected: Some(0),
-            hovered: None,
-            pressed: None,
-            clear_confirm: false,
-            clear_enabled: !rows.is_empty(),
-            delete_enabled: !rows.is_empty(),
-            pin_enabled: !rows.is_empty(),
-            status: "",
-            preview_title: if preview.is_some() { "图片" } else { "" },
-            preview_meta: if preview.is_some() {
-                "1920 × 1080 · 2.0 MB"
-            } else {
-                ""
-            },
-            preview,
-            backdrop: None,
-        }
-    }
-
-    #[test]
-    fn history_panel_layout_hit_tests_controls_rows_and_scroll() {
-        let layout = history_panel_layout(1280, 720, 96, 16, 5);
-        assert_eq!(layout.visible_rows(), 7);
-        assert_eq!(layout.row_start(), 5);
-        assert_eq!(layout.clear_button.left, 1096);
-        assert_eq!(layout.clear_button.right, 1188);
-        assert_eq!(layout.close_button.left, 1196);
-        assert_eq!(layout.close_button.right, 1252);
-        assert_eq!(layout.clear_button.top, 28);
-        assert_eq!(layout.clear_button.height(), 32);
-        assert_eq!(layout.list_rect.left, 924);
-        assert_eq!(layout.list_rect.right, 1264);
-        assert_eq!(layout.list_rect.top, 16);
-        assert_eq!(layout.list_rect.bottom, 704);
-        assert_eq!(layout.preview_rect.left, 16);
-        assert_eq!(layout.preview_rect.right, 912);
-        assert_eq!(layout.preview_rect.top, 16);
-        assert_eq!(layout.preview_rect.bottom, 704);
-        assert!(layout.list_rect.left > layout.preview_rect.right);
-        assert_eq!(layout.preview_image_rect.left, 32);
-        assert_eq!(layout.preview_image_rect.right, 896);
-        assert_eq!(layout.preview_image_rect.top, 64);
-        assert_eq!(layout.preview_image_rect.bottom, 620);
-        assert_eq!(layout.preview_status_rect.top, 628);
-        assert_eq!(layout.preview_status_rect.bottom, 648);
-        assert_eq!(layout.delete_button.left, 724);
-        assert_eq!(layout.delete_button.right, 800);
-        assert_eq!(layout.pin_button.left, 808);
-        assert_eq!(layout.pin_button.right, 896);
-        assert_eq!(layout.delete_button.top, 656);
-        assert_eq!(layout.delete_button.height(), 32);
-
-        let center =
-            |rect: RectI| PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
-        assert_eq!(
-            layout.hit_test(center(layout.clear_button)),
-            Some(HistoryAction::Clear)
-        );
-        assert_eq!(
-            layout.hit_test(center(layout.close_button)),
-            Some(HistoryAction::Close)
-        );
-        assert_eq!(
-            layout.hit_test(center(layout.delete_button)),
-            Some(HistoryAction::Delete)
-        );
-        assert_eq!(
-            layout.hit_test(center(layout.pin_button)),
-            Some(HistoryAction::Pin)
-        );
-        let first_row = layout.rows[0];
-        assert_eq!(
-            layout.hit_test(center(first_row)),
-            Some(HistoryAction::Select(5))
-        );
-        let last_row = *layout.rows.last().expect("visible rows");
-        assert_eq!(
-            layout.hit_test(center(last_row)),
-            Some(HistoryAction::Select(11))
-        );
-        assert_eq!(layout.hit_test(PointI::new(4, 4)), None);
-        assert_eq!(layout.hit_test(center(layout.preview_image_rect)), None);
-        let preview_center = PointI::new(
-            layout.preview_rect.left + layout.preview_rect.width() / 2,
-            layout.preview_rect.top + layout.preview_rect.height() / 2,
-        );
-        assert!(layout.is_backdrop_point(PointI::new(4, 4)));
-        assert!(!layout.is_backdrop_point(preview_center));
-        assert!(
-            !layout.is_backdrop_point(PointI::new(layout.list_rect.left, layout.list_rect.top))
-        );
-        assert_eq!(layout.rect(HistoryAction::Select(4)), RectI::default());
-        assert_eq!(layout.rect(HistoryAction::Select(5)), first_row);
-        assert_eq!(layout.rect(HistoryAction::Select(16)), RectI::default());
-        assert_eq!(layout.rect(HistoryAction::Pin), layout.pin_button);
-    }
-
-    #[test]
-    fn history_panel_layout_clamps_scroll_and_scales_with_dpi() {
-        let three = history_panel_layout(1280, 720, 96, 3, 9);
-        assert_eq!(three.row_start(), 0);
-        assert_eq!(three.visible_rows(), 7);
-        let row = three.rows[0];
-        assert_eq!(
-            three.hit_test(PointI::new(
-                row.left + row.width() / 2,
-                row.top + row.height() / 2
-            )),
-            Some(HistoryAction::Select(0))
-        );
-
-        let scaled = history_panel_layout(1920, 1080, 144, 16, 2);
-        assert_eq!(scaled.visible_rows(), 7);
-        assert_eq!(scaled.row_start(), 2);
-        assert_eq!(scaled.list_rect.left, 1386);
-        assert_eq!(scaled.list_rect.right, 1896);
-        assert_eq!(scaled.list_rect.top, 24);
-        assert_eq!(scaled.clear_button.left, 1644);
-        assert_eq!(scaled.clear_button.right, 1782);
-        assert_eq!(scaled.clear_button.height(), 48);
-        assert_eq!(scaled.close_button.left, 1794);
-        assert_eq!(scaled.close_button.width(), 84);
-        assert_eq!(scaled.clear_button.width(), 138);
-        assert_eq!(scaled.preview_rect.left, 24);
-        assert_eq!(scaled.preview_rect.right, 1368);
-        let row = scaled.rows[0];
-        assert_eq!(
-            scaled.hit_test(PointI::new(
-                row.left + row.width() / 2,
-                row.top + row.height() / 2
-            )),
-            Some(HistoryAction::Select(2))
-        );
-
-        let short = history_panel_layout(800, 300, 96, 4, 0);
-        assert_eq!(short.visible_rows(), 2);
-        assert_eq!(short.row_start(), 0);
-        assert!(short.preview_image_rect.height() > 0);
-        assert_eq!(short.list_rect.left, 444);
-
-        let tiny = history_panel_layout(800, 160, 96, 4, 0);
-        assert_eq!(tiny.visible_rows(), 1);
-        assert_eq!(tiny.row_start(), 0);
-        assert!(tiny.preview_image_rect.height() >= 0);
-    }
-
-    #[test]
-    fn renders_translucent_history_overlay_with_image_preview_and_empty_state() {
-        let rows = sample_history_rows();
-        let bitmap =
-            Bitmap::from_bgra8(2, 2, [0u8, 0, 255, 255].repeat(4)).expect("preview bitmap");
-        let preview = HistoryPreviewContent::Image {
-            bitmap: Some(&bitmap),
-            loading: false,
-        };
-        let mut surface = sample_history_surface(&rows, Some(preview));
-        surface.selected = Some(1);
-        let frame = render_history_panel(&surface).expect("render history panel");
-        assert_eq!((frame.width(), frame.height()), (1280, 720));
-        assert_eq!(frame.data()[3], HISTORY_OVERLAY_BACKDROP_ALPHA);
-        assert_eq!(&frame.data()[0..3], &[0, 0, 0]);
-        let layout = history_panel_layout(1280, 720, 96, rows.len(), 0);
-        let image = layout.preview_image_rect;
-        let x = image.left as usize + image.width() as usize / 2;
-        let y = image.top as usize + image.height() as usize / 2;
-        let index = (y * frame.width() as usize + x) * 4;
-        assert_eq!(frame.data()[index + 3], 255);
-        let red = frame.data()[index + 2];
-        let blue = frame.data()[index];
-        assert!(
-            red > 180 && blue < 80,
-            "expected red preview pixels, got red={red} blue={blue}"
-        );
-        // Preview and list areas have no card background; empty pixels stay as the mask.
-        let blank_x = (image.left + 4) as usize;
-        let blank_y = (image.top + 4) as usize;
-        let blank_index = (blank_y * frame.width() as usize + blank_x) * 4;
-        assert_eq!(
-            frame.data()[blank_index + 3],
-            HISTORY_OVERLAY_BACKDROP_ALPHA
-        );
-        assert_eq!(&frame.data()[blank_index..blank_index + 3], &[0, 0, 0]);
-        let list_blank_x = (layout.rows_rect.left + 10) as usize;
-        let list_blank_y = (layout.rows_rect.bottom - 10) as usize;
-        let list_blank_index = (list_blank_y * frame.width() as usize + list_blank_x) * 4;
-        assert_eq!(
-            frame.data()[list_blank_index + 3],
-            HISTORY_OVERLAY_BACKDROP_ALPHA
-        );
-        assert_eq!(
-            &frame.data()[list_blank_index..list_blank_index + 3],
-            &[0, 0, 0]
-        );
-        // Selected row badge uses the accent fill on the transparent list area.
-        let row = layout.rows[1];
-        let badge_x = (row.left + 8 + HISTORY_THUMBNAIL_SLOT_DIP / 2) as usize;
-        let badge_y = (row.top + row.height() / 2) as usize;
-        assert_accent_pixel(&frame, badge_x, badge_y);
-        assert_eq!(
-            frame.data()[(badge_y * frame.width() as usize + badge_x) * 4 + 3],
-            255
-        );
-
-        let empty = sample_history_surface(&[], None);
-        let empty_frame = render_history_panel(&empty).expect("render empty history panel");
-        assert_eq!(empty_frame.data()[3], HISTORY_OVERLAY_BACKDROP_ALPHA);
-        assert_eq!(&empty_frame.data()[0..3], &[0, 0, 0]);
-        let empty_blank_index =
-            ((image.top + 4) as usize * frame.width() as usize + (image.left + 4) as usize) * 4;
-        assert_eq!(
-            empty_frame.data()[empty_blank_index + 3],
-            HISTORY_OVERLAY_BACKDROP_ALPHA
-        );
-        let mut dark = empty;
-        dark.theme = Theme::Dark;
-        let dark_frame = render_history_panel(&dark).expect("render dark empty panel");
-        assert_eq!(empty_frame.data(), dark_frame.data());
-    }
-
-    #[test]
-    fn renders_history_panel_confirmation_text_preview_and_disabled_actions() {
-        let rows = sample_history_rows();
-        let mut surface = sample_history_surface(
-            &rows,
-            Some(HistoryPreviewContent::Text {
-                text: "复制文字预览",
-            }),
-        );
-        surface.selected = Some(1);
-        surface.hovered = Some(HistoryAction::Clear);
-        surface.pressed = Some(HistoryAction::Clear);
-        surface.clear_confirm = true;
-        surface.delete_enabled = false;
-        surface.pin_enabled = false;
-        surface.status = "该文字已在贴图中。";
-        let frame = render_history_panel(&surface).expect("render confirmed history panel");
-        assert_eq!(frame.data()[3], HISTORY_OVERLAY_BACKDROP_ALPHA);
-        let layout = history_panel_layout(1280, 720, 96, rows.len(), 0);
-        let clear = layout.rect(HistoryAction::Clear);
-        let probe_x = (clear.left + 10) as usize;
-        let probe_y = (clear.top + clear.height() / 2) as usize;
-        let index = (probe_y * frame.width() as usize + probe_x) * 4;
-        assert_eq!(frame.data()[index + 3], 255);
-        let red = frame.data()[index + 2];
-        let blue = frame.data()[index];
-        assert!(
-            red > blue + 60,
-            "expected danger confirm button, got red={red} blue={blue}"
-        );
-    }
-
-    #[test]
-    fn renders_history_panel_with_blurred_backdrop_and_row_thumbnails() {
-        let backdrop =
-            Bitmap::from_bgra8(4, 4, [100u8, 150, 200, 255].repeat(16)).expect("backdrop bitmap");
-        let thumbnail =
-            Bitmap::from_bgra8(2, 1, [0u8, 255, 0, 255].repeat(2)).expect("thumbnail bitmap");
-        let mut rows = sample_history_rows();
-        rows[0].thumbnail = Some(&thumbnail);
-        let mut surface = sample_history_surface(&rows, None);
-        surface.selected = Some(1);
-        surface.backdrop = Some(&backdrop);
-        let frame = render_history_panel(&surface).expect("render history panel with backdrop");
-        assert_eq!((frame.width(), frame.height()), (1280, 720));
-        // Blurred snapshot is dimmed by the 45% black mask and composited opaquely.
-        assert_eq!(frame.data()[3], 255);
-        assert!((i32::from(frame.data()[0]) - 55).abs() <= 1);
-        assert!((i32::from(frame.data()[1]) - 82).abs() <= 1);
-        assert!((i32::from(frame.data()[2]) - 110).abs() <= 1);
-
-        let layout = history_panel_layout(1280, 720, 96, rows.len(), 0);
-        let row = layout.rows[0];
-        let slot_x = (row.left + 8 + HISTORY_THUMBNAIL_SLOT_DIP / 2) as usize;
-        let slot_y = (row.top + row.height() / 2) as usize;
-        let index = (slot_y * frame.width() as usize + slot_x) * 4;
-        assert_eq!(frame.data()[index + 3], 255);
-        assert!(frame.data()[index + 1] > 200);
-        assert!(frame.data()[index] < 60 && frame.data()[index + 2] < 60);
-
-        // Text row without a thumbnail keeps the centered accent badge.
-        let text_row = layout.rows[1];
-        let badge_x = (text_row.left + 8 + HISTORY_THUMBNAIL_SLOT_DIP / 2) as usize;
-        let badge_y = (text_row.top + text_row.height() / 2) as usize;
-        assert_accent_pixel(&frame, badge_x, badge_y);
-        assert_eq!(
-            frame.data()[(badge_y * frame.width() as usize + badge_x) * 4 + 3],
-            255
-        );
-
-        let mut empty = sample_history_surface(&[], None);
-        empty.backdrop = Some(&backdrop);
-        let empty_frame = render_history_panel(&empty).expect("render empty history panel");
-        assert_eq!(empty_frame.data()[3], 255);
-        assert!((i32::from(empty_frame.data()[2]) - 110).abs() <= 1);
-    }
-}
+mod tests;
