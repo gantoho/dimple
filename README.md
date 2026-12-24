@@ -30,7 +30,7 @@
 - [Windows 兼容性规范](docs/WINDOWS_COMPATIBILITY.md)：Windows 10 1809 至 Windows 11 的 API 使用边界、DPI 契约、动态探测和验证方案。
 - [实施计划](docs/IMPLEMENTATION_PLAN.md)：M0–M10 里程碑、风险登记和每阶段退出条件。
 - [Windows 安装程序](docs/installer.md)：Inno Setup 安装/升级/卸载契约、本地构建、冒烟测试和发布资产。
-- [发布说明维护规范](docs/releases/README.md)：按版本独立维护的发布正文、模板与发布门禁；当前版本见 [v0.1.6 发布说明](docs/releases/v0.1.6.md)。
+- [发布说明维护规范](docs/releases/README.md)：按版本独立维护的发布正文、模板与发布门禁；当前版本见 [v0.1.7 发布说明](docs/releases/v0.1.7.md)。
 - [M0 验证记录](docs/M0_REPORT.md)：已实现的工程部分、实测数据、M0 退出条件对照和未覆盖的环境项。
 - [ADR-0001：截图模式识别并选中顶层窗口](docs/adr/0001-top-level-window-auto-region.md)：窗口自动识别的范围、快照数据和手势规则。
 - [ADR-0018：主窗口暗黑主题与双热键布局](docs/adr/0018-main-window-dark-theme-and-dual-hotkey-layout.md)：系统主题跟随、标题栏回退、快捷键页双字段与 300 DIP 布局。
