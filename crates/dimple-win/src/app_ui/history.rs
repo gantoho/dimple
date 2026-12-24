@@ -5,20 +5,30 @@
 
 use super::*;
 
-/// Fixed width of the history list card in the full-screen overlay (ADR-0035).
-pub const HISTORY_LIST_WIDTH_DIP: i32 = 340;
+/// Fixed width of the history list card in the full-screen overlay (ADR-0035,
+/// ADR-0049 thumbnail-first rows).
+pub const HISTORY_LIST_WIDTH_DIP: i32 = 380;
 /// Matches the screenshot selection mask (`DIM_COLOR` alpha 0.45).
 pub const HISTORY_OVERLAY_BACKDROP_ALPHA: u8 = 115;
-/// Fixed square slot for per-row image thumbnails (ADR-0036).
-pub const HISTORY_THUMBNAIL_SLOT_DIP: i32 = 64;
+/// Height of the thumbnail/summary area inside a history list card.
+pub const HISTORY_THUMBNAIL_AREA_HEIGHT_DIP: i32 = 104;
+/// Preview zoom range relative to the fit-to-viewport baseline (ADR-0049).
+pub const HISTORY_PREVIEW_ZOOM_MIN: f32 = 1.0;
+pub const HISTORY_PREVIEW_ZOOM_MAX: f32 = 8.0;
+pub const HISTORY_PREVIEW_ZOOM_STEP: f32 = 1.25;
+const HISTORY_PREVIEW_INSET_DIP: i32 = 8;
 const HISTORY_OVERLAY_SUPERSAMPLE_MAX_PIXELS: u64 = 3_000_000;
 const HISTORY_OVERLAY_MARGIN_DIP: i32 = 16;
 const HISTORY_CARD_GAP_DIP: i32 = 12;
 const HISTORY_LIST_PADDING_DIP: i32 = 12;
 const HISTORY_HEADER_HEIGHT_DIP: i32 = 32;
 const HISTORY_HEADER_GAP_DIP: i32 = 10;
-const HISTORY_ROW_HEIGHT_DIP: i32 = 80;
-const HISTORY_ROW_GAP_DIP: i32 = 4;
+const HISTORY_ROW_HEIGHT_DIP: i32 = 148;
+const HISTORY_ROW_GAP_DIP: i32 = 8;
+const HISTORY_ROW_PADDING_DIP: i32 = 8;
+const HISTORY_ROW_CAPTION_GAP_DIP: i32 = 4;
+const HISTORY_ROW_BOTTOM_PADDING_DIP: i32 = 4;
+const HISTORY_ROW_CONTENT_RADIUS_DIP: f32 = 10.0;
 const HISTORY_MAX_VISIBLE_ROWS: usize = 16;
 const HISTORY_PREVIEW_PADDING_DIP: i32 = 16;
 const HISTORY_PREVIEW_HEADER_DIP: i32 = 24;
@@ -29,14 +39,22 @@ const HISTORY_BUTTON_HEIGHT_DIP: i32 = 32;
 const HISTORY_CLEAR_WIDTH_DIP: i32 = 92;
 const HISTORY_CLOSE_WIDTH_DIP: i32 = 56;
 const HISTORY_ACTION_GAP_DIP: i32 = 8;
-const HISTORY_DELETE_WIDTH_DIP: i32 = 76;
-const HISTORY_PIN_WIDTH_DIP: i32 = 88;
+const HISTORY_ZOOM_BUTTON_WIDTH_DIP: i32 = 30;
+const HISTORY_ZOOM_VALUE_WIDTH_DIP: i32 = 52;
+const HISTORY_ZOOM_GAP_DIP: i32 = 4;
+const HISTORY_COPY_WIDTH_DIP: i32 = 56;
+const HISTORY_DELETE_WIDTH_DIP: i32 = 68;
+const HISTORY_PIN_WIDTH_DIP: i32 = 78;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoryAction {
     Clear,
     Close,
     Select(usize),
+    Copy,
+    ZoomOut,
+    ZoomReset,
+    ZoomIn,
     Delete,
     Pin,
 }
@@ -47,9 +65,13 @@ pub struct HistoryPanelLayout {
     pub preview_rect: RectI,
     pub preview_image_rect: RectI,
     pub preview_status_rect: RectI,
-    rows_rect: RectI,
+    pub rows_rect: RectI,
     clear_button: RectI,
     close_button: RectI,
+    copy_button: RectI,
+    zoom_out_button: RectI,
+    zoom_reset_button: RectI,
+    zoom_in_button: RectI,
     delete_button: RectI,
     pin_button: RectI,
     row_start: usize,
@@ -69,6 +91,10 @@ impl HistoryPanelLayout {
         let buttons = [
             (self.clear_button, HistoryAction::Clear),
             (self.close_button, HistoryAction::Close),
+            (self.copy_button, HistoryAction::Copy),
+            (self.zoom_out_button, HistoryAction::ZoomOut),
+            (self.zoom_reset_button, HistoryAction::ZoomReset),
+            (self.zoom_in_button, HistoryAction::ZoomIn),
             (self.delete_button, HistoryAction::Delete),
             (self.pin_button, HistoryAction::Pin),
         ];
@@ -92,6 +118,10 @@ impl HistoryPanelLayout {
         match action {
             HistoryAction::Clear => self.clear_button,
             HistoryAction::Close => self.close_button,
+            HistoryAction::Copy => self.copy_button,
+            HistoryAction::ZoomOut => self.zoom_out_button,
+            HistoryAction::ZoomReset => self.zoom_reset_button,
+            HistoryAction::ZoomIn => self.zoom_in_button,
             HistoryAction::Delete => self.delete_button,
             HistoryAction::Pin => self.pin_button,
             HistoryAction::Select(index) => {
@@ -110,9 +140,14 @@ impl HistoryPanelLayout {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HistoryPanelRow<'a> {
     pub badge: &'a str,
+    /// Caption title: image dimensions or the entry type name.
     pub title: &'a str,
+    /// Caption metadata: compressed size or character/line counts.
     pub meta: &'a str,
+    /// Wrapped summary shown inside the content area for text entries.
+    pub preview_text: &'a str,
     pub thumbnail: Option<&'a Bitmap>,
+    pub is_image: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -139,8 +174,12 @@ pub struct HistoryPanelSurface<'a> {
     pub pressed: Option<HistoryAction>,
     pub clear_confirm: bool,
     pub clear_enabled: bool,
+    pub copy_enabled: bool,
     pub delete_enabled: bool,
     pub pin_enabled: bool,
+    pub zoom_enabled: bool,
+    pub preview_zoom: f32,
+    pub preview_pan: PointI,
     pub status: &'a str,
     pub preview_title: &'a str,
     pub preview_meta: &'a str,
@@ -225,6 +264,10 @@ pub fn history_panel_layout(
     let button_height = dip_px(HISTORY_BUTTON_HEIGHT_DIP, dpi);
     let delete_width = dip_px(HISTORY_DELETE_WIDTH_DIP, dpi);
     let pin_width = dip_px(HISTORY_PIN_WIDTH_DIP, dpi);
+    let zoom_button_width = dip_px(HISTORY_ZOOM_BUTTON_WIDTH_DIP, dpi);
+    let zoom_value_width = dip_px(HISTORY_ZOOM_VALUE_WIDTH_DIP, dpi);
+    let zoom_gap = dip_px(HISTORY_ZOOM_GAP_DIP, dpi);
+    let copy_width = dip_px(HISTORY_COPY_WIDTH_DIP, dpi);
     let preview_inner_left = (preview_rect.left + preview_padding).min(preview_rect.right);
     let inner_right = (preview_rect.right - preview_padding).max(preview_inner_left);
     let action_bottom = (preview_rect.bottom - preview_padding).max(preview_rect.top);
@@ -234,6 +277,23 @@ pub fn history_panel_layout(
     let delete_right = (pin_left - action_gap).max(preview_inner_left);
     let delete_left = (delete_right - delete_width).max(preview_inner_left);
     let delete_button = RectI::new(delete_left, action_top, delete_right, action_bottom);
+    let left_limit = (delete_left - action_gap).max(preview_inner_left);
+    let clamp_left_button = |left: i32, right: i32| {
+        RectI::new(
+            left,
+            action_top,
+            right.min(left_limit).max(left),
+            action_bottom,
+        )
+    };
+    let zoom_out_left = preview_inner_left;
+    let zoom_out_button = clamp_left_button(zoom_out_left, zoom_out_left + zoom_button_width);
+    let zoom_reset_left = zoom_out_button.right + zoom_gap;
+    let zoom_reset_button = clamp_left_button(zoom_reset_left, zoom_reset_left + zoom_value_width);
+    let zoom_in_left = zoom_reset_button.right + zoom_gap;
+    let zoom_in_button = clamp_left_button(zoom_in_left, zoom_in_left + zoom_button_width);
+    let copy_left = zoom_in_button.right + action_gap;
+    let copy_button = clamp_left_button(copy_left, copy_left + copy_width);
     let status_bottom = (action_top - section_gap).max(preview_rect.top);
     let status_top = (status_bottom - status_height).max(preview_rect.top);
     let preview_status_rect =
@@ -252,11 +312,81 @@ pub fn history_panel_layout(
         rows_rect,
         clear_button,
         close_button,
+        copy_button,
+        zoom_out_button,
+        zoom_reset_button,
+        zoom_in_button,
         delete_button,
         pin_button,
         row_start,
         rows,
     }
+}
+
+/// Inner preview viewport after the 8 DIP inset, in physical client pixels.
+pub fn history_preview_viewport(layout: &HistoryPanelLayout, dpi: u32) -> RectI {
+    let rect = layout.preview_image_rect;
+    let inset = dip_px(HISTORY_PREVIEW_INSET_DIP, dpi);
+    let left = rect.left.saturating_add(inset);
+    let top = rect.top.saturating_add(inset);
+    let right = (rect.right - inset).max(left);
+    let bottom = (rect.bottom - inset).max(top);
+    RectI::new(left, top, right, bottom)
+}
+
+/// Fits an image into `viewport` while preserving aspect ratio (zoom 1.0).
+pub fn history_preview_fit_rect(viewport: RectI, source_width: u32, source_height: u32) -> RectI {
+    let empty = RectI::new(viewport.left, viewport.top, viewport.left, viewport.top);
+    if viewport.is_empty() || viewport.width() <= 0 || viewport.height() <= 0 {
+        return empty;
+    }
+    if source_width == 0 || source_height == 0 {
+        return empty;
+    }
+    let available_width = i64::from(viewport.width());
+    let available_height = i64::from(viewport.height());
+    let source_width = i64::from(source_width);
+    let source_height = i64::from(source_height);
+    let (dest_width, dest_height) =
+        if available_width * source_height <= available_height * source_width {
+            let height = (source_height * available_width / source_width)
+                .max(1)
+                .min(available_height) as i32;
+            (available_width as i32, height)
+        } else {
+            let width = (source_width * available_height / source_height)
+                .max(1)
+                .min(available_width) as i32;
+            (width, available_height as i32)
+        };
+    let left = viewport.left + (viewport.width() - dest_width) / 2;
+    let top = viewport.top + (viewport.height() - dest_height) / 2;
+    RectI::new(left, top, left + dest_width, top + dest_height)
+}
+
+pub fn clamp_history_preview_zoom(zoom: f32) -> f32 {
+    if !zoom.is_finite() {
+        return HISTORY_PREVIEW_ZOOM_MIN;
+    }
+    zoom.clamp(HISTORY_PREVIEW_ZOOM_MIN, HISTORY_PREVIEW_ZOOM_MAX)
+}
+
+pub fn history_preview_zoom_percent(zoom: f32) -> u32 {
+    (clamp_history_preview_zoom(zoom) * 100.0)
+        .round()
+        .max(100.0) as u32
+}
+
+/// Keeps the zoomed image covering the viewport when panned.
+pub fn clamp_history_preview_pan(pan: PointI, viewport: RectI, fit: RectI, zoom: f32) -> PointI {
+    let zoom = clamp_history_preview_zoom(zoom);
+    let scaled_width = (fit.width() as f32 * zoom).round() as i64;
+    let scaled_height = (fit.height() as f32 * zoom).round() as i64;
+    let max_x = ((scaled_width - i64::from(viewport.width())) / 2).max(0);
+    let max_y = ((scaled_height - i64::from(viewport.height())) / 2).max(0);
+    let max_x = i32::try_from(max_x).unwrap_or(i32::MAX);
+    let max_y = i32::try_from(max_y).unwrap_or(i32::MAX);
+    PointI::new(pan.x.clamp(-max_x, max_x), pan.y.clamp(-max_y, max_y))
 }
 
 fn downsample_overlay_canvas(
@@ -383,102 +513,188 @@ fn draw_history_row(
     let top = ss(rect.top);
     let right = ss(rect.right);
     let bottom = ss(rect.bottom);
-    let radius = 8.0 * unit;
-    if pressed || hovered || selected {
-        let background = if pressed && hovered {
-            col!(row_pressed_bg)
-        } else if selected {
-            col!(selection_bg)
-        } else {
-            col!(row_hover_bg)
-        };
-        fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
-    }
-    let padding = (8.0 * unit).round() as i32;
-    let slot_side = ((HISTORY_THUMBNAIL_SLOT_DIP as f32 * unit).round() as i32).max(1);
-    let slot_left = left + padding;
-    let slot_top = top + ((bottom - top) - slot_side) / 2;
-    if let Some(thumbnail) = row.thumbnail.filter(|bitmap| !bitmap.is_empty()) {
-        let source_width = i64::from(thumbnail.width().max(1));
-        let source_height = i64::from(thumbnail.height().max(1));
-        let slot = i64::from(slot_side);
-        let scale = (slot as f64 / source_width as f64).min(slot as f64 / source_height as f64);
-        let dest_width = ((source_width as f64 * scale).round() as i32).clamp(1, slot_side);
-        let dest_height = ((source_height as f64 * scale).round() as i32).clamp(1, slot_side);
-        let dest_left = slot_left + (slot_side - dest_width) / 2;
-        let dest_top = slot_top + (slot_side - dest_height) / 2;
-        draw_scaled_bitmap_ss(
-            dc,
-            thumbnail,
-            RectI::new(
-                dest_left,
-                dest_top,
-                dest_left + dest_width,
-                dest_top + dest_height,
-            ),
-        )?;
+    let radius = 12.0 * unit;
+    let background = if pressed && hovered {
+        col!(row_pressed_bg)
+    } else if selected {
+        col!(selection_bg)
+    } else if hovered {
+        col!(row_hover_bg)
     } else {
-        let badge_width = (32.0 * unit).round() as i32;
-        let badge_height = (22.0 * unit).round() as i32;
-        let badge_left = slot_left + (slot_side - badge_width) / 2;
-        let badge_top = top + ((bottom - top) - badge_height) / 2;
-        let badge_background = if selected {
-            col!(accent)
+        col!(preview_bg)
+    };
+    fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
+
+    let padding = (HISTORY_ROW_PADDING_DIP as f32 * unit).round() as i32;
+    let content_left = left + padding;
+    let content_right = right - padding;
+    let content_top = top + padding;
+    let content_height = (HISTORY_THUMBNAIL_AREA_HEIGHT_DIP as f32 * unit).round() as i32;
+    let content_bottom = (content_top + content_height).min(bottom);
+    fill_round_rect_ss(
+        dc,
+        content_left,
+        content_top,
+        content_right,
+        content_bottom,
+        HISTORY_ROW_CONTENT_RADIUS_DIP * unit,
+        col!(bg),
+    )?;
+    if row.is_image {
+        if let Some(thumbnail) = row.thumbnail.filter(|bitmap| !bitmap.is_empty()) {
+            let inset = (4.0 * unit).round() as i32;
+            let stage_left = content_left + inset;
+            let stage_top = content_top + inset;
+            let stage_right = content_right - inset;
+            let stage_bottom = content_bottom - inset;
+            let stage_width = i64::from((stage_right - stage_left).max(0));
+            let stage_height = i64::from((stage_bottom - stage_top).max(0));
+            if stage_width > 0 && stage_height > 0 {
+                let source_width = i64::from(thumbnail.width().max(1));
+                let source_height = i64::from(thumbnail.height().max(1));
+                let (dest_width, dest_height) =
+                    if stage_width * source_height <= stage_height * source_width {
+                        let height = (source_height * stage_width / source_width)
+                            .max(1)
+                            .min(stage_height) as i32;
+                        (stage_width as i32, height)
+                    } else {
+                        let width = (source_width * stage_height / source_height)
+                            .max(1)
+                            .min(stage_width) as i32;
+                        (width, stage_height as i32)
+                    };
+                let dest_left = stage_left + ((stage_right - stage_left) - dest_width) / 2;
+                let dest_top = stage_top + ((stage_bottom - stage_top) - dest_height) / 2;
+                draw_scaled_bitmap_ss(
+                    dc,
+                    thumbnail,
+                    RectI::new(
+                        dest_left,
+                        dest_top,
+                        dest_left + dest_width,
+                        dest_top + dest_height,
+                    ),
+                )?;
+            }
         } else {
-            col!(preview_bg)
-        };
-        let badge_text = if selected {
-            col!(white)
-        } else {
-            col!(text_secondary)
-        };
-        fill_round_rect_ss(
-            dc,
-            badge_left,
-            badge_top,
-            badge_left + badge_width,
-            badge_top + badge_height,
-            6.0 * unit,
-            badge_background,
-        )?;
-        draw_text_ss(
-            dc,
-            row.badge,
-            badge_left,
-            badge_top,
-            badge_left + badge_width,
-            badge_top + badge_height,
-            &fonts.caption,
-            badge_text,
-            single_center_vcenter(),
-        )?;
+            let badge_width = (44.0 * unit).round() as i32;
+            let badge_height = (30.0 * unit).round() as i32;
+            let badge_left = content_left + ((content_right - content_left) - badge_width) / 2;
+            let badge_top = content_top + ((content_bottom - content_top) - badge_height) / 2;
+            let badge_background = if selected {
+                col!(accent)
+            } else {
+                col!(preview_bg)
+            };
+            let badge_text = if selected {
+                col!(white)
+            } else {
+                col!(text_secondary)
+            };
+            fill_round_rect_ss(
+                dc,
+                badge_left,
+                badge_top,
+                badge_left + badge_width,
+                badge_top + badge_height,
+                8.0 * unit,
+                badge_background,
+            )?;
+            draw_text_ss(
+                dc,
+                row.badge,
+                badge_left,
+                badge_top,
+                badge_left + badge_width,
+                badge_top + badge_height,
+                &fonts.label,
+                badge_text,
+                single_center_vcenter(),
+            )?;
+        }
+    } else {
+        let inset = (10.0 * unit).round() as i32;
+        let text_left = content_left + inset;
+        let text_top = content_top + inset;
+        let text_right = content_right - inset;
+        let text_bottom = content_bottom - inset;
+        if text_right > text_left && text_bottom > text_top {
+            draw_text_ss(
+                dc,
+                row.preview_text,
+                text_left,
+                text_top,
+                text_right,
+                text_bottom,
+                &fonts.label,
+                col!(text_primary),
+                wrap_left_top(),
+            )?;
+        }
     }
-    let text_left = slot_left + slot_side + (10.0 * unit).round() as i32;
-    let text_right = right - (10.0 * unit).round() as i32;
-    let text_inset = (6.0 * unit).round() as i32;
-    let split = top + (bottom - top) * 54 / 100;
+
+    let caption_gap = (HISTORY_ROW_CAPTION_GAP_DIP as f32 * unit).round() as i32;
+    let caption_bottom = (bottom - (HISTORY_ROW_BOTTOM_PADDING_DIP as f32 * unit).round() as i32)
+        .max(content_bottom + caption_gap);
+    let caption_top = (content_bottom + caption_gap).min(caption_bottom);
+    let caption_inset = (2.0 * unit).round() as i32;
+    let badge_width = (20.0 * unit).round() as i32;
+    let badge_left = content_left + caption_inset;
+    draw_text_ss(
+        dc,
+        row.badge,
+        badge_left,
+        caption_top,
+        badge_left + badge_width,
+        caption_bottom,
+        &fonts.caption,
+        col!(accent_text),
+        single_left_vcenter(),
+    )?;
+    let caption_left = badge_left + badge_width;
+    let caption_right = content_right - caption_inset;
+    let caption_width = (caption_right - caption_left).max(0);
+    let meta_width = if row.meta.is_empty() {
+        0
+    } else {
+        (caption_width * 38 / 100).max(0)
+    };
+    let meta_gap = if meta_width > 0 {
+        (6.0 * unit).round() as i32
+    } else {
+        0
+    };
+    let title_right = (caption_right - meta_width - meta_gap).max(caption_left);
     draw_text_ss(
         dc,
         row.title,
-        text_left,
-        top + text_inset,
-        text_right,
-        split,
-        &fonts.label,
-        col!(text_primary),
+        caption_left,
+        caption_top,
+        title_right,
+        caption_bottom,
+        &fonts.status,
+        if selected {
+            col!(text_primary)
+        } else {
+            col!(text_secondary)
+        },
         single_left_vcenter_ellipsis(),
     )?;
-    draw_text_ss(
-        dc,
-        row.meta,
-        text_left,
-        split,
-        text_right,
-        bottom - text_inset,
-        &fonts.status,
-        col!(text_secondary),
-        single_left_vcenter_ellipsis(),
-    )
+    if meta_width > 0 {
+        draw_text_ss(
+            dc,
+            row.meta,
+            caption_right - meta_width,
+            caption_top,
+            caption_right,
+            caption_bottom,
+            &fonts.status,
+            col!(text_secondary),
+            single_right_vcenter_ellipsis(),
+        )?;
+    }
+    Ok(())
 }
 
 fn draw_history_scrollbar(
@@ -600,12 +816,16 @@ fn draw_scaled_bitmap_ss(dc: HDC, bitmap: &Bitmap, dest: RectI) -> Result<(), Wi
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_history_preview_content(
     dc: HDC,
     layout: &HistoryPanelLayout,
+    dpi: u32,
     unit: f32,
     fonts: &Fonts,
     preview: Option<HistoryPreviewContent<'_>>,
+    zoom: f32,
+    pan: PointI,
 ) -> Result<(), WinError> {
     let rect = layout.preview_image_rect;
     if rect.is_empty() || rect.width() <= 0 || rect.height() <= 0 {
@@ -647,39 +867,54 @@ fn draw_history_preview_content(
             if bitmap.is_empty() {
                 return Ok(());
             }
-            let inset = (8.0 * unit).round() as i32;
-            let available_width = ss(rect.width()) - 2 * inset;
-            let available_height = ss(rect.height()) - 2 * inset;
-            if available_width <= 0 || available_height <= 0 {
+            let viewport = history_preview_viewport(layout, dpi);
+            if viewport.is_empty() {
                 return Ok(());
             }
-            let source_width = bitmap.width() as i64;
-            let source_height = bitmap.height() as i64;
-            let (dest_width, dest_height) = if available_width as i64 * source_height
-                <= available_height as i64 * source_width
-            {
-                let height = (source_height * available_width as i64 / source_width)
-                    .max(1)
-                    .min(available_height as i64) as i32;
-                (available_width, height)
+            let fit = history_preview_fit_rect(viewport, bitmap.width(), bitmap.height());
+            if fit.is_empty() {
+                return Ok(());
+            }
+            let zoom = clamp_history_preview_zoom(zoom);
+            let pan = clamp_history_preview_pan(pan, viewport, fit, zoom);
+            let dest_width = ((fit.width() as f32 * zoom).round() as i32).max(1);
+            let dest_height = ((fit.height() as f32 * zoom).round() as i32).max(1);
+            let center_x = fit.left + fit.width() / 2;
+            let center_y = fit.top + fit.height() / 2;
+            let dest_left = ss(center_x - dest_width / 2 + pan.x);
+            let dest_top = ss(center_y - dest_height / 2 + pan.y);
+            let dest = RectI::new(
+                dest_left,
+                dest_top,
+                dest_left + ss(dest_width),
+                dest_top + ss(dest_height),
+            );
+            let clip = RectI::new(
+                ss(viewport.left),
+                ss(viewport.top),
+                ss(viewport.right),
+                ss(viewport.bottom),
+            );
+            // SAFETY: `dc` is the live canvas DC for this frame; the state is
+            // restored below before returning.
+            let saved = unsafe { SaveDC(dc) };
+            if saved == 0 {
+                return Err(WinError::last_os_error("SaveDC(history preview clip)"));
+            }
+            // SAFETY: `dc` is live and `clip` is in the same supersampled
+            // coordinates as `dest`.
+            let clip_result =
+                unsafe { IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom) };
+            let result = if clip_result.0 != 0 {
+                draw_scaled_bitmap_ss(dc, bitmap, dest)
             } else {
-                let width = (source_width * available_height as i64 / source_height)
-                    .max(1)
-                    .min(available_width as i64) as i32;
-                (width, available_height)
+                Ok(())
             };
-            let dest_left = ss(rect.left) + inset + (available_width - dest_width) / 2;
-            let dest_top = ss(rect.top) + inset + (available_height - dest_height) / 2;
-            draw_scaled_bitmap_ss(
-                dc,
-                bitmap,
-                RectI::new(
-                    dest_left,
-                    dest_top,
-                    dest_left + dest_width,
-                    dest_top + dest_height,
-                ),
-            )
+            // SAFETY: Restores the state saved above on the same DC.
+            unsafe {
+                let _ = RestoreDC(dc, saved);
+            }
+            result
         }
         Some(HistoryPreviewContent::Image {
             bitmap: None,
@@ -958,7 +1193,16 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
                     single_right_vcenter_ellipsis(),
                 )?;
             }
-            draw_history_preview_content(dc, &layout, unit, &fonts, surface.preview)?;
+            draw_history_preview_content(
+                dc,
+                &layout,
+                dpi,
+                unit,
+                &fonts,
+                surface.preview,
+                surface.preview_zoom,
+                surface.preview_pan,
+            )?;
             if !surface.status.is_empty() {
                 let warning = status_tone_for_text(surface.status) == SettingsStatusTone::Warning;
                 let rect = layout.preview_status_rect;
@@ -1000,9 +1244,76 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
                 }
             }
         } else {
-            draw_history_preview_content(dc, &layout, unit, &fonts, None)?;
+            draw_history_preview_content(
+                dc,
+                &layout,
+                dpi,
+                unit,
+                &fonts,
+                None,
+                surface.preview_zoom,
+                surface.preview_pan,
+            )?;
         }
 
+        let zoom_out_hovered = surface.hovered == Some(HistoryAction::ZoomOut);
+        let zoom_out_pressed = surface.pressed == Some(HistoryAction::ZoomOut) && zoom_out_hovered;
+        draw_history_button(
+            dc,
+            layout.rect(HistoryAction::ZoomOut),
+            unit,
+            &fonts,
+            "-",
+            false,
+            false,
+            surface.zoom_enabled,
+            zoom_out_hovered,
+            zoom_out_pressed,
+        )?;
+        let zoom_reset_hovered = surface.hovered == Some(HistoryAction::ZoomReset);
+        let zoom_reset_pressed =
+            surface.pressed == Some(HistoryAction::ZoomReset) && zoom_reset_hovered;
+        let zoom_label = format!("{}%", history_preview_zoom_percent(surface.preview_zoom));
+        draw_history_button(
+            dc,
+            layout.rect(HistoryAction::ZoomReset),
+            unit,
+            &fonts,
+            &zoom_label,
+            false,
+            false,
+            surface.zoom_enabled,
+            zoom_reset_hovered,
+            zoom_reset_pressed,
+        )?;
+        let zoom_in_hovered = surface.hovered == Some(HistoryAction::ZoomIn);
+        let zoom_in_pressed = surface.pressed == Some(HistoryAction::ZoomIn) && zoom_in_hovered;
+        draw_history_button(
+            dc,
+            layout.rect(HistoryAction::ZoomIn),
+            unit,
+            &fonts,
+            "+",
+            false,
+            false,
+            surface.zoom_enabled,
+            zoom_in_hovered,
+            zoom_in_pressed,
+        )?;
+        let copy_hovered = surface.hovered == Some(HistoryAction::Copy);
+        let copy_pressed = surface.pressed == Some(HistoryAction::Copy) && copy_hovered;
+        draw_history_button(
+            dc,
+            layout.rect(HistoryAction::Copy),
+            unit,
+            &fonts,
+            "复制",
+            true,
+            false,
+            surface.copy_enabled,
+            copy_hovered,
+            copy_pressed,
+        )?;
         let delete_hovered = surface.hovered == Some(HistoryAction::Delete);
         let delete_pressed = surface.pressed == Some(HistoryAction::Delete) && delete_hovered;
         draw_history_button(
@@ -1025,7 +1336,7 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
             unit,
             &fonts,
             "贴图",
-            true,
+            false,
             false,
             surface.pin_enabled,
             pin_hovered,
@@ -1051,19 +1362,33 @@ mod tests {
     use super::*;
     use crate::app_ui::tests::assert_accent_pixel;
 
+    fn pixel(frame: &Bitmap, x: i32, y: i32) -> [u8; 4] {
+        let index = (y as usize * frame.width() as usize + x as usize) * 4;
+        [
+            frame.data()[index],
+            frame.data()[index + 1],
+            frame.data()[index + 2],
+            frame.data()[index + 3],
+        ]
+    }
+
     fn sample_history_rows<'a>() -> [HistoryPanelRow<'a>; 2] {
         [
             HistoryPanelRow {
                 badge: "图",
                 title: "图片 1920 × 1080",
                 meta: "PNG · 2.0 MB",
+                preview_text: "",
                 thumbnail: None,
+                is_image: true,
             },
             HistoryPanelRow {
                 badge: "文",
-                title: "一段复制的文字摘要",
+                title: "文字",
                 meta: "12 字 · 1 行",
+                preview_text: "一段复制的文字摘要",
                 thumbnail: None,
+                is_image: false,
             },
         ]
     }
@@ -1072,6 +1397,7 @@ mod tests {
         rows: &'a [HistoryPanelRow<'a>],
         preview: Option<HistoryPreviewContent<'a>>,
     ) -> HistoryPanelSurface<'a> {
+        let zoom_enabled = matches!(preview, Some(HistoryPreviewContent::Image { .. }));
         HistoryPanelSurface {
             width: 1280,
             height: 720,
@@ -1084,8 +1410,12 @@ mod tests {
             pressed: None,
             clear_confirm: false,
             clear_enabled: !rows.is_empty(),
+            copy_enabled: !rows.is_empty(),
             delete_enabled: !rows.is_empty(),
             pin_enabled: !rows.is_empty(),
+            zoom_enabled,
+            preview_zoom: 1.0,
+            preview_pan: PointI::default(),
             status: "",
             preview_title: if preview.is_some() { "图片" } else { "" },
             preview_meta: if preview.is_some() {
@@ -1101,7 +1431,7 @@ mod tests {
     #[test]
     fn history_panel_layout_hit_tests_controls_rows_and_scroll() {
         let layout = history_panel_layout(1280, 720, 96, 16, 5);
-        assert_eq!(layout.visible_rows(), 7);
+        assert_eq!(layout.visible_rows(), 4);
         assert_eq!(layout.row_start(), 5);
         assert_eq!(layout.clear_button.left, 1096);
         assert_eq!(layout.clear_button.right, 1188);
@@ -1109,46 +1439,55 @@ mod tests {
         assert_eq!(layout.close_button.right, 1252);
         assert_eq!(layout.clear_button.top, 28);
         assert_eq!(layout.clear_button.height(), 32);
-        assert_eq!(layout.list_rect.left, 924);
+        assert_eq!(layout.list_rect.left, 884);
         assert_eq!(layout.list_rect.right, 1264);
         assert_eq!(layout.list_rect.top, 16);
         assert_eq!(layout.list_rect.bottom, 704);
         assert_eq!(layout.preview_rect.left, 16);
-        assert_eq!(layout.preview_rect.right, 912);
+        assert_eq!(layout.preview_rect.right, 872);
         assert_eq!(layout.preview_rect.top, 16);
         assert_eq!(layout.preview_rect.bottom, 704);
         assert!(layout.list_rect.left > layout.preview_rect.right);
         assert_eq!(layout.preview_image_rect.left, 32);
-        assert_eq!(layout.preview_image_rect.right, 896);
+        assert_eq!(layout.preview_image_rect.right, 856);
         assert_eq!(layout.preview_image_rect.top, 64);
         assert_eq!(layout.preview_image_rect.bottom, 620);
         assert_eq!(layout.preview_status_rect.top, 628);
         assert_eq!(layout.preview_status_rect.bottom, 648);
-        assert_eq!(layout.delete_button.left, 724);
-        assert_eq!(layout.delete_button.right, 800);
-        assert_eq!(layout.pin_button.left, 808);
-        assert_eq!(layout.pin_button.right, 896);
+        assert_eq!(layout.zoom_out_button.left, 32);
+        assert_eq!(layout.zoom_out_button.right, 62);
+        assert_eq!(layout.zoom_reset_button.left, 66);
+        assert_eq!(layout.zoom_reset_button.right, 118);
+        assert_eq!(layout.zoom_in_button.left, 122);
+        assert_eq!(layout.zoom_in_button.right, 152);
+        assert_eq!(layout.copy_button.left, 160);
+        assert_eq!(layout.copy_button.right, 216);
+        assert_eq!(layout.delete_button.left, 702);
+        assert_eq!(layout.delete_button.right, 770);
+        assert_eq!(layout.pin_button.left, 778);
+        assert_eq!(layout.pin_button.right, 856);
         assert_eq!(layout.delete_button.top, 656);
         assert_eq!(layout.delete_button.height(), 32);
+        let viewport = history_preview_viewport(&layout, 96);
+        assert_eq!(viewport.left, 40);
+        assert_eq!(viewport.top, 72);
+        assert_eq!(viewport.right, 848);
+        assert_eq!(viewport.bottom, 612);
 
         let center =
             |rect: RectI| PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
-        assert_eq!(
-            layout.hit_test(center(layout.clear_button)),
-            Some(HistoryAction::Clear)
-        );
-        assert_eq!(
-            layout.hit_test(center(layout.close_button)),
-            Some(HistoryAction::Close)
-        );
-        assert_eq!(
-            layout.hit_test(center(layout.delete_button)),
-            Some(HistoryAction::Delete)
-        );
-        assert_eq!(
-            layout.hit_test(center(layout.pin_button)),
-            Some(HistoryAction::Pin)
-        );
+        for (rect, action) in [
+            (layout.clear_button, HistoryAction::Clear),
+            (layout.close_button, HistoryAction::Close),
+            (layout.zoom_out_button, HistoryAction::ZoomOut),
+            (layout.zoom_reset_button, HistoryAction::ZoomReset),
+            (layout.zoom_in_button, HistoryAction::ZoomIn),
+            (layout.copy_button, HistoryAction::Copy),
+            (layout.delete_button, HistoryAction::Delete),
+            (layout.pin_button, HistoryAction::Pin),
+        ] {
+            assert_eq!(layout.hit_test(center(rect)), Some(action));
+        }
         let first_row = layout.rows[0];
         assert_eq!(
             layout.hit_test(center(first_row)),
@@ -1157,7 +1496,7 @@ mod tests {
         let last_row = *layout.rows.last().expect("visible rows");
         assert_eq!(
             layout.hit_test(center(last_row)),
-            Some(HistoryAction::Select(11))
+            Some(HistoryAction::Select(8))
         );
         assert_eq!(layout.hit_test(PointI::new(4, 4)), None);
         assert_eq!(layout.hit_test(center(layout.preview_image_rect)), None);
@@ -1174,13 +1513,14 @@ mod tests {
         assert_eq!(layout.rect(HistoryAction::Select(5)), first_row);
         assert_eq!(layout.rect(HistoryAction::Select(16)), RectI::default());
         assert_eq!(layout.rect(HistoryAction::Pin), layout.pin_button);
+        assert_eq!(layout.rect(HistoryAction::Copy), layout.copy_button);
     }
 
     #[test]
     fn history_panel_layout_clamps_scroll_and_scales_with_dpi() {
         let three = history_panel_layout(1280, 720, 96, 3, 9);
         assert_eq!(three.row_start(), 0);
-        assert_eq!(three.visible_rows(), 7);
+        assert_eq!(three.visible_rows(), 4);
         let row = three.rows[0];
         assert_eq!(
             three.hit_test(PointI::new(
@@ -1191,9 +1531,9 @@ mod tests {
         );
 
         let scaled = history_panel_layout(1920, 1080, 144, 16, 2);
-        assert_eq!(scaled.visible_rows(), 7);
+        assert_eq!(scaled.visible_rows(), 4);
         assert_eq!(scaled.row_start(), 2);
-        assert_eq!(scaled.list_rect.left, 1386);
+        assert_eq!(scaled.list_rect.left, 1326);
         assert_eq!(scaled.list_rect.right, 1896);
         assert_eq!(scaled.list_rect.top, 24);
         assert_eq!(scaled.clear_button.left, 1644);
@@ -1203,7 +1543,7 @@ mod tests {
         assert_eq!(scaled.close_button.width(), 84);
         assert_eq!(scaled.clear_button.width(), 138);
         assert_eq!(scaled.preview_rect.left, 24);
-        assert_eq!(scaled.preview_rect.right, 1368);
+        assert_eq!(scaled.preview_rect.right, 1308);
         let row = scaled.rows[0];
         assert_eq!(
             scaled.hit_test(PointI::new(
@@ -1214,15 +1554,40 @@ mod tests {
         );
 
         let short = history_panel_layout(800, 300, 96, 4, 0);
-        assert_eq!(short.visible_rows(), 2);
+        assert_eq!(short.visible_rows(), 1);
         assert_eq!(short.row_start(), 0);
         assert!(short.preview_image_rect.height() > 0);
-        assert_eq!(short.list_rect.left, 444);
+        assert_eq!(short.list_rect.left, 404);
 
         let tiny = history_panel_layout(800, 160, 96, 4, 0);
         assert_eq!(tiny.visible_rows(), 1);
         assert_eq!(tiny.row_start(), 0);
         assert!(tiny.preview_image_rect.height() >= 0);
+    }
+
+    #[test]
+    fn history_preview_zoom_geometry_clamps_and_fits() {
+        let layout = history_panel_layout(1280, 720, 96, 2, 0);
+        let viewport = history_preview_viewport(&layout, 96);
+        let fit = history_preview_fit_rect(viewport, 1920, 1080);
+        assert_eq!(fit.width(), 808);
+        assert_eq!(fit.height(), 454);
+        assert_eq!(fit.left, viewport.left);
+        assert_eq!(fit.top, viewport.top + (540 - 454) / 2);
+
+        assert_eq!(clamp_history_preview_zoom(0.2), 1.0);
+        assert_eq!(clamp_history_preview_zoom(20.0), 8.0);
+        assert_eq!(clamp_history_preview_zoom(f32::NAN), 1.0);
+        assert_eq!(history_preview_zoom_percent(1.0), 100);
+        assert_eq!(history_preview_zoom_percent(1.25), 125);
+        assert_eq!(history_preview_zoom_percent(8.0), 800);
+
+        let at_fit = clamp_history_preview_pan(PointI::new(50, -50), viewport, fit, 1.0);
+        assert_eq!(at_fit, PointI::new(0, 0));
+        let zoomed = clamp_history_preview_pan(PointI::new(1000, -1000), viewport, fit, 2.0);
+        assert_eq!(zoomed, PointI::new(404, -184));
+        let nudged = clamp_history_preview_pan(PointI::new(100, 100), viewport, fit, 2.0);
+        assert_eq!(nudged, PointI::new(100, 100));
     }
 
     #[test]
@@ -1242,56 +1607,52 @@ mod tests {
         assert_eq!(&frame.data()[0..3], &[0, 0, 0]);
         let layout = history_panel_layout(1280, 720, 96, rows.len(), 0);
         let image = layout.preview_image_rect;
-        let x = image.left as usize + image.width() as usize / 2;
-        let y = image.top as usize + image.height() as usize / 2;
-        let index = (y * frame.width() as usize + x) * 4;
-        assert_eq!(frame.data()[index + 3], 255);
-        let red = frame.data()[index + 2];
-        let blue = frame.data()[index];
+        let x = image.left + image.width() / 2;
+        let y = image.top + image.height() / 2;
+        let center = pixel(&frame, x, y);
+        assert_eq!(center[3], 255);
         assert!(
-            red > 180 && blue < 80,
-            "expected red preview pixels, got red={red} blue={blue}"
+            center[2] > 180 && center[0] < 80,
+            "expected red preview pixels, got {center:?}"
         );
-        // Preview and list areas have no card background; empty pixels stay as the mask.
-        let blank_x = (image.left + 4) as usize;
-        let blank_y = (image.top + 4) as usize;
-        let blank_index = (blank_y * frame.width() as usize + blank_x) * 4;
-        assert_eq!(
-            frame.data()[blank_index + 3],
-            HISTORY_OVERLAY_BACKDROP_ALPHA
+        // Preview inset and empty list space stay as the translucent mask.
+        let blank = pixel(&frame, image.left + 4, image.top + 4);
+        assert_eq!(blank[3], HISTORY_OVERLAY_BACKDROP_ALPHA);
+        assert_eq!(&blank[0..3], &[0, 0, 0]);
+        let list_blank = pixel(
+            &frame,
+            layout.rows_rect.left + 10,
+            layout.rows_rect.bottom - 10,
         );
-        assert_eq!(&frame.data()[blank_index..blank_index + 3], &[0, 0, 0]);
-        let list_blank_x = (layout.rows_rect.left + 10) as usize;
-        let list_blank_y = (layout.rows_rect.bottom - 10) as usize;
-        let list_blank_index = (list_blank_y * frame.width() as usize + list_blank_x) * 4;
-        assert_eq!(
-            frame.data()[list_blank_index + 3],
-            HISTORY_OVERLAY_BACKDROP_ALPHA
+        assert_eq!(list_blank[3], HISTORY_OVERLAY_BACKDROP_ALPHA);
+        assert_eq!(&list_blank[0..3], &[0, 0, 0]);
+        // Selected text row uses the selection background on its card frame.
+        let text_row = layout.rows[1];
+        let card = pixel(&frame, text_row.left + 4, text_row.top + 130);
+        assert_eq!(card[3], 255);
+        assert_eq!(&card[0..3], &[0x4D, 0x33, 0x22]);
+        assert!(text_row.height() > 0);
+
+        // Zoomed preview still draws inside the clipped viewport.
+        let mut zoomed = surface;
+        zoomed.selected = Some(0);
+        zoomed.preview_zoom = 2.0;
+        zoomed.preview_pan = PointI::new(20, 10);
+        let zoomed_frame = render_history_panel(&zoomed).expect("render zoomed preview");
+        let center = pixel(&zoomed_frame, x, y);
+        assert!(
+            center[2] > 180 && center[0] < 80,
+            "expected zoomed red preview pixels, got {center:?}"
         );
-        assert_eq!(
-            &frame.data()[list_blank_index..list_blank_index + 3],
-            &[0, 0, 0]
-        );
-        // Selected row badge uses the accent fill on the transparent list area.
-        let row = layout.rows[1];
-        let badge_x = (row.left + 8 + HISTORY_THUMBNAIL_SLOT_DIP / 2) as usize;
-        let badge_y = (row.top + row.height() / 2) as usize;
-        assert_accent_pixel(&frame, badge_x, badge_y);
-        assert_eq!(
-            frame.data()[(badge_y * frame.width() as usize + badge_x) * 4 + 3],
-            255
-        );
+        let outside = pixel(&zoomed_frame, image.left + 4, image.top + 4);
+        assert_eq!(outside[3], HISTORY_OVERLAY_BACKDROP_ALPHA);
 
         let empty = sample_history_surface(&[], None);
         let empty_frame = render_history_panel(&empty).expect("render empty history panel");
         assert_eq!(empty_frame.data()[3], HISTORY_OVERLAY_BACKDROP_ALPHA);
         assert_eq!(&empty_frame.data()[0..3], &[0, 0, 0]);
-        let empty_blank_index =
-            ((image.top + 4) as usize * frame.width() as usize + (image.left + 4) as usize) * 4;
-        assert_eq!(
-            empty_frame.data()[empty_blank_index + 3],
-            HISTORY_OVERLAY_BACKDROP_ALPHA
-        );
+        let empty_blank = pixel(&empty_frame, image.left + 4, image.top + 4);
+        assert_eq!(empty_blank[3], HISTORY_OVERLAY_BACKDROP_ALPHA);
         let mut dark = empty;
         dark.theme = Theme::Dark;
         let dark_frame = render_history_panel(&dark).expect("render dark empty panel");
@@ -1318,15 +1679,11 @@ mod tests {
         assert_eq!(frame.data()[3], HISTORY_OVERLAY_BACKDROP_ALPHA);
         let layout = history_panel_layout(1280, 720, 96, rows.len(), 0);
         let clear = layout.rect(HistoryAction::Clear);
-        let probe_x = (clear.left + 10) as usize;
-        let probe_y = (clear.top + clear.height() / 2) as usize;
-        let index = (probe_y * frame.width() as usize + probe_x) * 4;
-        assert_eq!(frame.data()[index + 3], 255);
-        let red = frame.data()[index + 2];
-        let blue = frame.data()[index];
+        let probe = pixel(&frame, clear.left + 10, clear.top + clear.height() / 2);
+        assert_eq!(probe[3], 255);
         assert!(
-            red > blue + 60,
-            "expected danger confirm button, got red={red} blue={blue}"
+            probe[2] > probe[0] + 60,
+            "expected danger confirm button, got {probe:?}"
         );
     }
 
@@ -1350,22 +1707,40 @@ mod tests {
         assert!((i32::from(frame.data()[2]) - 110).abs() <= 1);
 
         let layout = history_panel_layout(1280, 720, 96, rows.len(), 0);
-        let row = layout.rows[0];
-        let slot_x = (row.left + 8 + HISTORY_THUMBNAIL_SLOT_DIP / 2) as usize;
-        let slot_y = (row.top + row.height() / 2) as usize;
-        let index = (slot_y * frame.width() as usize + slot_x) * 4;
-        assert_eq!(frame.data()[index + 3], 255);
-        assert!(frame.data()[index + 1] > 200);
-        assert!(frame.data()[index] < 60 && frame.data()[index + 2] < 60);
+        let image_row = layout.rows[0];
+        let content_left = image_row.left + 8;
+        let content_right = image_row.right - 8;
+        let content_top = image_row.top + 8;
+        let content_height = HISTORY_THUMBNAIL_AREA_HEIGHT_DIP;
+        let stage_width = (content_right - content_left - 8) as i64;
+        let stage_height = (content_height - 8) as i64;
+        let dest_width = ((stage_height * 2).min(stage_width)) as i32;
+        let dest_left = content_left + 4 + (stage_width as i32 - dest_width) / 2 + dest_width / 2;
+        let dest_top = content_top + 4 + (stage_height as i32) / 2;
+        let thumb = pixel(&frame, dest_left, dest_top);
+        assert_eq!(thumb[3], 255);
+        assert!(thumb[1] > 200, "expected green thumbnail, got {thumb:?}");
+        assert!(thumb[0] < 60 && thumb[2] < 60);
 
-        // Text row without a thumbnail keeps the centered accent badge.
+        // Text rows render the summary in the large content area and highlight
+        // the selected card with the selection background.
         let text_row = layout.rows[1];
-        let badge_x = (text_row.left + 8 + HISTORY_THUMBNAIL_SLOT_DIP / 2) as usize;
-        let badge_y = (text_row.top + text_row.height() / 2) as usize;
-        assert_accent_pixel(&frame, badge_x, badge_y);
-        assert_eq!(
-            frame.data()[(badge_y * frame.width() as usize + badge_x) * 4 + 3],
-            255
+        let card = pixel(&frame, text_row.left + 4, text_row.top + 130);
+        assert_eq!(&card[0..3], &[0x4D, 0x33, 0x22]);
+        let stage = pixel(&frame, text_row.left + 8 + 4, text_row.top + 8 + 4);
+        assert_eq!(&stage[0..3], &[0x0F, 0x0D, 0x0C]);
+
+        let empty_rows = sample_history_rows();
+        let mut placeholder = sample_history_surface(&empty_rows, None);
+        placeholder.selected = Some(0);
+        let placeholder_frame =
+            render_history_panel(&placeholder).expect("render selected image placeholder");
+        let content_center_x = (layout.rows[0].left + layout.rows[0].right) / 2;
+        let content_center_y = layout.rows[0].top + 8 + content_height / 2;
+        assert_accent_pixel(
+            &placeholder_frame,
+            (content_center_x + 18) as usize,
+            content_center_y as usize,
         );
 
         let mut empty = sample_history_surface(&[], None);

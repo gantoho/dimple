@@ -19,6 +19,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::error::{WinError, WinResultExt};
 use crate::shortcuts;
+use crate::theme;
 use crate::window::WindowHandle;
 
 /// The application-defined message the tray icon posts to its owner window.
@@ -330,6 +331,7 @@ pub fn show_menu(
     anchor: Option<(i32, i32)>,
     hotkeys: &TrayHotkeys<'_>,
 ) -> Result<Option<TrayMenuChoice>, WinError> {
+    theme::prepare_menu_theme(owner);
     // SAFETY: The popup menu is created and destroyed by this function.
     let menu: HMENU = unsafe { CreatePopupMenu() }.context("CreatePopupMenu")?;
     let entries = menu_entries(hotkeys);

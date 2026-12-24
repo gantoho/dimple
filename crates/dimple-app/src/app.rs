@@ -33,8 +33,9 @@ use crate::app::features::editor::{
     AnnotationTool, DEFAULT_ANNOTATION_COLOR, DEFAULT_ANNOTATION_WIDTH_DIP, TextEditInfo,
 };
 use crate::app::features::history::{
-    CopyHistory, HistoryBackdrop, HistoryKey, HistoryPreviewState, HistoryThumbnailEntry,
-    ImageFingerprint, PendingHistoryBackdrop, PendingHistoryPreview, PendingHistoryThumbnail,
+    CopyHistory, HistoryBackdrop, HistoryKey, HistoryPreviewDrag, HistoryPreviewState,
+    HistoryThumbnailEntry, ImageFingerprint, PendingHistoryBackdrop, PendingHistoryCopy,
+    PendingHistoryPreview, PendingHistoryThumbnail,
 };
 use crate::app::features::pin::{
     PendingPinRequest, PendingPinSave, PendingPinZoom, PinCopyState, PinState,
@@ -81,6 +82,7 @@ const MSG_HISTORY_PREVIEW_READY: u32 = APP_MESSAGE_BASE + 18;
 const MSG_HISTORY_THUMBNAIL_READY: u32 = APP_MESSAGE_BASE + 30;
 const MSG_HISTORY_BACKDROP_READY: u32 = APP_MESSAGE_BASE + 31;
 const MSG_PIN_ZOOM_READY: u32 = APP_MESSAGE_BASE + 32;
+const MSG_HISTORY_COPY_READY: u32 = APP_MESSAGE_BASE + 33;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -136,6 +138,10 @@ enum Effect {
     PinSaveDialog {
         pin_id: u64,
         owner: WindowHandle,
+    },
+    HistoryMenu {
+        owner: WindowHandle,
+        key: HistoryKey,
     },
     TrayMenu {
         anchor: Option<(i32, i32)>,
@@ -239,6 +245,10 @@ struct App {
     history_status: String,
     history_preview: Option<HistoryPreviewState>,
     pending_history_preview: Option<PendingHistoryPreview>,
+    history_preview_zoom: f32,
+    history_preview_pan: PointI,
+    history_preview_drag: Option<HistoryPreviewDrag>,
+    pending_history_copy: Option<PendingHistoryCopy>,
     history_backdrop: Option<HistoryBackdrop>,
     pending_history_backdrop: Option<PendingHistoryBackdrop>,
     history_thumbnails: Vec<HistoryThumbnailEntry>,
@@ -332,6 +342,10 @@ impl App {
             history_status: String::new(),
             history_preview: None,
             pending_history_preview: None,
+            history_preview_zoom: 1.0,
+            history_preview_pan: PointI::default(),
+            history_preview_drag: None,
+            pending_history_copy: None,
             history_backdrop: None,
             pending_history_backdrop: None,
             history_thumbnails: Vec::new(),

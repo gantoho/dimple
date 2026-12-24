@@ -10,10 +10,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::error::{WinError, WinResultExt};
+use crate::theme;
 use crate::window::WindowHandle;
 
-/// Maximum shadow alpha (0-255) right next to the pinned image.
-const SHADOW_MAX_ALPHA: f32 = 0.38;
+/// Maximum soft drop-shadow alpha right next to the pinned image.
+const SHADOW_MAX_ALPHA: f32 = 0.42;
+/// Crisp dark edge outline drawn in the padding ring around the image so the
+/// sticker keeps a clear boundary even on light or busy backgrounds.
+const SHADOW_EDGE_ALPHA: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinMenuChoice {
@@ -36,6 +40,7 @@ pub fn show_pin_menu(
     allow_reset: bool,
     allow_edit: bool,
 ) -> Result<Option<PinMenuChoice>, WinError> {
+    theme::prepare_menu_theme(owner);
     // SAFETY: CreatePopupMenu takes no arguments and returns an owned menu handle.
     let menu: HMENU = unsafe { CreatePopupMenu() }.context("CreatePopupMenu")?;
     let result = (|| -> Result<Option<PinMenuChoice>, WinError> {
@@ -131,7 +136,8 @@ pub fn show_pin_menu(
 }
 
 /// Renders a premultiplied BGRA frame containing the scaled image at
-/// `(shadow_px, shadow_px)` surrounded by a soft black drop shadow.
+/// `(shadow_px, shadow_px)` surrounded by a soft black drop shadow shifted
+/// slightly downward and a 1-pixel dark edge outline.
 ///
 /// The image pixels are copied unchanged; only the padding pixels of the
 /// returned bitmap carry shadow alpha.
@@ -162,6 +168,8 @@ pub fn render_pin_frame(scaled: &Bitmap, shadow_px: i32) -> Result<(Bitmap, i32)
     let image_h = scaled.height() as i32;
     let frame_w = width as i32;
     let frame_h = height as i32;
+    let shadow_offset_y = (padding / 6).max(0);
+    let shadow_radius = (padding - shadow_offset_y) as f32 + 1.0;
     let data = frame.data_mut();
     for y in 0..frame_h {
         for x in 0..frame_w {
@@ -174,6 +182,23 @@ pub fn render_pin_frame(scaled: &Bitmap, shadow_px: i32) -> Result<(Bitmap, i32)
                 data[target..target + 4].copy_from_slice(pixel);
                 continue;
             }
+            // Distance to the original image edge controls the crisp 1px rim;
+            // the soft shadow falls off from the downward-shifted silhouette.
+            let edge_dx = if ix < 0 {
+                -ix
+            } else if ix >= image_w {
+                ix - image_w + 1
+            } else {
+                0
+            };
+            let edge_dy = if iy < 0 {
+                -iy
+            } else if iy >= image_h {
+                iy - image_h + 1
+            } else {
+                0
+            };
+            let shadow_y = iy - shadow_offset_y;
             let dx = if ix < 0 {
                 -ix
             } else if ix >= image_w {
@@ -181,16 +206,20 @@ pub fn render_pin_frame(scaled: &Bitmap, shadow_px: i32) -> Result<(Bitmap, i32)
             } else {
                 0
             };
-            let dy = if iy < 0 {
-                -iy
-            } else if iy >= image_h {
-                iy - image_h + 1
+            let dy = if shadow_y < 0 {
+                -shadow_y
+            } else if shadow_y >= image_h {
+                shadow_y - image_h + 1
             } else {
                 0
             };
             let distance = ((dx * dx + dy * dy) as f32).sqrt();
-            let falloff = (1.0 - distance / (padding as f32 + 1.0)).clamp(0.0, 1.0);
-            let alpha = (SHADOW_MAX_ALPHA * falloff * falloff * 255.0 + 0.5) as u8;
+            let falloff = (1.0 - distance / shadow_radius).clamp(0.0, 1.0);
+            let mut alpha = SHADOW_MAX_ALPHA * falloff * falloff * 255.0;
+            if edge_dx <= 1 && edge_dy <= 1 {
+                alpha = alpha.max(SHADOW_EDGE_ALPHA * 255.0);
+            }
+            let alpha = (alpha + 0.5).clamp(0.0, 255.0) as u8;
             data[target] = 0;
             data[target + 1] = 0;
             data[target + 2] = 0;
@@ -223,6 +252,29 @@ mod tests {
         assert_eq!(corner[3], 0);
         let adjacent = 7 * frame.stride() + 5 * 4;
         assert!(frame.data()[adjacent + 3] > 0);
+    }
+
+    #[test]
+    fn pin_frame_edge_outline_and_drop_shadow_stay_subtle_on_all_sides() {
+        let image = Bitmap::from_bgra8(4, 4, vec![255; 4 * 4 * 4]).expect("image");
+        let (frame, padding) = render_pin_frame(&image, 12).expect("frame");
+        assert_eq!(padding, 12);
+        let alpha_at =
+            |x: i32, y: i32| frame.data()[(y as usize * frame.stride() + x as usize * 4) + 3];
+        // 1px crisp rim directly outside every side of the image.
+        assert_eq!(alpha_at(11, 12), 140);
+        assert_eq!(alpha_at(16, 11), 140);
+        assert_eq!(alpha_at(16, 16), 140);
+        // Shadow falls downward: below the image is stronger than above it.
+        assert!(alpha_at(16, 16 + 4) > alpha_at(16, 12 - 4));
+        // Outer frame corners remain fully transparent.
+        assert_eq!(alpha_at(0, 0), 0);
+        assert_eq!(alpha_at(27, 27), 0);
+        // Image pixels are untouched.
+        let inner = frame
+            .crop(dimple_core::RectI::new(12, 12, 16, 16))
+            .expect("inner crop");
+        assert_eq!(inner.data(), image.data());
     }
 
     #[test]

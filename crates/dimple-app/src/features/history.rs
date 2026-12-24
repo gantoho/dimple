@@ -7,29 +7,44 @@ use std::sync::{Arc, mpsc};
 use dimple_core::{Bitmap, PointI, RectI};
 use dimple_render::{decode_png_scaled, gaussian_blur_downsampled};
 use dimple_win::app_ui::{
-    HISTORY_THUMBNAIL_SLOT_DIP, HistoryAction, HistoryPanelRow, HistoryPanelSurface,
-    HistoryPreviewContent, history_panel_layout, render_history_panel,
+    HISTORY_PREVIEW_ZOOM_STEP, HISTORY_THUMBNAIL_AREA_HEIGHT_DIP, HistoryAction, HistoryPanelRow,
+    HistoryPanelSurface, HistoryPreviewContent, clamp_history_preview_pan,
+    clamp_history_preview_zoom, history_panel_layout, history_preview_fit_rect,
+    history_preview_viewport, render_history_panel,
 };
 use dimple_win::capture_gdi::capture_monitor;
+use dimple_win::clipboard::{self, PublishError};
+use dimple_win::history_menu::HistoryMenuChoice;
 use dimple_win::layered::update_layered_window;
 use dimple_win::monitor::enumerate_monitors;
-use dimple_win::os::{ComApartment, settle_desktop_composition};
+use dimple_win::os::{ComApartment, cursor_position, settle_desktop_composition};
 use dimple_win::window::{KeyModifiers, Window, WindowEvent, WindowEventKind};
 
 use crate::app::{
-    App, MSG_HISTORY_BACKDROP_READY, MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_THUMBNAIL_READY, Phase,
-    VK_DELETE, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP, scale_dip,
+    App, Effect, MSG_HISTORY_BACKDROP_READY, MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY,
+    MSG_HISTORY_THUMBNAIL_READY, Phase, VK_C, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    scale_dip,
 };
 use crate::jobs;
 use crate::jobs::JobHandle;
 
 use super::pin::{PinPrepareInput, PinRequestSource};
 
+const VK_0: u32 = 0x30;
+const VK_NUMPAD0: u32 = 0x60;
+const VK_ADD: u32 = 0x6B;
+const VK_SUBTRACT: u32 = 0x6D;
+const VK_OEM_PLUS: u32 = 0xBB;
+const VK_OEM_MINUS: u32 = 0xBD;
+
 pub(in crate::app) const HISTORY_OVERLAY_BLUR_SIGMA_DIP: f32 = 16.0;
 
 pub(in crate::app) const HISTORY_OVERLAY_BLUR_MAX_DIMENSION: u32 = 512;
 
-pub(in crate::app) const HISTORY_THUMBNAIL_MAX_DIMENSION: u32 = 512;
+pub(in crate::app) const HISTORY_THUMBNAIL_MAX_DIMENSION: u32 = 1024;
+
+/// Preview images decode at source resolution up to this side (ADR-0049).
+pub(in crate::app) const HISTORY_PREVIEW_MAX_DECODE_DIMENSION: u32 = 4096;
 
 /// Compressed copy/pin history budget (ADR-0031): newest entries win and old
 /// ones are evicted, keeping idle retention bounded without decoded bitmaps.
@@ -41,7 +56,7 @@ pub(in crate::app) const COPY_HISTORY_MAX_BYTES: usize = 12 * 1024 * 1024;
 pub(in crate::app) const HISTORY_PREVIEW_TEXT_MAX_CHARS: usize = 4000;
 
 /// Maximum characters kept in one list-row summary before drawing.
-pub(in crate::app) const HISTORY_ROW_SUMMARY_MAX_CHARS: usize = 80;
+pub(in crate::app) const HISTORY_ROW_SUMMARY_MAX_CHARS: usize = 120;
 
 /// Content identity used by the copy history to deduplicate entries and skip
 /// images that are currently pinned (ADR-0031).
@@ -120,6 +135,21 @@ pub(in crate::app) struct PendingHistoryThumbnail {
     pub(in crate::app) receiver: Receiver<Result<Bitmap, String>>,
     pub(in crate::app) job: JobHandle,
     pub(in crate::app) key: ImageFingerprint,
+}
+
+/// In-flight copy of one history image back to the clipboard (ADR-0049).
+pub(in crate::app) struct PendingHistoryCopy {
+    pub(in crate::app) receiver: Receiver<Result<Vec<u8>, String>>,
+    pub(in crate::app) job: JobHandle,
+    pub(in crate::app) key: HistoryKey,
+    pub(in crate::app) sequence: u32,
+    pub(in crate::app) png: Arc<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) struct HistoryPreviewDrag {
+    pub(in crate::app) origin: PointI,
+    pub(in crate::app) pan: PointI,
 }
 
 impl CopyHistoryEntry {
@@ -383,6 +413,7 @@ impl App {
         self.history_backdrop_pressed = false;
         self.history_clear_confirm = false;
         self.history_status.clear();
+        self.reset_history_preview_view();
         self.reconcile_history_selection();
         self.clamp_history_scroll();
         self.start_history_preview();
@@ -417,6 +448,8 @@ impl App {
         self.history_backdrop_pressed = false;
         self.history_clear_confirm = false;
         self.history_status.clear();
+        self.reset_history_preview_view();
+        self.cancel_history_copy();
         self.cancel_history_preview();
         self.cancel_history_backdrop();
         self.cancel_history_thumbnails();
@@ -436,7 +469,9 @@ impl App {
         }
         self.history_pressed = None;
         self.history_backdrop_pressed = false;
+        self.history_preview_drag = None;
         self.clamp_history_scroll();
+        self.clamp_history_preview_view();
     }
 
     pub(in crate::app) fn invalidate_history_panel(&self) {
@@ -528,6 +563,7 @@ impl App {
         self.history_status.clear();
         if changed {
             self.history_selected = Some(key);
+            self.reset_history_preview_view();
             self.start_history_preview();
         }
         self.invalidate_history_panel();
@@ -559,6 +595,10 @@ impl App {
                     self.select_history_entry(index);
                 }
             }
+            HistoryAction::Copy => self.copy_history_selected(),
+            HistoryAction::ZoomOut => self.zoom_history_preview_by(-1),
+            HistoryAction::ZoomReset => self.reset_history_preview_zoom(),
+            HistoryAction::ZoomIn => self.zoom_history_preview_by(1),
             HistoryAction::Delete => self.delete_history_selected(),
             HistoryAction::Pin => self.try_pin_history_selected(),
         }
@@ -578,6 +618,8 @@ impl App {
         self.history_selected = None;
         self.history_scroll = 0;
         self.history_status.clear();
+        self.reset_history_preview_view();
+        self.cancel_history_copy();
         self.cancel_history_preview();
         self.cancel_history_thumbnails();
         self.invalidate_history_panel();
@@ -591,11 +633,20 @@ impl App {
         let Some(index) = self.history_selected_index() else {
             return;
         };
+        let selected_key = self.copy_history.key_at(index);
         if self.copy_history.remove(index).is_none() {
             return;
         }
+        if self
+            .pending_history_copy
+            .as_ref()
+            .is_some_and(|pending| Some(&pending.key) == selected_key.as_ref())
+        {
+            self.cancel_history_copy();
+        }
         self.history_clear_confirm = false;
         self.history_status.clear();
+        self.reset_history_preview_view();
         let remaining = self.copy_history.len();
         match history_next_selection(index, remaining) {
             None => {
@@ -612,15 +663,6 @@ impl App {
         self.sync_history_thumbnails();
         self.invalidate_history_panel();
         log::info!("copy history entry deleted; remaining {remaining}");
-    }
-
-    pub(in crate::app) fn history_preview_max_dimension(&self) -> u32 {
-        let Some(layout) = self.history_layout() else {
-            return 0;
-        };
-        let rect = layout.preview_image_rect;
-        let side = rect.width().max(rect.height()).clamp(1, 8192);
-        u32::try_from(side).unwrap_or(4096)
     }
 
     pub(in crate::app) fn cancel_history_preview(&mut self) {
@@ -641,14 +683,15 @@ impl App {
         let Some(index) = self.copy_history.index_of(&key) else {
             return;
         };
-        let Some(CopyHistoryEntry::Image { png, .. }) = self.copy_history.get(index).cloned()
+        let Some(CopyHistoryEntry::Image { png, fingerprint }) =
+            self.copy_history.get(index).cloned()
         else {
             return;
         };
         let Some(main_handle) = self.main_handle else {
             return;
         };
-        let max_dimension = self.history_preview_max_dimension();
+        let max_dimension = history_preview_decode_dimension(fingerprint.width, fingerprint.height);
         let message_token = self.message_token;
         let (sender, receiver) = mpsc::channel();
         let job = jobs::spawn_cpu(move |cancel| {
@@ -673,10 +716,90 @@ impl App {
         self.pending_history_preview = Some(PendingHistoryPreview { receiver, job, key });
     }
 
-    pub(in crate::app) fn refresh_history_preview_for_geometry(&mut self) {
-        if self.history_visible && self.history_selected_index().is_some() {
-            self.start_history_preview();
+    pub(in crate::app) fn reset_history_preview_view(&mut self) {
+        self.history_preview_zoom = 1.0;
+        self.history_preview_pan = PointI::default();
+        self.history_preview_drag = None;
+    }
+
+    pub(in crate::app) fn clamp_history_preview_view(&mut self) {
+        let zoom = self.history_preview_zoom;
+        let pan = self.clamp_selected_history_pan(self.history_preview_pan, zoom);
+        if self.history_preview_pan != pan {
+            self.history_preview_pan = pan;
+            self.invalidate_history_panel();
         }
+    }
+
+    pub(in crate::app) fn history_selected_image_fingerprint(&self) -> Option<ImageFingerprint> {
+        let index = self.history_selected_index()?;
+        match self.copy_history.get(index)? {
+            CopyHistoryEntry::Image { fingerprint, .. } => Some(*fingerprint),
+            CopyHistoryEntry::Text(_) => None,
+        }
+    }
+
+    pub(in crate::app) fn clamp_selected_history_pan(&self, pan: PointI, zoom: f32) -> PointI {
+        let Some(fingerprint) = self.history_selected_image_fingerprint() else {
+            return PointI::default();
+        };
+        let Some(layout) = self.history_layout() else {
+            return PointI::default();
+        };
+        let dpi = self.history_handle.map(|handle| handle.dpi()).unwrap_or(96);
+        let viewport = history_preview_viewport(&layout, dpi);
+        let fit = history_preview_fit_rect(viewport, fingerprint.width, fingerprint.height);
+        clamp_history_preview_pan(pan, viewport, fit, zoom)
+    }
+
+    pub(in crate::app) fn zoom_history_preview_by(&mut self, steps: i32) {
+        if steps == 0 || !self.history_preview_zoom_enabled() {
+            return;
+        }
+        let zoom = history_preview_zoom_after_steps(self.history_preview_zoom, steps);
+        if (zoom - self.history_preview_zoom).abs() < f32::EPSILON {
+            return;
+        }
+        self.history_preview_zoom = zoom;
+        self.history_preview_pan = self.clamp_selected_history_pan(self.history_preview_pan, zoom);
+        self.invalidate_history_panel();
+    }
+
+    pub(in crate::app) fn reset_history_preview_zoom(&mut self) {
+        if !self.history_preview_zoom_enabled() {
+            return;
+        }
+        if self.history_preview_zoom == 1.0 && self.history_preview_pan == PointI::default() {
+            return;
+        }
+        self.reset_history_preview_view();
+        self.invalidate_history_panel();
+    }
+
+    pub(in crate::app) fn history_preview_zoom_enabled(&self) -> bool {
+        self.history_selected_image_fingerprint().is_some()
+    }
+
+    /// Client-space pointer position on the history panel, used to route wheel
+    /// input between preview zoom and list scrolling.
+    pub(in crate::app) fn history_pointer_position(&self) -> Option<PointI> {
+        let cursor = cursor_position().ok()?;
+        let bounds = history_panel_bounds();
+        Some(PointI::new(
+            cursor.x.saturating_sub(bounds.left),
+            cursor.y.saturating_sub(bounds.top),
+        ))
+    }
+
+    pub(in crate::app) fn history_wheel_over_preview(&self) -> bool {
+        if !self.history_preview_zoom_enabled() {
+            return false;
+        }
+        let Some(pointer) = self.history_pointer_position() else {
+            return false;
+        };
+        self.history_layout()
+            .is_some_and(|layout| layout.preview_rect.contains_point(pointer))
     }
 
     pub(in crate::app) fn history_thumbnail_max_dimension(&self) -> u32 {
@@ -685,8 +808,13 @@ impl App {
             .map(|handle| handle.dpi())
             .unwrap_or(96)
             .max(96);
-        let slot = scale_dip(HISTORY_THUMBNAIL_SLOT_DIP, dpi).max(1);
-        let doubled = i64::from(slot) * 2;
+        let content_height = scale_dip(HISTORY_THUMBNAIL_AREA_HEIGHT_DIP, dpi).max(1);
+        let content_width = self
+            .history_layout()
+            .map(|layout| layout.rows_rect.width())
+            .unwrap_or(0);
+        let area = content_width.max(content_height);
+        let doubled = i64::from(area) * 2;
         u32::try_from(doubled)
             .unwrap_or(HISTORY_THUMBNAIL_MAX_DIMENSION)
             .clamp(1, HISTORY_THUMBNAIL_MAX_DIMENSION)
@@ -925,6 +1053,179 @@ impl App {
         }
     }
 
+    /// Availability of each context-menu item for the entry identified by
+    /// `key`; `None` when the panel no longer shows that entry.
+    pub(in crate::app) fn history_menu_state(
+        &self,
+        key: &HistoryKey,
+    ) -> Option<(bool, bool, bool, bool)> {
+        if !self.history_visible {
+            return None;
+        }
+        let index = self.copy_history.index_of(key)?;
+        let is_image = matches!(
+            self.copy_history.get(index),
+            Some(CopyHistoryEntry::Image { .. })
+        );
+        let choice_pending = self.history_choice_pending();
+        Some((
+            is_image,
+            self.pending_history_copy.is_none(),
+            self.pending_pin_clipboard.is_none() && !choice_pending,
+            !choice_pending,
+        ))
+    }
+
+    pub(in crate::app) fn apply_history_menu_choice(
+        &mut self,
+        key: HistoryKey,
+        choice: HistoryMenuChoice,
+    ) {
+        if self.exiting || !self.history_visible {
+            return;
+        }
+        let Some(index) = self.copy_history.index_of(&key) else {
+            return;
+        };
+        if self.history_selected.as_ref() != Some(&key) {
+            self.history_selected = Some(key);
+            self.ensure_history_index_visible(index);
+            self.reset_history_preview_view();
+            self.start_history_preview();
+        }
+        match choice {
+            HistoryMenuChoice::Copy => self.copy_history_selected(),
+            HistoryMenuChoice::Pin => self.try_pin_history_selected(),
+            HistoryMenuChoice::Delete => self.delete_history_selected(),
+        }
+    }
+
+    pub(in crate::app) fn copy_history_selected(&mut self) {
+        if self.exiting || self.pending_history_copy.is_some() {
+            return;
+        }
+        let Some(index) = self.history_selected_index() else {
+            return;
+        };
+        let Some(entry) = self.copy_history.get(index).cloned() else {
+            return;
+        };
+        self.history_clear_confirm = false;
+        let Some(main_handle) = self.main_handle else {
+            self.history_status = "主窗口不可用，无法复制历史内容。".to_owned();
+            self.invalidate_history_panel();
+            return;
+        };
+        let sequence = clipboard::sequence_number();
+        match entry {
+            CopyHistoryEntry::Text(text) => {
+                match clipboard::publish_text(main_handle, sequence, &text) {
+                    Ok(()) => {
+                        self.history_status = "已复制文字到剪贴板。".to_owned();
+                        log::info!("history text copied to clipboard");
+                    }
+                    Err(PublishError::Changed) => {
+                        self.history_status = "剪贴板已变化，未覆盖；请重试复制文字。".to_owned();
+                    }
+                    Err(PublishError::Platform(error)) => {
+                        self.history_status = format!("写入剪贴板失败：{error}");
+                    }
+                }
+                self.invalidate_history_panel();
+            }
+            CopyHistoryEntry::Image { png, fingerprint } => {
+                self.history_status = "正在复制图片…".to_owned();
+                self.invalidate_history_panel();
+                let key = HistoryKey::Image(fingerprint);
+                let max_dimension = fingerprint.width.max(fingerprint.height).max(1);
+                let message_token = self.message_token;
+                let (sender, receiver) = mpsc::channel();
+                let job_png = png.clone();
+                let job = jobs::spawn_cpu(move |cancel| {
+                    let result = (|| -> Result<Vec<u8>, String> {
+                        let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+                        if cancel.is_cancelled() {
+                            return Err("复制已取消".to_owned());
+                        }
+                        let bitmap = decode_png_scaled(&job_png, max_dimension)
+                            .map_err(|error| error.to_string())?;
+                        if cancel.is_cancelled() {
+                            return Err("复制已取消".to_owned());
+                        }
+                        clipboard::dibv5_bytes(&bitmap).map_err(|error| error.to_string())
+                    })();
+                    if sender.send(result).is_ok()
+                        && let Err(error) =
+                            main_handle.post_app_message(MSG_HISTORY_COPY_READY, message_token, 0)
+                    {
+                        log::warn!("failed to wake UI after history copy encoding: {error}");
+                    }
+                });
+                self.pending_history_copy = Some(PendingHistoryCopy {
+                    receiver,
+                    job,
+                    key,
+                    sequence,
+                    png,
+                });
+            }
+        }
+    }
+
+    pub(in crate::app) fn cancel_history_copy(&mut self) {
+        if let Some(pending) = self.pending_history_copy.take() {
+            pending.job.cancel();
+        }
+    }
+
+    pub(in crate::app) fn on_history_copy_ready(&mut self) {
+        let Some(pending) = self.pending_history_copy.as_ref() else {
+            return;
+        };
+        let received = pending.receiver.try_recv();
+        if matches!(received, Err(TryRecvError::Empty)) {
+            return;
+        }
+        let pending = self
+            .pending_history_copy
+            .take()
+            .expect("pending history copy checked above");
+        if self.exiting {
+            return;
+        }
+        let result = match received {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("复制图片工作线程提前结束，请重试。".to_owned()),
+            Err(TryRecvError::Empty) => return,
+        };
+        match result {
+            Ok(dib) => {
+                let Some(main_handle) = self.main_handle else {
+                    self.history_status = "主窗口不可用，无法复制历史内容。".to_owned();
+                    self.invalidate_history_panel();
+                    return;
+                };
+                match clipboard::publish_image(main_handle, pending.sequence, &dib, &pending.png) {
+                    Ok(()) => {
+                        self.history_status = "已复制图片到剪贴板。".to_owned();
+                        log::info!("history image copied to clipboard");
+                    }
+                    Err(PublishError::Changed) => {
+                        self.history_status = "剪贴板已变化，未覆盖；请重试复制图片。".to_owned();
+                    }
+                    Err(PublishError::Platform(error)) => {
+                        self.history_status = format!("写入剪贴板失败：{error}");
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!("failed to copy history image: {error}");
+                self.history_status = format!("复制图片失败：{error}");
+            }
+        }
+        self.invalidate_history_panel();
+    }
+
     pub(in crate::app) fn report_history_choice_notice(&mut self, message: &str) {
         if self.history_visible {
             self.history_status = message.to_owned();
@@ -952,12 +1253,64 @@ impl App {
             let previous = self.history_selected.clone();
             self.reconcile_history_selection();
             if self.history_selected != previous {
+                self.reset_history_preview_view();
                 self.start_history_preview();
             }
             self.clamp_history_scroll();
             self.sync_history_thumbnails();
             self.invalidate_history_panel();
         }
+    }
+
+    pub(in crate::app) fn start_history_pan_drag(&mut self, x: i32, y: i32) -> bool {
+        if self.history_preview_zoom <= 1.0 || !self.history_preview_zoom_enabled() {
+            return false;
+        }
+        let Some(layout) = self.history_layout() else {
+            return false;
+        };
+        let dpi = self.history_handle.map(|handle| handle.dpi()).unwrap_or(96);
+        let viewport = history_preview_viewport(&layout, dpi);
+        if !viewport.contains_point(PointI::new(x, y)) {
+            return false;
+        }
+        self.history_preview_drag = Some(HistoryPreviewDrag {
+            origin: PointI::new(x, y),
+            pan: self.history_preview_pan,
+        });
+        self.history_hovered = None;
+        true
+    }
+
+    pub(in crate::app) fn on_history_right_click(&mut self, x: i32, y: i32) {
+        if self.exiting || self.history_preview_drag.is_some() {
+            return;
+        }
+        let Some(layout) = self.history_layout() else {
+            return;
+        };
+        let point = PointI::new(x, y);
+        match layout.hit_test(point) {
+            Some(HistoryAction::Select(index)) => {
+                if index >= self.copy_history.len() {
+                    return;
+                }
+                self.select_history_entry(index);
+            }
+            Some(_) => return,
+            None => {
+                if !layout.preview_rect.contains_point(point) {
+                    return;
+                }
+            }
+        }
+        let Some(key) = self.history_selected.clone() else {
+            return;
+        };
+        let Some(owner) = self.history_handle else {
+            return;
+        };
+        self.effects.push(Effect::HistoryMenu { owner, key });
     }
 
     pub(in crate::app) fn on_history_event(&mut self, event: WindowEvent) {
@@ -967,7 +1320,10 @@ impl App {
         match event.kind {
             WindowEventKind::Close => self.hide_history_panel(),
             WindowEventKind::Paint => self.paint_history_panel(),
-            WindowEventKind::Size { .. } => self.invalidate_history_panel(),
+            WindowEventKind::Size { .. } => {
+                self.clamp_history_preview_view();
+                self.invalidate_history_panel();
+            }
             WindowEventKind::SettingChanged => {
                 self.refresh_theme();
                 self.reposition_history_panel();
@@ -975,7 +1331,6 @@ impl App {
             }
             WindowEventKind::DisplayChanged | WindowEventKind::DpiChanged { .. } => {
                 self.reposition_history_panel();
-                self.refresh_history_preview_for_geometry();
                 self.refresh_history_thumbnails_for_geometry();
                 self.invalidate_history_panel();
             }
@@ -988,6 +1343,7 @@ impl App {
                     changed = true;
                 }
                 self.history_backdrop_pressed = false;
+                self.history_preview_drag = None;
                 if self.history_clear_confirm {
                     self.history_clear_confirm = false;
                     changed = true;
@@ -997,6 +1353,18 @@ impl App {
                 }
             }
             WindowEventKind::MouseMove { x, y, .. } => {
+                if let Some(drag) = self.history_preview_drag {
+                    let next = drag.pan.offset(
+                        x.saturating_sub(drag.origin.x),
+                        y.saturating_sub(drag.origin.y),
+                    );
+                    let clamped = self.clamp_selected_history_pan(next, self.history_preview_zoom);
+                    if clamped != self.history_preview_pan {
+                        self.history_preview_pan = clamped;
+                        self.invalidate_history_panel();
+                    }
+                    return;
+                }
                 let next = self.history_hit_test(x, y);
                 if self.history_hovered != next {
                     self.history_hovered = next;
@@ -1016,6 +1384,9 @@ impl App {
                 if hit.is_none() {
                     if self.history_clear_confirm {
                         self.history_clear_confirm = false;
+                    } else if self.start_history_pan_drag(x, y) {
+                        self.invalidate_history_panel();
+                        return;
                     } else if self.history_is_backdrop_point(x, y) {
                         self.history_backdrop_pressed = true;
                     }
@@ -1029,6 +1400,10 @@ impl App {
                 self.invalidate_history_panel();
             }
             WindowEventKind::MouseUp { x, y, .. } => {
+                if self.history_preview_drag.take().is_some() {
+                    self.invalidate_history_panel();
+                    return;
+                }
                 if self.history_backdrop_pressed {
                     self.history_backdrop_pressed = false;
                     let hit = self.history_hit_test(x, y);
@@ -1051,10 +1426,15 @@ impl App {
                     }
                 }
             }
+            WindowEventKind::MouseRightUp { x, y, .. } => self.on_history_right_click(x, y),
             WindowEventKind::MouseWheel { delta, .. } => {
                 let steps = delta / 120;
                 if steps != 0 {
-                    self.history_scroll_by(-steps);
+                    if self.history_wheel_over_preview() {
+                        self.zoom_history_preview_by(steps);
+                    } else {
+                        self.history_scroll_by(-steps);
+                    }
                 }
             }
             WindowEventKind::KeyDown {
@@ -1065,7 +1445,11 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn on_history_key(&mut self, virtual_key: u32, _modifiers: KeyModifiers) {
+    pub(in crate::app) fn on_history_key(&mut self, virtual_key: u32, modifiers: KeyModifiers) {
+        if modifiers.control && virtual_key == VK_C {
+            self.copy_history_selected();
+            return;
+        }
         match virtual_key {
             VK_ESCAPE => {
                 if self.history_clear_confirm {
@@ -1077,6 +1461,9 @@ impl App {
             }
             VK_RETURN => self.try_pin_history_selected(),
             VK_DELETE => self.delete_history_selected(),
+            VK_OEM_PLUS | VK_ADD => self.zoom_history_preview_by(1),
+            VK_OEM_MINUS | VK_SUBTRACT => self.zoom_history_preview_by(-1),
+            VK_0 | VK_NUMPAD0 => self.reset_history_preview_zoom(),
             VK_UP => {
                 let len = self.copy_history.len();
                 if len == 0 {
@@ -1130,7 +1517,9 @@ impl App {
             badge: &'static str,
             title: String,
             meta: String,
+            preview_text: String,
             thumbnail: Option<&'a Bitmap>,
+            is_image: bool,
         }
         let row_texts: Vec<RowText<'_>> = self
             .copy_history
@@ -1141,13 +1530,17 @@ impl App {
                     badge: "图",
                     title: format!("图片 {} × {}", fingerprint.width, fingerprint.height),
                     meta: format!("PNG · {}", format_history_bytes(png.len())),
+                    preview_text: String::new(),
                     thumbnail: self.history_thumbnail_ready(fingerprint),
+                    is_image: true,
                 },
                 CopyHistoryEntry::Text(text) => RowText {
                     badge: "文",
-                    title: history_text_summary(text, HISTORY_ROW_SUMMARY_MAX_CHARS),
+                    title: "文字".to_owned(),
                     meta: history_text_meta(text),
+                    preview_text: history_text_summary(text, HISTORY_ROW_SUMMARY_MAX_CHARS),
                     thumbnail: None,
+                    is_image: false,
                 },
             })
             .collect();
@@ -1157,7 +1550,9 @@ impl App {
                 badge: row.badge,
                 title: &row.title,
                 meta: &row.meta,
+                preview_text: &row.preview_text,
                 thumbnail: row.thumbnail,
+                is_image: row.is_image,
             })
             .collect();
 
@@ -1224,8 +1619,12 @@ impl App {
             pressed: self.history_pressed,
             clear_confirm: self.history_clear_confirm,
             clear_enabled: !self.copy_history.is_empty() && !choice_pending,
+            copy_enabled: selected_index.is_some() && self.pending_history_copy.is_none(),
             delete_enabled: selected_index.is_some() && !choice_pending,
             pin_enabled: selected_index.is_some() && self.pending_pin_clipboard.is_none(),
+            zoom_enabled: self.history_preview_zoom_enabled(),
+            preview_zoom: self.history_preview_zoom,
+            preview_pan: self.history_preview_pan,
             status: &self.history_status,
             preview_title: &preview_title,
             preview_meta: &preview_meta,
@@ -1337,6 +1736,22 @@ pub(in crate::app) fn history_next_selection(index: usize, remaining: usize) -> 
     } else {
         Some(index.min(remaining - 1))
     }
+}
+
+pub(in crate::app) fn history_preview_decode_dimension(width: u32, height: u32) -> u32 {
+    width
+        .max(height)
+        .clamp(1, HISTORY_PREVIEW_MAX_DECODE_DIMENSION)
+}
+
+pub(in crate::app) fn history_preview_zoom_after_steps(current: f32, steps: i32) -> f32 {
+    let current = clamp_history_preview_zoom(current);
+    if steps == 0 {
+        return current;
+    }
+    let steps = steps.clamp(-64, 64);
+    let factor = HISTORY_PREVIEW_ZOOM_STEP.powi(steps);
+    clamp_history_preview_zoom(current * factor)
 }
 
 pub(in crate::app) fn history_preview_result_applies(

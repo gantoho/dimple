@@ -1745,6 +1745,7 @@ impl App {
             width: layout.width,
             height: layout.height,
             dpi: layout.dpi,
+            theme: self.theme,
             row: layout.row_bounds,
             items: &items,
             panel: panel_surface,

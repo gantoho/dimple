@@ -20,9 +20,9 @@ use windows::Win32::Graphics::Gdi::{
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS,
     DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteObject,
     DrawTextW, Ellipse, ExtCreatePen, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, GdiAlphaBlend,
-    GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, LOGBRUSH, NULL_BRUSH, NULL_PEN,
-    OUT_DEFAULT_PRECIS, PS_ENDCAP_ROUND, PS_GEOMETRIC, PS_JOIN_ROUND, PS_SOLID, Polyline,
-    RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, IntersectClipRect, LOGBRUSH, NULL_BRUSH,
+    NULL_PEN, OUT_DEFAULT_PRECIS, PS_ENDCAP_ROUND, PS_GEOMETRIC, PS_JOIN_ROUND, PS_SOLID, Polyline,
+    RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::core::PCWSTR;
 
@@ -851,7 +851,7 @@ pub fn settings_layout(width: u32, _height: u32, dpi: u32) -> SettingsLayout {
 }
 
 fn warning_status(text: &str) -> bool {
-    ["失败", "无法", "不可用", "无效", "错误", "已回滚"]
+    ["失败", "无法", "不可用", "无效", "错误", "已回滚", "未覆盖"]
         .iter()
         .any(|keyword| text.contains(keyword))
 }
@@ -2126,9 +2126,12 @@ use rows::{
 };
 
 pub use history::{
-    HISTORY_LIST_WIDTH_DIP, HISTORY_OVERLAY_BACKDROP_ALPHA, HISTORY_THUMBNAIL_SLOT_DIP,
+    HISTORY_LIST_WIDTH_DIP, HISTORY_OVERLAY_BACKDROP_ALPHA, HISTORY_PREVIEW_ZOOM_MAX,
+    HISTORY_PREVIEW_ZOOM_MIN, HISTORY_PREVIEW_ZOOM_STEP, HISTORY_THUMBNAIL_AREA_HEIGHT_DIP,
     HistoryAction, HistoryPanelLayout, HistoryPanelRow, HistoryPanelSurface, HistoryPreviewContent,
-    history_panel_layout, render_history_panel,
+    clamp_history_preview_pan, clamp_history_preview_zoom, history_panel_layout,
+    history_preview_fit_rect, history_preview_viewport, history_preview_zoom_percent,
+    render_history_panel,
 };
 
 #[cfg(test)]

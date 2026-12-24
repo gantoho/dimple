@@ -879,7 +879,7 @@ fn save_worker_writes_a_png_temporary_file() {
 fn toolbar_layout_lists_all_actions_and_tracks_history_enablement() {
     let (buttons, width, height) = toolbar_buttons(false, false, false, 96);
     assert_eq!(buttons.len(), 18);
-    assert_eq!(width, 742);
+    assert_eq!(width, 662);
     assert_eq!(height, 44);
     assert_eq!(
         buttons.first().map(|button| button.command),
@@ -921,8 +921,8 @@ fn toolbar_layout_lists_all_actions_and_tracks_history_enablement() {
         .iter()
         .find(|button| button.command == ToolbarCommand::Copy)
         .expect("copy button");
-    assert!(copy.primary);
-    assert!(copy.show_label);
+    assert!(!copy.primary);
+    assert!(!copy.show_label);
     assert_eq!(copy.label, "复制");
     assert_eq!(
         buttons.iter().filter(|button| button.starts_group).count(),
@@ -931,16 +931,19 @@ fn toolbar_layout_lists_all_actions_and_tracks_history_enablement() {
     assert_eq!(buttons[0].bounds, RectI::new(6, 6, 38, 38));
     assert_eq!(buttons[8].bounds, RectI::new(286, 6, 318, 38));
     assert_eq!(buttons[13].bounds, RectI::new(480, 6, 512, 38));
-    assert_eq!(buttons[14].bounds, RectI::new(522, 6, 594, 38));
-    assert_eq!(buttons[15].bounds, RectI::new(596, 6, 668, 38));
-    assert_eq!(buttons[16].bounds, RectI::new(670, 6, 702, 38));
-    assert_eq!(buttons[17].bounds, RectI::new(704, 6, 736, 38));
+    assert_eq!(buttons[14].command, ToolbarCommand::Save);
+    assert_eq!(buttons[14].bounds, RectI::new(522, 6, 554, 38));
+    assert_eq!(buttons[15].command, ToolbarCommand::Pin);
+    assert_eq!(buttons[15].bounds, RectI::new(556, 6, 588, 38));
+    assert_eq!(buttons[16].command, ToolbarCommand::Copy);
+    assert_eq!(buttons[16].bounds, RectI::new(590, 6, 622, 38));
+    assert_eq!(buttons[17].bounds, RectI::new(624, 6, 656, 38));
     let pin = buttons
         .iter()
         .find(|button| button.command == ToolbarCommand::Pin)
         .expect("pin button");
-    assert!(pin.primary);
-    assert!(pin.show_label);
+    assert!(!pin.primary);
+    assert!(!pin.show_label);
     assert_eq!(pin.label, "贴图");
 
     let undo = buttons
@@ -955,7 +958,7 @@ fn toolbar_layout_lists_all_actions_and_tracks_history_enablement() {
     assert!(!redo.enabled);
 
     let (buttons, width, height) = toolbar_buttons(true, true, true, 192);
-    assert_eq!(width, 1484);
+    assert_eq!(width, 1324);
     assert_eq!(height, 88);
     assert!(
         buttons
@@ -1131,10 +1134,10 @@ fn toolbar_layout_expands_style_panels_within_the_work_area() {
 
     let without_panel = build_toolbar_layout(false, false, false, None, selection, work, 96);
     assert!(without_panel.panel.is_none());
-    assert_eq!(without_panel.width, 742);
+    assert_eq!(without_panel.width, 662);
     assert_eq!(without_panel.height, 44);
-    assert_eq!(without_panel.bounds, RectI::new(100, 208, 842, 252));
-    assert_eq!(without_panel.row_bounds, RectI::new(0, 0, 742, 44));
+    assert_eq!(without_panel.bounds, RectI::new(100, 208, 762, 252));
+    assert_eq!(without_panel.row_bounds, RectI::new(0, 0, 662, 44));
     assert_eq!(without_panel.buttons[0].bounds, RectI::new(6, 6, 38, 38));
 
     let with_panel = build_toolbar_layout(
@@ -1147,10 +1150,10 @@ fn toolbar_layout_expands_style_panels_within_the_work_area() {
         96,
     );
     let panel = with_panel.panel.as_ref().expect("color panel");
-    assert_eq!(with_panel.width, 742);
+    assert_eq!(with_panel.width, 662);
     assert_eq!(with_panel.height, 264);
-    assert_eq!(with_panel.bounds, RectI::new(100, 208, 842, 472));
-    assert_eq!(with_panel.row_bounds, RectI::new(0, 0, 742, 44));
+    assert_eq!(with_panel.bounds, RectI::new(100, 208, 762, 472));
+    assert_eq!(with_panel.row_bounds, RectI::new(0, 0, 662, 44));
     assert_eq!(panel.kind, StylePanelKind::Color);
     assert_eq!(panel.title, "颜色");
     assert_eq!(panel.bounds, RectI::new(195, 50, 495, 264));
@@ -1173,8 +1176,8 @@ fn toolbar_layout_expands_style_panels_within_the_work_area() {
     );
     let panel = above.panel.as_ref().expect("stroke panel");
     assert_eq!(above.height, 154);
-    assert_eq!(above.bounds, RectI::new(100, 578, 842, 732));
-    assert_eq!(above.row_bounds, RectI::new(0, 110, 742, 154));
+    assert_eq!(above.bounds, RectI::new(100, 578, 762, 732));
+    assert_eq!(above.row_bounds, RectI::new(0, 110, 662, 154));
     assert_eq!(above.buttons[0].bounds, RectI::new(6, 116, 38, 148));
     assert_eq!(panel.bounds, RectI::new(233, 0, 533, 104));
     assert_eq!(
@@ -2571,6 +2574,22 @@ fn stale_history_thumbnail_results_are_filtered() {
     assert!(!history_thumbnail_result_applies(true, &history, &other));
     history.clear();
     assert!(!history_thumbnail_result_applies(true, &history, &key));
+}
+
+#[test]
+fn history_preview_zoom_and_decode_dimensions_are_bounded() {
+    assert_eq!(history_preview_decode_dimension(0, 0), 1);
+    assert_eq!(history_preview_decode_dimension(1920, 1080), 1920);
+    assert_eq!(history_preview_decode_dimension(8000, 100), 4096);
+    assert_eq!(history_preview_decode_dimension(100, 8000), 4096);
+
+    assert!((history_preview_zoom_after_steps(1.0, 0) - 1.0).abs() < 1e-6);
+    assert!((history_preview_zoom_after_steps(1.0, 1) - 1.25).abs() < 1e-6);
+    assert!((history_preview_zoom_after_steps(1.25, -1) - 1.0).abs() < 1e-4);
+    assert!((history_preview_zoom_after_steps(1.0, -5) - 1.0).abs() < 1e-6);
+    assert!((history_preview_zoom_after_steps(8.0, 5) - 8.0).abs() < 1e-6);
+    assert!((history_preview_zoom_after_steps(f32::NAN, 1) - 1.25).abs() < 1e-6);
+    assert_eq!(dimple_win::app_ui::history_preview_zoom_percent(1.25), 125);
 }
 
 #[test]

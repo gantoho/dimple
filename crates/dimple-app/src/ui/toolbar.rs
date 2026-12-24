@@ -27,10 +27,6 @@ pub(in crate::app) const TOOLBAR_COLOR_WIDTH_DIP: i32 = 34;
 
 pub(in crate::app) const TOOLBAR_STROKE_WIDTH_DIP: i32 = 38;
 
-pub(in crate::app) const TOOLBAR_COPY_WIDTH_DIP: i32 = 72;
-
-pub(in crate::app) const TOOLBAR_PIN_WIDTH_DIP: i32 = 72;
-
 pub(in crate::app) const TOOLBAR_PANEL_GAP_DIP: i32 = 6;
 
 pub(in crate::app) const TOOLBAR_PANEL_PADDING_DIP: i32 = 10;
@@ -343,29 +339,29 @@ pub(in crate::app) fn toolbar_buttons(
             false,
         ),
         (
-            ToolbarCommand::Copy,
-            ToolbarIcon::Copy,
-            "复制",
-            TOOLBAR_COPY_WIDTH_DIP,
+            ToolbarCommand::Save,
+            ToolbarIcon::Save,
+            "保存",
+            TOOLBAR_BUTTON_SIZE_DIP,
             true,
             true,
-            true,
-            true,
+            false,
+            false,
         ),
         (
             ToolbarCommand::Pin,
             ToolbarIcon::Pin,
             "贴图",
-            TOOLBAR_PIN_WIDTH_DIP,
+            TOOLBAR_BUTTON_SIZE_DIP,
             true,
             false,
-            true,
-            true,
+            false,
+            false,
         ),
         (
-            ToolbarCommand::Save,
-            ToolbarIcon::Save,
-            "保存",
+            ToolbarCommand::Copy,
+            ToolbarIcon::Copy,
+            "复制",
             TOOLBAR_BUTTON_SIZE_DIP,
             true,
             false,

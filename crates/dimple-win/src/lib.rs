@@ -11,6 +11,7 @@ pub mod dialog;
 pub mod error;
 pub mod filedialog;
 mod gdi;
+pub mod history_menu;
 pub mod hotkey;
 pub mod ime;
 pub mod layered;

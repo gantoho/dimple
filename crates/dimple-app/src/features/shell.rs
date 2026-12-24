@@ -26,15 +26,17 @@ use dimple_win::window::{
     offscreen_helper_bounds, outer_size_for_client, request_quit,
 };
 use dimple_win::{
-    autostart, filedialog, hotkey, pin, shortcuts, single_instance, text_input, theme, tray,
+    autostart, filedialog, history_menu, hotkey, pin, shortcuts, single_instance, text_input,
+    theme, tray,
 };
 
 use crate::StartupError;
 use crate::app::{
     App, Effect, MSG_CAPTURE_READY, MSG_COPY_READY, MSG_HISTORY_BACKDROP_READY,
-    MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_THUMBNAIL_READY, MSG_PIN_CLIPBOARD_READY,
-    MSG_PIN_COPY_READY, MSG_PIN_SAVE_READY, MSG_PIN_ZOOM_READY, MSG_SAVE_READY, MSG_UPDATE_READY,
-    MSG_WINDOW_REFINED, Phase, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB, scale_dip,
+    MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_THUMBNAIL_READY,
+    MSG_PIN_CLIPBOARD_READY, MSG_PIN_COPY_READY, MSG_PIN_SAVE_READY, MSG_PIN_ZOOM_READY,
+    MSG_SAVE_READY, MSG_UPDATE_READY, MSG_WINDOW_REFINED, Phase, VK_ESCAPE, VK_RETURN, VK_SPACE,
+    VK_TAB, scale_dip,
 };
 use crate::cli::StartupCommand;
 
@@ -571,6 +573,14 @@ impl App {
         }
         self.invalidate_main();
         self.invalidate_history_panel();
+        if self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.toolbar.as_ref())
+            .is_some()
+        {
+            self.show_toolbar();
+        }
         log::info!("system theme changed to {:?}", next);
     }
 
@@ -945,6 +955,14 @@ impl App {
                 return;
             }
             self.on_history_backdrop_ready();
+            return;
+        }
+        if message == MSG_HISTORY_COPY_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored history copy wake with an invalid token");
+                return;
+            }
+            self.on_history_copy_ready();
             return;
         }
         if message == text_input::MSG_TEXT_COMMIT {
@@ -1516,6 +1534,39 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 }
                 Ok(None) => {}
                 Err(error) => log::warn!("pin menu failed: {error}"),
+            }
+        }
+        Effect::HistoryMenu { owner, key } => {
+            let prepared = {
+                let state = app.borrow();
+                state.history_menu_state(&key)
+            };
+            let Some((is_image, allow_copy, allow_pin, allow_delete)) = prepared else {
+                return;
+            };
+            let menu_result = {
+                let _modal = ModalScope::enter();
+                history_menu::show_history_menu(
+                    owner,
+                    is_image,
+                    allow_copy,
+                    allow_pin,
+                    allow_delete,
+                )
+            };
+            match menu_result {
+                Ok(Some(choice)) => {
+                    let effects = {
+                        let mut state = app.borrow_mut();
+                        state.apply_history_menu_choice(key, choice);
+                        state.take_effects()
+                    };
+                    for effect in effects {
+                        run_effect(app, effect);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => log::warn!("history menu failed: {error}"),
             }
         }
         Effect::PinSaveDialog { pin_id, owner } => {

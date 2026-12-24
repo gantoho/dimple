@@ -78,7 +78,13 @@ const HINT_HEIGHT: f32 = 40.0;
 const HINT_TOP: f32 = 24.0;
 
 const SWAP_CHAIN_BUFFER_COUNT: u32 = 2;
+/// White inner frame width shared by selection borders and loupe markers.
 const BORDER_WIDTH: i32 = 2;
+/// Dark outer outline around selection borders and handles so they stay
+/// visible on both white and dark content (mirrors the loupe frame).
+const BORDER_OUTLINE_WIDTH: i32 = 1;
+/// Total selection border footprint painted inside the selection.
+const SELECTION_BORDER_WIDTH: i32 = BORDER_OUTLINE_WIDTH + BORDER_WIDTH;
 
 // Pointer assist (magnifier + crosshair) geometry, ADR-0020 / ADR-0032.
 /// Selectable magnifier levels for the content inside the fixed viewport
@@ -180,6 +186,13 @@ const ASSIST_OUTLINE_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
     b: 0.0,
     a: 1.0,
 };
+/// Dark outline color matching the loupe outer frame (`#1E1E1E`).
+const BORDER_OUTLINE_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.118,
+    g: 0.118,
+    b: 0.118,
+    a: 1.0,
+};
 
 /// Color text format shown in the magnifier readout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -254,6 +267,7 @@ pub struct OverlayRenderer {
     height: u32,
     dim_brush: ID2D1SolidColorBrush,
     border_brush: ID2D1SolidColorBrush,
+    border_outline_brush: ID2D1SolidColorBrush,
     preview_border_brush: ID2D1SolidColorBrush,
     hint_background_brush: ID2D1SolidColorBrush,
     assist_outline_brush: ID2D1SolidColorBrush,
@@ -317,6 +331,10 @@ impl OverlayRenderer {
         let border_brush = unsafe { context.CreateSolidColorBrush(&BORDER_COLOR, None) }
             .context("CreateSolidColorBrush(border)")?;
         // SAFETY: Same lifetime argument as the dim brush above.
+        let border_outline_brush =
+            unsafe { context.CreateSolidColorBrush(&BORDER_OUTLINE_COLOR, None) }
+                .context("CreateSolidColorBrush(border outline)")?;
+        // SAFETY: Same lifetime argument as the dim brush above.
         let preview_border_brush =
             unsafe { context.CreateSolidColorBrush(&PREVIEW_BORDER_COLOR, None) }
                 .context("CreateSolidColorBrush(preview border)")?;
@@ -357,6 +375,7 @@ impl OverlayRenderer {
             height,
             dim_brush,
             border_brush,
+            border_outline_brush,
             preview_border_brush,
             hint_background_brush,
             assist_outline_brush,
@@ -600,9 +619,19 @@ impl OverlayRenderer {
             }
 
             if let Some((region, border_brush)) = highlighted {
-                draw_border(&self.context, region, border_brush);
+                draw_border(
+                    &self.context,
+                    region,
+                    &self.border_outline_brush,
+                    border_brush,
+                );
                 if let Some(outline) = selected_outline {
-                    draw_border(&self.context, outline, &self.preview_border_brush);
+                    draw_border(
+                        &self.context,
+                        outline,
+                        &self.border_outline_brush,
+                        &self.preview_border_brush,
+                    );
                 }
             }
 
@@ -612,6 +641,7 @@ impl OverlayRenderer {
                     handles,
                     &self.hint_background_brush,
                     &self.border_brush,
+                    &self.border_outline_brush,
                 );
             }
 
@@ -814,59 +844,64 @@ fn selection_to_d2d(selection: RectI) -> D2D_RECT_F {
     }
 }
 
-fn selection_border_rects(selection: RectI) -> [RectI; 4] {
-    let border_x = BORDER_WIDTH.min(selection.width());
-    let border_y = BORDER_WIDTH.min(selection.height());
+fn border_rects(rect: RectI, width: i32) -> [RectI; 4] {
+    let border_x = width.max(0).min(rect.width());
+    let border_y = width.max(0).min(rect.height());
     [
-        RectI::new(
-            selection.left,
-            selection.top,
-            selection.right,
-            selection.top + border_y,
-        ),
-        RectI::new(
-            selection.left,
-            selection.bottom - border_y,
-            selection.right,
-            selection.bottom,
-        ),
-        RectI::new(
-            selection.left,
-            selection.top,
-            selection.left + border_x,
-            selection.bottom,
-        ),
-        RectI::new(
-            selection.right - border_x,
-            selection.top,
-            selection.right,
-            selection.bottom,
-        ),
+        RectI::new(rect.left, rect.top, rect.right, rect.top + border_y),
+        RectI::new(rect.left, rect.bottom - border_y, rect.right, rect.bottom),
+        RectI::new(rect.left, rect.top, rect.left + border_x, rect.bottom),
+        RectI::new(rect.right - border_x, rect.top, rect.right, rect.bottom),
     ]
 }
 
-fn selection_interior(selection: RectI) -> RectI {
-    let border_x = BORDER_WIDTH.min(selection.width());
-    let border_y = BORDER_WIDTH.min(selection.height());
+fn inset_rect(rect: RectI, inset: i32) -> RectI {
+    if inset <= 0 {
+        return rect;
+    }
+    if rect.width() <= inset * 2 || rect.height() <= inset * 2 {
+        return RectI::new(rect.left, rect.top, rect.left, rect.top);
+    }
     RectI::new(
-        selection.left + border_x,
-        selection.top + border_y,
-        selection.right - border_x,
-        selection.bottom - border_y,
+        rect.left + inset,
+        rect.top + inset,
+        rect.right - inset,
+        rect.bottom - inset,
     )
 }
 
-fn draw_border(context: &ID2D1DeviceContext, selection: RectI, brush: &ID2D1SolidColorBrush) {
+fn selection_border_rects(selection: RectI) -> [RectI; 4] {
+    border_rects(selection, SELECTION_BORDER_WIDTH)
+}
+
+fn selection_interior(selection: RectI) -> RectI {
+    inset_rect(selection, SELECTION_BORDER_WIDTH)
+}
+
+fn draw_border(
+    context: &ID2D1DeviceContext,
+    selection: RectI,
+    outline: &ID2D1SolidColorBrush,
+    frame: &ID2D1SolidColorBrush,
+) {
     for strip in selection_border_rects(selection) {
-        if strip.is_empty() {
-            continue;
-        }
-        let rect = selection_to_d2d(strip);
-        // SAFETY: The context is in a BeginDraw/EndDraw block and the brush is
-        // owned by the same context.
-        unsafe {
-            context.FillRectangle(&rect, brush);
-        }
+        fill_strip(context, strip, outline);
+    }
+    let inner = inset_rect(selection, BORDER_OUTLINE_WIDTH);
+    for strip in border_rects(inner, BORDER_WIDTH) {
+        fill_strip(context, strip, frame);
+    }
+}
+
+fn fill_strip(context: &ID2D1DeviceContext, strip: RectI, brush: &ID2D1SolidColorBrush) {
+    if strip.is_empty() {
+        return;
+    }
+    let rect = selection_to_d2d(strip);
+    // SAFETY: The context is in a BeginDraw/EndDraw block and the brush is
+    // owned by the same context.
+    unsafe {
+        context.FillRectangle(&rect, brush);
     }
 }
 
@@ -1370,28 +1405,29 @@ fn draw_handles(
     context: &ID2D1DeviceContext,
     handles: &[RectI],
     fill: &ID2D1SolidColorBrush,
+    frame: &ID2D1SolidColorBrush,
     outline: &ID2D1SolidColorBrush,
 ) {
     for handle in handles {
         if handle.is_empty() {
             continue;
         }
-        let outer = selection_to_d2d(*handle);
-        let inset = BORDER_WIDTH
-            .min(handle.width() / 2)
-            .min(handle.height() / 2);
-        let inner_rect = RectI::new(
-            handle.left + inset,
-            handle.top + inset,
-            handle.right - inset,
-            handle.bottom - inset,
-        );
-        // SAFETY: The context is in a BeginDraw/EndDraw block and the brushes
-        // are owned by the same context.
-        unsafe {
-            context.FillRectangle(&outer, outline);
-            if !inner_rect.is_empty() {
-                context.FillRectangle(&selection_to_d2d(inner_rect), fill);
+        // A 1px dark outline, 1px white ring and dark center stay legible on
+        // white, dark and colored content alike.
+        for strip in border_rects(*handle, BORDER_OUTLINE_WIDTH) {
+            fill_strip(context, strip, outline);
+        }
+        let frame_rect = inset_rect(*handle, BORDER_OUTLINE_WIDTH);
+        for strip in border_rects(frame_rect, BORDER_OUTLINE_WIDTH.min(BORDER_WIDTH)) {
+            fill_strip(context, strip, frame);
+        }
+        let inner_rect = inset_rect(*handle, BORDER_OUTLINE_WIDTH + 1);
+        if !inner_rect.is_empty() {
+            let rect = selection_to_d2d(inner_rect);
+            // SAFETY: The context is in a BeginDraw/EndDraw block and the
+            // brush is owned by the same context.
+            unsafe {
+                context.FillRectangle(&rect, fill);
             }
         }
     }
@@ -1421,6 +1457,24 @@ mod tests {
             selection.intersect(&canvas),
             Some(RectI::new(0, 50, 100, 100))
         );
+    }
+
+    #[test]
+    fn selection_border_reserves_dark_outline_and_white_frame() {
+        let selection = RectI::new(10, 20, 110, 120);
+        let strips = selection_border_rects(selection);
+        assert_eq!(strips[0], RectI::new(10, 20, 110, 23));
+        assert_eq!(strips[1], RectI::new(10, 117, 110, 120));
+        assert_eq!(strips[2], RectI::new(10, 20, 13, 120));
+        assert_eq!(strips[3], RectI::new(107, 20, 110, 120));
+        assert_eq!(selection_interior(selection), RectI::new(13, 23, 107, 117));
+        // Selections smaller than the frame use the whole area for the outer
+        // outline and leave no interior for the loupe to fall back into.
+        let tiny = RectI::new(5, 5, 7, 7);
+        assert!(selection_interior(tiny).is_empty());
+        assert!(inset_rect(tiny, 1).is_empty());
+        // The loupe's projected crop marker keeps its 2-source-pixel width.
+        assert_eq!(BORDER_WIDTH, 2);
     }
 
     #[test]

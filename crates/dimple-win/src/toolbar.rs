@@ -23,6 +23,7 @@ use windows::core::PCWSTR;
 
 use crate::error::{WinError, WinResultExt};
 use crate::gdi::{MemoryDc, OwnedBitmap, ScreenDc, SelectedBitmapGuard};
+use crate::theme::Theme;
 use crate::util::wide_string;
 
 /// Supersampling factor used for GDI drawing before the box downsample.
@@ -37,25 +38,84 @@ const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
     COLORREF((red as u32) | ((green as u32) << 8) | ((blue as u32) << 16))
 }
 
-const CARD_BACKGROUND: COLORREF = rgb(0x20, 0x20, 0x22);
-const CARD_BORDER: COLORREF = rgb(0x3C, 0x3D, 0x42);
-const SEPARATOR_COLOR: COLORREF = rgb(0x3E, 0x40, 0x45);
-const BUTTON_HOVER: COLORREF = rgb(0x34, 0x35, 0x39);
-const BUTTON_PRESSED: COLORREF = rgb(0x40, 0x42, 0x47);
-const ACCENT: COLORREF = rgb(0x2F, 0x7C, 0xF6);
-const ACCENT_HOVER: COLORREF = rgb(0x43, 0x8B, 0xFA);
-const ACCENT_PRESSED: COLORREF = rgb(0x25, 0x68, 0xD8);
-const CANCEL_HOVER: COLORREF = rgb(0xC4, 0x2B, 0x1C);
-const CANCEL_PRESSED: COLORREF = rgb(0xA3, 0x22, 0x16);
-const ICON_COLOR: COLORREF = rgb(0xDC, 0xDC, 0xE0);
-const ICON_ACTIVE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
-const ICON_DISABLED: COLORREF = rgb(0x6C, 0x6D, 0x72);
-const TEXT_MUTED: COLORREF = rgb(0x9B, 0x9D, 0xA4);
-const SWATCH_BORDER: COLORREF = rgb(0x7A, 0x7C, 0x82);
-const SLIDER_TRACK: COLORREF = rgb(0x4A, 0x4C, 0x52);
-const PANEL_SELECTED_BACKGROUND: COLORREF = rgb(0x2B, 0x45, 0x66);
-const PICKER_BORDER: COLORREF = rgb(0x5A, 0x5C, 0x63);
-const PICKER_MARKER_SHADOW: COLORREF = rgb(0x15, 0x16, 0x18);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ToolbarColors {
+    card_background: COLORREF,
+    card_border: COLORREF,
+    separator: COLORREF,
+    button_hover: COLORREF,
+    button_pressed: COLORREF,
+    accent: COLORREF,
+    accent_hover: COLORREF,
+    accent_pressed: COLORREF,
+    cancel_hover: COLORREF,
+    cancel_pressed: COLORREF,
+    icon: COLORREF,
+    icon_active: COLORREF,
+    icon_emphasis: COLORREF,
+    icon_disabled: COLORREF,
+    text_muted: COLORREF,
+    swatch_border: COLORREF,
+    slider_track: COLORREF,
+    panel_selected_background: COLORREF,
+    picker_border: COLORREF,
+    picker_marker_shadow: COLORREF,
+}
+
+impl ToolbarColors {
+    const DARK: Self = Self {
+        card_background: rgb(0x20, 0x20, 0x22),
+        card_border: rgb(0x3C, 0x3D, 0x42),
+        separator: rgb(0x3E, 0x40, 0x45),
+        button_hover: rgb(0x34, 0x35, 0x39),
+        button_pressed: rgb(0x40, 0x42, 0x47),
+        accent: rgb(0x2F, 0x7C, 0xF6),
+        accent_hover: rgb(0x43, 0x8B, 0xFA),
+        accent_pressed: rgb(0x25, 0x68, 0xD8),
+        cancel_hover: rgb(0xC4, 0x2B, 0x1C),
+        cancel_pressed: rgb(0xA3, 0x22, 0x16),
+        icon: rgb(0xDC, 0xDC, 0xE0),
+        icon_active: rgb(0xFF, 0xFF, 0xFF),
+        icon_emphasis: rgb(0xFF, 0xFF, 0xFF),
+        icon_disabled: rgb(0x6C, 0x6D, 0x72),
+        text_muted: rgb(0x9B, 0x9D, 0xA4),
+        swatch_border: rgb(0x7A, 0x7C, 0x82),
+        slider_track: rgb(0x4A, 0x4C, 0x52),
+        panel_selected_background: rgb(0x2B, 0x45, 0x66),
+        picker_border: rgb(0x5A, 0x5C, 0x63),
+        picker_marker_shadow: rgb(0x15, 0x16, 0x18),
+    };
+
+    const LIGHT: Self = Self {
+        card_background: rgb(0xFF, 0xFF, 0xFF),
+        card_border: rgb(0xDC, 0xE0, 0xE7),
+        separator: rgb(0xDD, 0xE1, 0xE8),
+        button_hover: rgb(0xED, 0xF0, 0xF5),
+        button_pressed: rgb(0xE1, 0xE5, 0xEC),
+        accent: rgb(0x2F, 0x7C, 0xF6),
+        accent_hover: rgb(0x43, 0x8B, 0xFA),
+        accent_pressed: rgb(0x25, 0x68, 0xD8),
+        cancel_hover: rgb(0xC4, 0x2B, 0x1C),
+        cancel_pressed: rgb(0xA3, 0x22, 0x16),
+        icon: rgb(0x2B, 0x30, 0x38),
+        icon_active: rgb(0xFF, 0xFF, 0xFF),
+        icon_emphasis: rgb(0x14, 0x16, 0x1A),
+        icon_disabled: rgb(0xB4, 0xBA, 0xC4),
+        text_muted: rgb(0x6A, 0x72, 0x7E),
+        swatch_border: rgb(0xA7, 0xAE, 0xB9),
+        slider_track: rgb(0xD6, 0xDB, 0xE3),
+        panel_selected_background: rgb(0xE7, 0xF0, 0xFE),
+        picker_border: rgb(0xC3, 0xC9, 0xD3),
+        picker_marker_shadow: rgb(0x15, 0x16, 0x18),
+    };
+
+    const fn for_theme(theme: Theme) -> Self {
+        match theme {
+            Theme::Light => Self::LIGHT,
+            Theme::Dark => Self::DARK,
+        }
+    }
+}
 
 /// One icon drawn by the toolbar renderer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +221,7 @@ pub struct ToolbarSurface<'a> {
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
+    pub theme: Theme,
     pub row: RectI,
     pub items: &'a [ToolbarItem<'a>],
     pub panel: Option<ToolbarPanel<'a>>,
@@ -282,7 +343,8 @@ pub fn render_toolbar(surface: &ToolbarSurface<'_>) -> Result<Bitmap, WinError> 
         right: ss_width,
         bottom: ss_height,
     };
-    let background = OwnedBrush(create_brush(CARD_BACKGROUND)?);
+    let colors = ToolbarColors::for_theme(surface.theme);
+    let background = OwnedBrush(create_brush(colors.card_background)?);
     // SAFETY: The DC contains the DIB and the brush is live.
     unsafe {
         let _ = FillRect(dc, &full, background.0);
@@ -334,20 +396,20 @@ pub fn render_toolbar(surface: &ToolbarSurface<'_>) -> Result<Bitmap, WinError> 
     let card_radius_px = CARD_RADIUS_DIP * surface.dpi as f32 / 96.0;
     let mut mask_cards = Vec::with_capacity(2);
     if !surface.row.is_empty() {
-        draw_card(dc, surface.row, card_radius_px, unit)?;
+        draw_card(dc, surface.row, card_radius_px, unit, colors)?;
         mask_cards.push(CardMask::from_rect(surface.row, card_radius_px));
     }
     if let Some(panel) = surface.panel.as_ref() {
         if !panel.bounds.is_empty() {
-            draw_card(dc, panel.bounds, card_radius_px, unit)?;
+            draw_card(dc, panel.bounds, card_radius_px, unit, colors)?;
             mask_cards.push(CardMask::from_rect(panel.bounds, card_radius_px));
         }
     }
 
-    draw_separators(dc, surface, unit)?;
+    draw_separators(dc, surface, unit, colors)?;
 
     for item in surface.items {
-        draw_item(dc, item, unit)?;
+        draw_item(dc, item, unit, colors)?;
     }
 
     if let Some(panel) = surface.panel.as_ref() {
@@ -360,6 +422,7 @@ pub fn render_toolbar(surface: &ToolbarSurface<'_>) -> Result<Bitmap, WinError> 
                 ss_width: ss_width as usize,
                 ss_height: ss_height as usize,
             },
+            colors,
         )?;
     }
 
@@ -482,7 +545,13 @@ fn downsample(
     output
 }
 
-fn draw_card(dc: HDC, rect: RectI, radius_px: f32, unit: f32) -> Result<(), WinError> {
+fn draw_card(
+    dc: HDC,
+    rect: RectI,
+    radius_px: f32,
+    unit: f32,
+    colors: ToolbarColors,
+) -> Result<(), WinError> {
     if rect.is_empty() || rect.width() <= 0 || rect.height() <= 0 {
         return Ok(());
     }
@@ -495,9 +564,9 @@ fn draw_card(dc: HDC, rect: RectI, radius_px: f32, unit: f32) -> Result<(), WinE
         .min((bottom - top) as f32 * 0.5)
         .round()
         .max(0.0) as i32;
-    let brush = OwnedBrush(create_brush(CARD_BACKGROUND)?);
+    let brush = OwnedBrush(create_brush(colors.card_background)?);
     let pen = OwnedPen(create_pen(
-        CARD_BORDER,
+        colors.card_border,
         (1.0 * unit).round().max(1.0) as i32,
     )?);
     let _brush_guard = SelectedObject::select(dc, brush.0.into(), "SelectObject(card brush)")?;
@@ -509,8 +578,13 @@ fn draw_card(dc: HDC, rect: RectI, radius_px: f32, unit: f32) -> Result<(), WinE
     Ok(())
 }
 
-fn draw_separators(dc: HDC, surface: &ToolbarSurface<'_>, unit: f32) -> Result<(), WinError> {
-    let brush = OwnedBrush(create_brush(SEPARATOR_COLOR)?);
+fn draw_separators(
+    dc: HDC,
+    surface: &ToolbarSurface<'_>,
+    unit: f32,
+    colors: ToolbarColors,
+) -> Result<(), WinError> {
+    let brush = OwnedBrush(create_brush(colors.separator)?);
     let center_y = ((surface.row.top + surface.row.bottom) as f32 * 0.5 * SS as f32).round() as i32;
     let half_height = (9.0 * unit).round() as i32;
     let width = (1.0 * unit).round().max(1.0) as i32;
@@ -536,7 +610,12 @@ fn draw_separators(dc: HDC, surface: &ToolbarSurface<'_>, unit: f32) -> Result<(
     Ok(())
 }
 
-fn draw_item(dc: HDC, item: &ToolbarItem<'_>, unit: f32) -> Result<(), WinError> {
+fn draw_item(
+    dc: HDC,
+    item: &ToolbarItem<'_>,
+    unit: f32,
+    colors: ToolbarColors,
+) -> Result<(), WinError> {
     if item.bounds.is_empty() || item.bounds.width() <= 0 || item.bounds.height() <= 0 {
         return Ok(());
     }
@@ -547,25 +626,26 @@ fn draw_item(dc: HDC, item: &ToolbarItem<'_>, unit: f32) -> Result<(), WinError>
     let hovered = item.hovered && item.enabled;
     let pressed = item.pressed && hovered;
 
+    let cancel_hover = item.icon == ToolbarIcon::Cancel && hovered;
     let background = if item.enabled {
         if item.primary || item.active {
             Some(if pressed {
-                ACCENT_PRESSED
+                colors.accent_pressed
             } else if hovered {
-                ACCENT_HOVER
+                colors.accent_hover
             } else {
-                ACCENT
+                colors.accent
             })
-        } else if item.icon == ToolbarIcon::Cancel && hovered {
+        } else if cancel_hover {
             Some(if pressed {
-                CANCEL_PRESSED
+                colors.cancel_pressed
             } else {
-                CANCEL_HOVER
+                colors.cancel_hover
             })
         } else if pressed {
-            Some(BUTTON_PRESSED)
+            Some(colors.button_pressed)
         } else if hovered || item.open {
-            Some(BUTTON_HOVER)
+            Some(colors.button_hover)
         } else {
             None
         }
@@ -585,11 +665,13 @@ fn draw_item(dc: HDC, item: &ToolbarItem<'_>, unit: f32) -> Result<(), WinError>
     }
 
     let icon_color = if !item.enabled {
-        ICON_DISABLED
-    } else if item.active || item.primary || hovered || pressed {
-        ICON_ACTIVE
+        colors.icon_disabled
+    } else if item.primary || item.active || cancel_hover {
+        colors.icon_active
+    } else if hovered || pressed || item.open {
+        colors.icon_emphasis
     } else {
-        ICON_COLOR
+        colors.icon
     };
 
     let icon_center = if let Some(label) = item.label {
@@ -669,6 +751,7 @@ fn draw_panel(
     panel: &ToolbarPanel<'_>,
     unit: f32,
     canvas: GradientCanvas,
+    colors: ToolbarColors,
 ) -> Result<(), WinError> {
     if panel.bounds.is_empty() || panel.bounds.width() <= 0 || panel.bounds.height() <= 0 {
         return Ok(());
@@ -684,7 +767,7 @@ fn draw_panel(
     if !title.is_empty() {
         // SAFETY: The DC has the toolbar font selected.
         unsafe {
-            let _ = SetTextColor(dc, TEXT_MUTED);
+            let _ = SetTextColor(dc, colors.text_muted);
         }
         let mut rect = RECT {
             left: header_left,
@@ -703,7 +786,7 @@ fn draw_panel(
         if !text.is_empty() {
             // SAFETY: The DC has the toolbar font selected.
             unsafe {
-                let _ = SetTextColor(dc, ICON_COLOR);
+                let _ = SetTextColor(dc, colors.icon);
             }
             let mut rect = RECT {
                 left: header_left,
@@ -737,9 +820,9 @@ fn draw_panel(
                 let cell_radius = ((right - left).min(bottom - top) as f32 * 0.5).max(0.0);
                 if hovered {
                     let background = if pressed {
-                        BUTTON_PRESSED
+                        colors.button_pressed
                     } else {
-                        BUTTON_HOVER
+                        colors.button_hover
                     };
                     fill_ellipse_ss(dc, cx, cy, cell_radius, cell_radius, background)?;
                 }
@@ -750,7 +833,7 @@ fn draw_panel(
                         cy,
                         10.5 * unit,
                         10.5 * unit,
-                        ACCENT_HOVER,
+                        colors.accent_hover,
                         (2.0 * unit).round().max(1.0) as i32,
                     )?;
                 }
@@ -762,17 +845,17 @@ fn draw_panel(
                     cy,
                     7.0 * unit,
                     7.0 * unit,
-                    SWATCH_BORDER,
+                    colors.swatch_border,
                     (1.0 * unit).round().max(1.0) as i32,
                 )?;
             }
             ToolbarPanelEntry::Stroke { width_dip } => {
                 let background = if item.selected {
-                    Some(PANEL_SELECTED_BACKGROUND)
+                    Some(colors.panel_selected_background)
                 } else if pressed {
-                    Some(BUTTON_PRESSED)
+                    Some(colors.button_pressed)
                 } else if hovered {
-                    Some(BUTTON_HOVER)
+                    Some(colors.button_hover)
                 } else {
                     None
                 };
@@ -788,9 +871,9 @@ fn draw_panel(
                     )?;
                 }
                 let line_color = if item.selected || hovered || pressed {
-                    ICON_ACTIVE
+                    colors.icon_emphasis
                 } else {
-                    ICON_COLOR
+                    colors.icon
                 };
                 let margin = (10.0 * unit).round() as i32;
                 let thickness = ((width_dip.max(1) as f32) * unit).round().max(1.0) as i32;
@@ -809,10 +892,10 @@ fn draw_panel(
     }
 
     if let Some(picker) = panel.color_picker {
-        draw_color_picker(dc, &picker, unit, canvas)?;
+        draw_color_picker(dc, &picker, unit, canvas, colors)?;
     }
     if let Some(slider) = panel.slider {
-        draw_slider(dc, &slider, unit)?;
+        draw_slider(dc, &slider, unit, colors)?;
     }
     Ok(())
 }
@@ -829,6 +912,7 @@ fn draw_color_picker(
     picker: &ToolbarColorPicker,
     unit: f32,
     canvas: GradientCanvas,
+    colors: ToolbarColors,
 ) -> Result<(), WinError> {
     let area = picker.area;
     let hue_track = picker.hue_track;
@@ -878,7 +962,7 @@ fn draw_color_picker(
         area_right,
         area_bottom,
         area_radius,
-        PICKER_BORDER,
+        colors.picker_border,
         border_width,
     )?;
     stroke_round_rect_ss(
@@ -888,7 +972,7 @@ fn draw_color_picker(
         hue_right,
         hue_bottom,
         hue_radius,
-        PICKER_BORDER,
+        colors.picker_border,
         border_width,
     )?;
 
@@ -921,7 +1005,7 @@ fn draw_color_picker(
         marker_y,
         marker_radius * unit,
         marker_radius * unit,
-        PICKER_MARKER_SHADOW,
+        colors.picker_marker_shadow,
         (shadow_width_dip * unit).round().max(1.0) as i32,
     )?;
     stroke_ellipse_ss(
@@ -930,7 +1014,7 @@ fn draw_color_picker(
         marker_y,
         marker_radius * unit,
         marker_radius * unit,
-        ICON_ACTIVE,
+        colors.icon_active,
         (ring_width_dip * unit).round().max(1.0) as i32,
     )?;
 
@@ -952,7 +1036,7 @@ fn draw_color_picker(
         (hue_x + outer_half_width).round() as i32,
         (hue_center_y + outer_half_height).round() as i32,
         outer_half_width,
-        PICKER_MARKER_SHADOW,
+        colors.picker_marker_shadow,
     )?;
     let inner_half_width = if picker.hue_pressed {
         2.0 * unit
@@ -967,7 +1051,7 @@ fn draw_color_picker(
         (hue_x + inner_half_width).round() as i32,
         (hue_center_y + inner_half_height).round() as i32,
         inner_half_width,
-        ICON_ACTIVE,
+        colors.icon_active,
     )?;
     Ok(())
 }
@@ -1084,7 +1168,12 @@ pub fn hsv_to_argb(hue: f32, saturation: f32, value: f32) -> u32 {
     0xFF00_0000 | (channel(red) << 16) | (channel(green) << 8) | channel(blue)
 }
 
-fn draw_slider(dc: HDC, slider: &ToolbarSlider, unit: f32) -> Result<(), WinError> {
+fn draw_slider(
+    dc: HDC,
+    slider: &ToolbarSlider,
+    unit: f32,
+    colors: ToolbarColors,
+) -> Result<(), WinError> {
     let track = slider.track;
     if track.width() <= 0 || track.height() <= 0 {
         return Ok(());
@@ -1110,7 +1199,7 @@ fn draw_slider(dc: HDC, slider: &ToolbarSlider, unit: f32) -> Result<(), WinErro
         right_px,
         track_bottom,
         track_half_height,
-        SLIDER_TRACK,
+        colors.slider_track,
     )?;
     let fill_right = thumb_x.round() as i32;
     if fill_right > left_px {
@@ -1121,16 +1210,16 @@ fn draw_slider(dc: HDC, slider: &ToolbarSlider, unit: f32) -> Result<(), WinErro
             fill_right,
             track_bottom,
             track_half_height,
-            ACCENT,
+            colors.accent,
         )?;
     }
     let thumb_radius = 6.5 * unit;
     let border_color = if slider.pressed {
-        ACCENT_PRESSED
+        colors.accent_pressed
     } else if slider.hovered {
-        ACCENT_HOVER
+        colors.accent_hover
     } else {
-        ACCENT
+        colors.accent
     };
     fill_ellipse_ss(
         dc,
@@ -1138,7 +1227,7 @@ fn draw_slider(dc: HDC, slider: &ToolbarSlider, unit: f32) -> Result<(), WinErro
         center_y,
         thumb_radius,
         thumb_radius,
-        ICON_ACTIVE,
+        colors.icon_active,
     )?;
     stroke_ellipse_ss(
         dc,
@@ -1699,6 +1788,7 @@ mod tests {
             width,
             height,
             dpi: 96,
+            theme: Theme::Dark,
             row: RectI::new(0, 0, width as i32, height as i32),
             items: &[],
             panel: None,
@@ -1792,6 +1882,7 @@ mod tests {
             width: 84,
             height: 112,
             dpi: 96,
+            theme: Theme::Dark,
             row: RectI::new(0, 0, 84, 44),
             items: &items,
             panel: Some(panel),
@@ -1856,6 +1947,7 @@ mod tests {
             width: 300,
             height: 152,
             dpi: 96,
+            theme: Theme::Dark,
             row: RectI::new(0, 0, 300, 44),
             items: &items,
             panel: Some(panel),
@@ -1937,6 +2029,7 @@ mod tests {
             width: 300,
             height: 262,
             dpi: 96,
+            theme: Theme::Dark,
             row: RectI::new(0, 0, 300, 44),
             items: &items,
             panel: Some(panel),
@@ -1975,6 +2068,59 @@ mod tests {
         assert!(
             hue_left[2] > 180 && hue_left[0] < 110,
             "left edge of the hue strip should be red, got {hue_left:?}"
+        );
+    }
+
+    #[test]
+    fn light_theme_renders_light_card_and_dark_icons() {
+        let items = [
+            ToolbarItem {
+                bounds: RectI::new(6, 6, 38, 38),
+                icon: ToolbarIcon::Rectangle,
+                label: None,
+                active: false,
+                enabled: true,
+                hovered: false,
+                pressed: false,
+                open: false,
+                primary: false,
+                starts_group: false,
+                color: None,
+            },
+            ToolbarItem {
+                bounds: RectI::new(42, 6, 74, 38),
+                icon: ToolbarIcon::Save,
+                label: None,
+                active: false,
+                enabled: true,
+                hovered: false,
+                pressed: false,
+                open: false,
+                primary: false,
+                starts_group: true,
+                color: None,
+            },
+        ];
+        let mut surface = sample(80, 44);
+        surface.theme = Theme::Light;
+        surface.items = &items;
+        let image = render_toolbar(&surface).expect("render light toolbar");
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * 80 + x) * 4;
+            &image.data()[offset..offset + 4]
+        };
+        let card = pixel(40, 4);
+        assert!(
+            card[0] > 200 && card[1] > 200 && card[2] > 200 && card[3] > 200,
+            "light card background should be near white, got {card:?}"
+        );
+        assert!(
+            image
+                .data()
+                .chunks_exact(4)
+                .filter(|px| px[3] > 200)
+                .any(|px| px[0] < 100 && px[1] < 100 && px[2] < 100),
+            "light toolbar should draw dark icons on the light card"
         );
     }
 
