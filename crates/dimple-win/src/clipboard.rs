@@ -8,7 +8,7 @@ use std::slice;
 use std::thread;
 use std::time::Duration;
 
-use dimple_core::Bitmap;
+use dimple_core::{Bitmap, MAX_RICH_HTML_BYTES, RichTextDoc};
 use thiserror::Error;
 use windows::Win32::Foundation::{E_FAIL, GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BITMAPV5HEADER};
@@ -43,12 +43,30 @@ pub enum ClipboardImageData {
     Dib(Vec<u8>),
 }
 
-/// Clipboard payload Dimple can turn into a pin. Images take priority over
-/// text, preserving the pre-text-pin behavior when an app offers both.
+/// Plain text plus the optional raw `HTML Format` payload offered alongside it
+/// (rich text copied from editors or browsers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardText {
+    pub plain: String,
+    pub html: Option<String>,
+}
+
+impl ClipboardText {
+    pub fn plain(text: String) -> Self {
+        Self {
+            plain: text,
+            html: None,
+        }
+    }
+}
+
+/// Clipboard payload Dimple can turn into a pin or copy-history entry. Images
+/// take priority over text, preserving the pre-text-pin behavior when an app
+/// offers both.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipboardContent {
     Image(ClipboardImageData),
-    Text(String),
+    Text(ClipboardText),
 }
 
 /// Failure to publish a prepared image atomically with respect to concurrent
@@ -106,10 +124,39 @@ pub fn read_content(window: WindowHandle) -> Result<Option<ClipboardContent>, Wi
             bytes,
         ))));
     }
-    if let Some(text) = read_unicode_text()? {
-        return Ok(Some(ClipboardContent::Text(text)));
+    let html = read_html_text()?;
+    if let Some(plain) = read_unicode_text()? {
+        return Ok(Some(ClipboardContent::Text(ClipboardText { plain, html })));
+    }
+    if let Some(html) = html {
+        if let Some(doc) = RichTextDoc::from_html(&html, "") {
+            return Ok(Some(ClipboardContent::Text(ClipboardText {
+                plain: doc.plain.clone(),
+                html: Some(html),
+            })));
+        }
     }
     Ok(None)
+}
+
+/// Reads the raw `HTML Format` payload without interpreting it. Payloads larger
+/// than the rich-text parser bound are ignored so huge HTML copies cannot slow
+/// down or bloat clipboard handling.
+fn read_html_text() -> Result<Option<String>, WinError> {
+    let name: Vec<u16> = "HTML Format"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: The format name is NUL-terminated and alive for the call.
+    let format = unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) };
+    if format == 0 {
+        return Ok(None);
+    }
+    let limit = MAX_RICH_HTML_BYTES + 4096;
+    let Some(bytes) = read_format_bytes_limited(format, limit)? else {
+        return Ok(None);
+    };
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 fn read_unicode_text() -> Result<Option<String>, WinError> {
@@ -152,6 +199,10 @@ fn read_unicode_text() -> Result<Option<String>, WinError> {
 }
 
 fn read_format_bytes(format: u32) -> Result<Option<Vec<u8>>, WinError> {
+    read_format_bytes_limited(format, MAX_CLIPBOARD_IMAGE_BYTES)
+}
+
+fn read_format_bytes_limited(format: u32, limit: usize) -> Result<Option<Vec<u8>>, WinError> {
     // SAFETY: The caller owns the open clipboard on this thread and the format
     // value is either a standard CF_ value or one returned by registration.
     let handle = match unsafe { GetClipboardData(format) } {
@@ -165,8 +216,11 @@ fn read_format_bytes(format: u32) -> Result<Option<Vec<u8>>, WinError> {
     if size == 0 {
         return Ok(None);
     }
-    if size > MAX_CLIPBOARD_IMAGE_BYTES {
-        return Err(WinError::limit("剪贴板数据过大（上限 256 MiB）"));
+    if size > limit {
+        if limit == MAX_CLIPBOARD_IMAGE_BYTES {
+            return Err(WinError::limit("剪贴板数据过大（上限 256 MiB）"));
+        }
+        return Ok(None);
     }
     // SAFETY: The block is a live clipboard allocation; GlobalLock returns a
     // pointer valid until the matching unlock below.
@@ -342,6 +396,18 @@ pub fn publish_text(
     expected_sequence: u32,
     text: &str,
 ) -> Result<(), PublishError> {
+    publish_text_with_html(window, expected_sequence, text, None)
+}
+
+/// Publishes plain Unicode text plus optional rich HTML in one clipboard
+/// transaction. Apps such as VS Code or browsers keep syntax highlighting when
+/// pasting because the `HTML Format` representation is included.
+pub fn publish_text_with_html(
+    window: WindowHandle,
+    expected_sequence: u32,
+    text: &str,
+    rich: Option<&RichTextDoc>,
+) -> Result<(), PublishError> {
     if text.is_empty() {
         return Err(WinError::invalid("publish clipboard text").into());
     }
@@ -350,6 +416,16 @@ pub fn publish_text(
     // only used immediately to copy into the movable global buffer.
     let bytes = unsafe { slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2) };
     let mut buffer = GlobalBuffer::new(bytes)?;
+    let html_payload = rich.map(|doc| build_cf_html(&doc.to_html_fragment()));
+    let mut html_buffer = match html_payload.as_deref() {
+        Some(payload) => Some(GlobalBuffer::new(payload)?),
+        None => None,
+    };
+    let html_format = if html_buffer.is_some() {
+        Some(register_html_format()?)
+    } else {
+        None
+    };
 
     let mut opened = false;
     for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
@@ -379,8 +455,64 @@ pub fn publish_text(
     unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(buffer.handle.0))) }
         .context("SetClipboardData(CF_UNICODETEXT)")?;
     buffer.transferred = true;
+    if let (Some(format), Some(html_buffer)) = (html_format, html_buffer.as_mut()) {
+        // SAFETY: Same ownership contract as above; on failure remove the
+        // half-published text so paste targets never see partial content.
+        if let Err(error) = unsafe { SetClipboardData(format, Some(HANDLE(html_buffer.handle.0))) }
+        {
+            // SAFETY: This thread still owns the clipboard.
+            unsafe {
+                let _ = EmptyClipboard();
+            }
+            return Err(WinError::api("SetClipboardData(HTML Format)", error).into());
+        }
+        html_buffer.transferred = true;
+    }
     drop(guard);
     Ok(())
+}
+
+/// Builds a CF_HTML payload with byte-accurate Start/End offsets.
+fn build_cf_html(fragment: &str) -> Vec<u8> {
+    let placeholder = format!(
+        "Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n",
+        0, 0, 0, 0
+    );
+    let header_len = placeholder.len();
+    let prefix = "<html><body>\r\n<!--StartFragment-->";
+    let suffix = "<!--EndFragment-->\r\n</body></html>";
+    let start_html = header_len;
+    let start_fragment = start_html + prefix.len();
+    let end_fragment = start_fragment + fragment.len();
+    let end_html = end_fragment + suffix.len();
+    let header = format!(
+        "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
+    );
+    let mut payload = Vec::with_capacity(end_html);
+    payload.extend_from_slice(header.as_bytes());
+    payload.extend_from_slice(prefix.as_bytes());
+    payload.extend_from_slice(fragment.as_bytes());
+    payload.extend_from_slice(suffix.as_bytes());
+    payload
+}
+
+fn register_html_format() -> Result<u32, WinError> {
+    let name: Vec<u16> = "HTML Format"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: The format name is NUL-terminated and alive for the call.
+    let format = unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) };
+    if format == 0 {
+        return Err(WinError::api(
+            "RegisterClipboardFormatW(HTML Format)",
+            Error::new(
+                E_FAIL,
+                "could not register the HTML Format clipboard format",
+            ),
+        ));
+    }
+    Ok(format)
 }
 
 fn register_png_format() -> Result<u32, WinError> {
@@ -492,5 +624,16 @@ mod tests {
     #[test]
     fn sequence_number_is_readable() {
         let _ = sequence_number();
+    }
+
+    #[test]
+    fn rich_text_clipboard_payload_has_valid_offsets() {
+        let html = "<div><span style=\"color: #569cd6;\">const</span></div>";
+        let doc = RichTextDoc::from_html(html, "const").expect("rich doc");
+        let payload = build_cf_html(&doc.to_html_fragment());
+        let text = String::from_utf8(payload).expect("utf8 payload");
+        let doc_again = RichTextDoc::from_html(&text, "const").expect("round trip");
+        assert_eq!(doc_again.styled_text(), "const");
+        assert_eq!(doc_again.spans[0].style.foreground, Some(0xFF56_9CD6));
     }
 }

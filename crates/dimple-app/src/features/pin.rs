@@ -7,11 +7,11 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, mpsc};
 
 use dimple_core::document::Document;
-use dimple_core::{Bitmap, PointI, RectI, SizeU};
+use dimple_core::{Bitmap, PointI, RectI, RichTextDoc, SizeU};
 use dimple_render::overlay::normalize_loupe_zoom;
 use dimple_render::{
     GpuContext, LoupeColorFormat, MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES, decode_dib,
-    decode_png_scaled, encode_png, render_text_pin, scale_bitmap,
+    decode_png_scaled, encode_png, render_rich_text_pin, render_text_pin, scale_bitmap,
 };
 use dimple_win::clipboard::{ClipboardContent, ClipboardImageData, PublishError};
 use dimple_win::layered::update_layered_window;
@@ -95,6 +95,8 @@ pub(in crate::app) struct PinState {
     pub(in crate::app) source: Arc<Bitmap>,
     /// Original Unicode text for a text/code pin. Image pins leave this `None`.
     pub(in crate::app) text: Option<Arc<String>>,
+    /// Parsed rich styling used when re-copying a text pin (ADR-0056).
+    pub(in crate::app) rich_text: Option<Arc<RichTextDoc>>,
     /// Pixel identity for image pins; used to skip already-pinned history items.
     pub(in crate::app) fingerprint: Option<ImageFingerprint>,
     /// Last shadow-composited frame submitted to the layered window. Kept so
@@ -121,8 +123,15 @@ pub(in crate::app) struct PinCopyState {
 
 /// Result of reading/decoding one clipboard pin request on a worker.
 pub(in crate::app) enum PreparedClipboardPin {
-    Image { image: Bitmap, png: Option<Vec<u8>> },
-    Text { text: String, image: Bitmap },
+    Image {
+        image: Bitmap,
+        png: Option<Vec<u8>>,
+    },
+    Text {
+        text: String,
+        rich: Option<Arc<RichTextDoc>>,
+        image: Bitmap,
+    },
 }
 
 pub(in crate::app) enum PinPrepareInput {
@@ -374,7 +383,7 @@ impl App {
                 .pins
                 .iter()
                 .any(|pin| pin.text.is_none() && pin.fingerprint == Some(*fingerprint)),
-            CopyHistoryEntry::Text(text) => self
+            CopyHistoryEntry::Text { text, .. } => self
                 .pins
                 .iter()
                 .any(|pin| pin.text.as_deref().map(String::as_str) == Some(text.as_str())),
@@ -458,7 +467,7 @@ impl App {
 
         match prepared {
             PreparedClipboardPin::Image { image, png } => {
-                let outcome = match self.create_pin_from_clipboard(image, None) {
+                let outcome = match self.create_pin_from_clipboard(image, None, None) {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         let message = format!("无法创建贴图：{error}");
@@ -506,9 +515,13 @@ impl App {
                     self.set_status("已贴出复制历史内容。");
                 }
             }
-            PreparedClipboardPin::Text { text, image } => {
+            PreparedClipboardPin::Text { text, rich, image } => {
                 let text = Arc::new(text);
-                let outcome = match self.create_pin_from_clipboard(image, Some(Arc::clone(&text))) {
+                let outcome = match self.create_pin_from_clipboard(
+                    image,
+                    Some(Arc::clone(&text)),
+                    rich.clone(),
+                ) {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         let message = format!("无法创建贴图：{error}");
@@ -522,7 +535,7 @@ impl App {
                 };
                 let current_key = self.pin_content_key(outcome.pin_id());
                 if source == PinRequestSource::Clipboard {
-                    self.record_copy_history(CopyHistoryEntry::Text(text));
+                    self.record_copy_history(CopyHistoryEntry::Text { text, rich });
                 }
                 if source == PinRequestSource::HistoryChoice {
                     match outcome {
@@ -557,6 +570,7 @@ impl App {
         &mut self,
         source: Bitmap,
         text: Option<Arc<String>>,
+        rich: Option<Arc<RichTextDoc>>,
     ) -> Result<PinCreateOutcome, String> {
         let is_text = text.is_some();
         let source = Arc::new(source);
@@ -578,7 +592,7 @@ impl App {
         let raw_position =
             PointI::new(base.x.saturating_add(offset), base.y.saturating_add(offset));
         let position = clamp_pin_position(raw_position, display_size, work_area);
-        let outcome = self.create_pin(source, zoom, position, text)?;
+        let outcome = self.create_pin(source, zoom, position, text, rich)?;
         match outcome {
             PinCreateOutcome::Created(id) => {
                 log::info!("pin created from clipboard (id {id}, zoom {zoom}%, text={is_text})");
@@ -596,6 +610,7 @@ impl App {
         zoom_percent: i32,
         position: PointI,
         text: Option<Arc<String>>,
+        rich_text: Option<Arc<RichTextDoc>>,
     ) -> Result<PinCreateOutcome, String> {
         if self.exiting {
             return Err("程序正在退出".to_owned());
@@ -687,6 +702,7 @@ impl App {
             handle,
             source,
             text,
+            rich_text,
             fingerprint,
             frame,
             zoom_percent: zoom,
@@ -1490,7 +1506,7 @@ impl App {
             }
             return;
         }
-        match self.create_pin(Arc::new(image), PIN_DEFAULT_ZOOM, position, None) {
+        match self.create_pin(Arc::new(image), PIN_DEFAULT_ZOOM, position, None, None) {
             Ok(outcome) => {
                 let hotkey = self.capture_hotkey.to_string();
                 let message = match outcome {
@@ -1529,12 +1545,13 @@ impl App {
             }
             self.pending_pin_copy = None;
         }
-        let Some((source, text)) = self
-            .pins
-            .iter()
-            .find(|pin| pin.id == pin_id)
-            .map(|pin| (Arc::clone(&pin.source), pin.text.clone()))
-        else {
+        let Some((source, text, rich)) = self.pins.iter().find(|pin| pin.id == pin_id).map(|pin| {
+            (
+                Arc::clone(&pin.source),
+                pin.text.clone(),
+                pin.rich_text.clone(),
+            )
+        }) else {
             return;
         };
         let Some(main_handle) = self.main_handle else {
@@ -1543,9 +1560,10 @@ impl App {
         };
         let sequence = clipboard::sequence_number();
         if let Some(text) = text {
-            match clipboard::publish_text(main_handle, sequence, &text) {
+            match clipboard::publish_text_with_html(main_handle, sequence, &text, rich.as_deref()) {
                 Ok(()) => {
-                    self.record_copy_history(CopyHistoryEntry::Text(Arc::clone(&text)));
+                    self.mark_own_clipboard();
+                    self.record_copy_history(CopyHistoryEntry::Text { text, rich });
                     self.set_status("已复制文字到剪贴板。");
                     log::info!("pin text copied to clipboard");
                 }
@@ -1632,6 +1650,7 @@ impl App {
                 return;
             }
         }
+        self.mark_own_clipboard();
         self.record_copy_history(CopyHistoryEntry::Image {
             png: Arc::new(payload.png),
             fingerprint: payload.fingerprint,
@@ -1785,6 +1804,7 @@ impl App {
         let pin = &mut self.pins[index];
         pin.source = source;
         pin.text = None;
+        pin.rich_text = None;
         pin.fingerprint = Some(bitmap_fingerprint(&pin.source));
         pin.frame = frame;
         pin.zoom_percent = PIN_DEFAULT_ZOOM;
@@ -1881,7 +1901,12 @@ pub(in crate::app) fn prepare_pin_input(
             Ok(PreparedClipboardPin::Image { image, png })
         }
         PinPrepareInput::Clipboard(ClipboardContent::Text(text)) => {
-            prepare_text_pin(text, text_dpi)
+            let rich = text
+                .html
+                .as_deref()
+                .and_then(|html| RichTextDoc::from_html(html, &text.plain))
+                .map(Arc::new);
+            prepare_text_pin(text.plain, rich, text_dpi)
         }
         PinPrepareInput::History(CopyHistoryEntry::Image { png, .. }) => {
             let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
@@ -1891,21 +1916,26 @@ pub(in crate::app) fn prepare_pin_input(
             }
             Ok(PreparedClipboardPin::Image { image, png: None })
         }
-        PinPrepareInput::History(CopyHistoryEntry::Text(text)) => {
-            prepare_text_pin(text.as_ref().clone(), text_dpi)
+        PinPrepareInput::History(CopyHistoryEntry::Text { text, rich }) => {
+            prepare_text_pin(text.as_ref().clone(), rich, text_dpi)
         }
     }
 }
 
 pub(in crate::app) fn prepare_text_pin(
     text: String,
+    rich: Option<Arc<RichTextDoc>>,
     text_dpi: u32,
 ) -> Result<PreparedClipboardPin, String> {
     if let Some(message) = text_pin_limit_error(&text) {
         return Err(message);
     }
-    let image = render_text_pin(&text, text_dpi).map_err(|error| error.to_string())?;
-    Ok(PreparedClipboardPin::Text { text, image })
+    let image = match rich.as_deref() {
+        Some(doc) => render_rich_text_pin(doc, text_dpi),
+        None => render_text_pin(&text, text_dpi),
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(PreparedClipboardPin::Text { text, rich, image })
 }
 
 pub(in crate::app) fn pin_content_key(pin: &PinState) -> Option<HistoryKey> {

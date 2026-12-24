@@ -159,6 +159,13 @@ pub enum HistoryPreviewContent<'a> {
     Text {
         text: &'a str,
     },
+    /// Rich-text entries reuse the same card renderer as text pins so the
+    /// preview matches the pinned image exactly (ADR-0056).
+    RichText {
+        text: &'a str,
+        bitmap: Option<&'a Bitmap>,
+        loading: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -863,59 +870,7 @@ fn draw_history_preview_content(
         Some(HistoryPreviewContent::Image {
             bitmap: Some(bitmap),
             ..
-        }) => {
-            if bitmap.is_empty() {
-                return Ok(());
-            }
-            let viewport = history_preview_viewport(layout, dpi);
-            if viewport.is_empty() {
-                return Ok(());
-            }
-            let fit = history_preview_fit_rect(viewport, bitmap.width(), bitmap.height());
-            if fit.is_empty() {
-                return Ok(());
-            }
-            let zoom = clamp_history_preview_zoom(zoom);
-            let pan = clamp_history_preview_pan(pan, viewport, fit, zoom);
-            let dest_width = ((fit.width() as f32 * zoom).round() as i32).max(1);
-            let dest_height = ((fit.height() as f32 * zoom).round() as i32).max(1);
-            let center_x = fit.left + fit.width() / 2;
-            let center_y = fit.top + fit.height() / 2;
-            let dest_left = ss(center_x - dest_width / 2 + pan.x);
-            let dest_top = ss(center_y - dest_height / 2 + pan.y);
-            let dest = RectI::new(
-                dest_left,
-                dest_top,
-                dest_left + ss(dest_width),
-                dest_top + ss(dest_height),
-            );
-            let clip = RectI::new(
-                ss(viewport.left),
-                ss(viewport.top),
-                ss(viewport.right),
-                ss(viewport.bottom),
-            );
-            // SAFETY: `dc` is the live canvas DC for this frame; the state is
-            // restored below before returning.
-            let saved = unsafe { SaveDC(dc) };
-            if saved == 0 {
-                return Err(WinError::last_os_error("SaveDC(history preview clip)"));
-            }
-            // SAFETY: `dc` is live and `clip` is in the same supersampled
-            // coordinates as `dest`.
-            let clip_result =
-                unsafe { IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom) };
-            let result = if clip_result.0 != 0 {
-                draw_scaled_bitmap_ss(dc, bitmap, dest)
-            } else {
-                Ok(())
-            };
-            // SAFETY: Restores the state saved above on the same DC.
-            unsafe {
-                let _ = RestoreDC(dc, saved);
-            }
-            result
-        }
+        }) => draw_preview_bitmap_ss(dc, layout, dpi, bitmap, zoom, pan),
         Some(HistoryPreviewContent::Image {
             bitmap: None,
             loading: true,
@@ -987,7 +942,130 @@ fn draw_history_preview_content(
                 )
             }
         }
+        Some(HistoryPreviewContent::RichText {
+            bitmap: Some(bitmap),
+            ..
+        }) => draw_preview_bitmap_ss(dc, layout, dpi, bitmap, 1.0, PointI::default()),
+        Some(HistoryPreviewContent::RichText {
+            bitmap: None,
+            loading: true,
+            ..
+        }) => {
+            let mid = (ss(rect.top) + ss(rect.bottom)) / 2;
+            let line = (10.0 * unit).round() as i32;
+            draw_text_ss(
+                dc,
+                "正在生成文字预览…",
+                center_x_left,
+                mid - line,
+                center_x_right,
+                mid + line,
+                &fonts.status,
+                col!(text_secondary),
+                single_center_vcenter(),
+            )
+        }
+        Some(HistoryPreviewContent::RichText {
+            text,
+            bitmap: None,
+            loading: false,
+        }) => {
+            let inset = (10.0 * unit).round() as i32;
+            let left = ss(rect.left) + inset;
+            let top = ss(rect.top) + inset;
+            let right = ss(rect.right) - inset;
+            let bottom = ss(rect.bottom) - inset;
+            if right <= left || bottom <= top {
+                return Ok(());
+            }
+            if text.is_empty() {
+                draw_text_ss(
+                    dc,
+                    "（空文字）",
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    &fonts.status,
+                    col!(text_secondary),
+                    single_center_vcenter(),
+                )
+            } else {
+                draw_text_ss(
+                    dc,
+                    text,
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    &fonts.status,
+                    col!(text_primary),
+                    wrap_left_top(),
+                )
+            }
+        }
     }
+}
+
+fn draw_preview_bitmap_ss(
+    dc: HDC,
+    layout: &HistoryPanelLayout,
+    dpi: u32,
+    bitmap: &Bitmap,
+    zoom: f32,
+    pan: PointI,
+) -> Result<(), WinError> {
+    if bitmap.is_empty() {
+        return Ok(());
+    }
+    let viewport = history_preview_viewport(layout, dpi);
+    if viewport.is_empty() {
+        return Ok(());
+    }
+    let fit = history_preview_fit_rect(viewport, bitmap.width(), bitmap.height());
+    if fit.is_empty() {
+        return Ok(());
+    }
+    let zoom = clamp_history_preview_zoom(zoom);
+    let pan = clamp_history_preview_pan(pan, viewport, fit, zoom);
+    let dest_width = ((fit.width() as f32 * zoom).round() as i32).max(1);
+    let dest_height = ((fit.height() as f32 * zoom).round() as i32).max(1);
+    let center_x = fit.left + fit.width() / 2;
+    let center_y = fit.top + fit.height() / 2;
+    let dest_left = ss(center_x - dest_width / 2 + pan.x);
+    let dest_top = ss(center_y - dest_height / 2 + pan.y);
+    let dest = RectI::new(
+        dest_left,
+        dest_top,
+        dest_left + ss(dest_width),
+        dest_top + ss(dest_height),
+    );
+    let clip = RectI::new(
+        ss(viewport.left),
+        ss(viewport.top),
+        ss(viewport.right),
+        ss(viewport.bottom),
+    );
+    // SAFETY: `dc` is the live canvas DC for this frame; the state is restored
+    // below before returning.
+    let saved = unsafe { SaveDC(dc) };
+    if saved == 0 {
+        return Err(WinError::last_os_error("SaveDC(history preview clip)"));
+    }
+    // SAFETY: `dc` is live and `clip` is in the same supersampled coordinates
+    // as `dest`.
+    let clip_result =
+        unsafe { IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom) };
+    let result = if clip_result.0 != 0 {
+        draw_scaled_bitmap_ss(dc, bitmap, dest)
+    } else {
+        Ok(())
+    };
+    // SAFETY: Restores the state saved above on the same DC.
+    unsafe {
+        let _ = RestoreDC(dc, saved);
+    }
+    result
 }
 
 pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap, WinError> {

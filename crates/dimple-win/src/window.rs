@@ -23,6 +23,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_WINDOW, EndPaint, GetSysColorBrush, HDC, InvalidateRect, PAINTSTRUCT,
     UpdateWindow,
 };
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -40,12 +43,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SHOW_WINDOW_CMD, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_SETCONTEXT,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_HOTKEY, WM_IME_SETCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -489,6 +492,9 @@ pub enum WindowEventKind {
     SettingChanged,
     /// Display topology, resolution, or work area changed.
     DisplayChanged,
+    /// Another application (or Dimple itself) changed the system clipboard.
+    /// The main window uses this to record external copies in history.
+    ClipboardChanged,
     /// The window's monitor DPI changed (WM_DPICHANGED).
     DpiChanged {
         dpi: u32,
@@ -654,6 +660,11 @@ impl Window {
             )
         };
         register_handler(handle, Box::new(handler));
+        if matches!(config.kind, WindowKind::Canvas) {
+            // SAFETY: The window is live on the UI thread; Windows releases the
+            // listener automatically if the window is destroyed.
+            let _ = unsafe { AddClipboardFormatListener(hwnd) };
+        }
 
         let window = Self { hwnd };
         if config.visible {
@@ -672,6 +683,9 @@ impl Drop for Window {
         let handle = self.handle();
         unregister_handler(handle);
         if window_is_valid(self.hwnd) {
+            // SAFETY: Removing a listener that may not be registered is a
+            // harmless failure; the window is still live here.
+            let _ = unsafe { RemoveClipboardFormatListener(self.hwnd) };
             // SAFETY: The HWND is live and owned by this Window. Destroying it
             // can queue messages, but no handler is registered for them.
             unsafe {
@@ -1251,6 +1265,10 @@ unsafe extern "system" fn window_proc(
         WM_SETTINGCHANGE => {
             queue_event(event(WindowEventKind::SettingChanged));
             default_proc(hwnd, message, wparam, lparam)
+        }
+        WM_CLIPBOARDUPDATE => {
+            queue_event(event(WindowEventKind::ClipboardChanged));
+            LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
             queue_event(event(WindowEventKind::DisplayChanged));

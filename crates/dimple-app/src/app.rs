@@ -32,8 +32,8 @@ use crate::app::features::capture::{CaptureResult, CaptureState, PendingRefineme
 use crate::app::features::editor::{AnnotationTool, TextEditInfo};
 use crate::app::features::history::{
     CopyHistory, HistoryBackdrop, HistoryKey, HistoryPreviewDrag, HistoryPreviewState,
-    HistoryThumbnailEntry, ImageFingerprint, PendingHistoryBackdrop, PendingHistoryCopy,
-    PendingHistoryPreview, PendingHistoryThumbnail,
+    HistoryThumbnailEntry, ImageFingerprint, PendingClipboardImage, PendingHistoryBackdrop,
+    PendingHistoryCopy, PendingHistoryPreview, PendingHistoryThumbnail,
 };
 use crate::app::features::pin::{
     PendingPinRequest, PendingPinSave, PendingPinZoom, PinCopyState, PinState,
@@ -85,6 +85,7 @@ const MSG_HISTORY_THUMBNAIL_READY: u32 = APP_MESSAGE_BASE + 30;
 const MSG_HISTORY_BACKDROP_READY: u32 = APP_MESSAGE_BASE + 31;
 const MSG_PIN_ZOOM_READY: u32 = APP_MESSAGE_BASE + 32;
 const MSG_HISTORY_COPY_READY: u32 = APP_MESSAGE_BASE + 33;
+const MSG_CLIPBOARD_HISTORY_READY: u32 = APP_MESSAGE_BASE + 34;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -243,6 +244,10 @@ struct App {
     /// builds an unbounded backlog of full-image rescales.
     pending_pin_zoom: HashMap<u64, PendingPinZoom>,
     copy_history: CopyHistory,
+    /// Clipboard sequence produced by Dimple's own publish; its clipboard
+    /// notification is ignored so history is not reordered (ADR-0056).
+    own_clipboard_sequence: Option<u32>,
+    pending_clipboard_image: Option<PendingClipboardImage>,
     _history_window: Option<Window>,
     history_handle: Option<WindowHandle>,
     history_visible: bool,
@@ -348,6 +353,8 @@ impl App {
             pending_pin_save: None,
             pending_pin_zoom: HashMap::new(),
             copy_history: CopyHistory::default(),
+            own_clipboard_sequence: None,
+            pending_clipboard_image: None,
             _history_window: None,
             history_handle: None,
             history_visible: false,

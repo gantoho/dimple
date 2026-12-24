@@ -1296,7 +1296,11 @@ impl App {
         let text = capture.loupe_color_format.format(rgb);
         let sequence = clipboard::sequence_number();
         match clipboard::publish_text(main_handle, sequence, &text) {
-            Ok(()) => log::info!("loupe color copied to clipboard: {text}"),
+            Ok(()) => {
+                self.mark_own_clipboard();
+                self.record_copy_history(CopyHistoryEntry::text(text.clone(), None));
+                log::info!("loupe color copied to clipboard: {text}");
+            }
             Err(PublishError::Changed) => {
                 log::warn!("clipboard changed while copying loupe color; not overwritten");
             }
@@ -1679,6 +1683,7 @@ impl App {
         match clipboard::publish_image(main_handle, self.copy_sequence, &payload.dib, &payload.png)
         {
             Ok(()) => {
+                self.mark_own_clipboard();
                 self.record_copy_history(CopyHistoryEntry::Image {
                     png: Arc::new(payload.png),
                     fingerprint: payload.fingerprint,

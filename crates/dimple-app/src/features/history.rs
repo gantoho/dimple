@@ -4,8 +4,10 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, mpsc};
 
-use dimple_core::{Bitmap, PointI, RectI};
-use dimple_render::{decode_png_scaled, gaussian_blur_downsampled};
+use dimple_core::{Bitmap, PointI, RectI, RichTextDoc};
+use dimple_render::{
+    decode_dib, decode_png_scaled, encode_png, gaussian_blur_downsampled, render_rich_text_pin,
+};
 use dimple_win::app_ui::{
     HISTORY_PREVIEW_ZOOM_STEP, HISTORY_THUMBNAIL_AREA_HEIGHT_DIP, HistoryAction, HistoryPanelRow,
     HistoryPanelSurface, HistoryPreviewContent, clamp_history_preview_pan,
@@ -13,7 +15,7 @@ use dimple_win::app_ui::{
     history_preview_viewport, render_history_panel,
 };
 use dimple_win::capture_gdi::capture_monitor;
-use dimple_win::clipboard::{self, PublishError};
+use dimple_win::clipboard::{self, ClipboardContent, ClipboardImageData, PublishError};
 use dimple_win::history_menu::HistoryMenuChoice;
 use dimple_win::layered::update_layered_window;
 use dimple_win::monitor::enumerate_monitors;
@@ -21,9 +23,9 @@ use dimple_win::os::{ComApartment, cursor_position, settle_desktop_composition};
 use dimple_win::window::{KeyModifiers, Window, WindowEvent, WindowEventKind};
 
 use crate::app::{
-    App, Effect, MSG_HISTORY_BACKDROP_READY, MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY,
-    MSG_HISTORY_THUMBNAIL_READY, Phase, VK_C, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_RETURN, VK_UP, scale_dip,
+    App, Effect, MSG_CLIPBOARD_HISTORY_READY, MSG_HISTORY_BACKDROP_READY, MSG_HISTORY_COPY_READY,
+    MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_THUMBNAIL_READY, Phase, VK_C, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_UP, scale_dip,
 };
 use crate::jobs;
 use crate::jobs::JobHandle;
@@ -82,7 +84,12 @@ pub(in crate::app) enum CopyHistoryEntry {
         png: Arc<Vec<u8>>,
         fingerprint: ImageFingerprint,
     },
-    Text(Arc<String>),
+    Text {
+        text: Arc<String>,
+        /// Optional rich styling parsed from CF_HTML so previews, pins and
+        /// clipboard round-trips keep syntax highlighting (ADR-0056).
+        rich: Option<Arc<RichTextDoc>>,
+    },
 }
 
 #[derive(Default)]
@@ -137,6 +144,15 @@ pub(in crate::app) struct PendingHistoryThumbnail {
     pub(in crate::app) key: ImageFingerprint,
 }
 
+type ClipboardImageRecord = (Arc<Vec<u8>>, ImageFingerprint);
+
+/// In-flight normalization of an externally copied clipboard image into the
+/// PNG representation stored by copy history (ADR-0056).
+pub(in crate::app) struct PendingClipboardImage {
+    pub(in crate::app) receiver: Receiver<Result<ClipboardImageRecord, String>>,
+    pub(in crate::app) job: JobHandle,
+}
+
 /// In-flight copy of one history image back to the clipboard (ADR-0049).
 pub(in crate::app) struct PendingHistoryCopy {
     pub(in crate::app) receiver: Receiver<Result<Vec<u8>, String>>,
@@ -153,17 +169,24 @@ pub(in crate::app) struct HistoryPreviewDrag {
 }
 
 impl CopyHistoryEntry {
+    pub(in crate::app) fn text(text: String, rich: Option<Arc<RichTextDoc>>) -> Self {
+        Self::Text {
+            text: Arc::new(text),
+            rich,
+        }
+    }
+
     pub(in crate::app) fn key(&self) -> HistoryKey {
         match self {
             Self::Image { fingerprint, .. } => HistoryKey::Image(*fingerprint),
-            Self::Text(text) => HistoryKey::Text(text.as_ref().clone()),
+            Self::Text { text, .. } => HistoryKey::Text(text.as_ref().clone()),
         }
     }
 
     pub(in crate::app) fn matches_key(&self, key: &HistoryKey) -> bool {
         match (self, key) {
             (Self::Image { fingerprint, .. }, HistoryKey::Image(other)) => fingerprint == other,
-            (Self::Text(text), HistoryKey::Text(other)) => text.as_str() == other,
+            (Self::Text { text, .. }, HistoryKey::Text(other)) => text.as_str() == other,
             _ => false,
         }
     }
@@ -171,7 +194,13 @@ impl CopyHistoryEntry {
     pub(in crate::app) fn stored_bytes(&self) -> usize {
         match self {
             Self::Image { png, .. } => png.len(),
-            Self::Text(text) => text.len(),
+            Self::Text { text, rich } => {
+                let rich_bytes = rich.as_ref().map_or(0, |doc| {
+                    doc.html_fragment.as_ref().map_or(0, String::len)
+                        + doc.spans.iter().map(|span| span.text.len()).sum::<usize>()
+                });
+                text.len().saturating_add(rich_bytes)
+            }
         }
     }
 }
@@ -683,32 +712,66 @@ impl App {
         let Some(index) = self.copy_history.index_of(&key) else {
             return;
         };
-        let Some(CopyHistoryEntry::Image { png, fingerprint }) =
-            self.copy_history.get(index).cloned()
-        else {
+        let Some(entry) = self.copy_history.get(index).cloned() else {
             return;
         };
         let Some(main_handle) = self.main_handle else {
             return;
         };
-        let max_dimension = history_preview_decode_dimension(fingerprint.width, fingerprint.height);
         let message_token = self.message_token;
         let (sender, receiver) = mpsc::channel();
-        let job = jobs::spawn_cpu(move |cancel| {
-            let result = (|| -> Result<Bitmap, String> {
-                let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
-                if cancel.is_cancelled() {
-                    return Err("预览解码已取消".to_owned());
-                }
-                decode_png_scaled(&png, max_dimension).map_err(|error| error.to_string())
-            })();
-            if sender.send(result).is_ok()
-                && let Err(error) =
-                    main_handle.post_app_message(MSG_HISTORY_PREVIEW_READY, message_token, 0)
-            {
-                log::warn!("failed to wake UI after history preview decode: {error}");
+        let job = match entry {
+            CopyHistoryEntry::Image { png, fingerprint } => {
+                let max_dimension =
+                    history_preview_decode_dimension(fingerprint.width, fingerprint.height);
+                jobs::spawn_cpu(move |cancel| {
+                    let result = (|| -> Result<Bitmap, String> {
+                        let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+                        if cancel.is_cancelled() {
+                            return Err("预览解码已取消".to_owned());
+                        }
+                        decode_png_scaled(&png, max_dimension).map_err(|error| error.to_string())
+                    })();
+                    if sender.send(result).is_ok()
+                        && let Err(error) = main_handle.post_app_message(
+                            MSG_HISTORY_PREVIEW_READY,
+                            message_token,
+                            0,
+                        )
+                    {
+                        log::warn!("failed to wake UI after history preview decode: {error}");
+                    }
+                })
             }
-        });
+            CopyHistoryEntry::Text {
+                rich: Some(doc), ..
+            } => {
+                let dpi = self
+                    .history_handle
+                    .map(|handle| handle.dpi())
+                    .unwrap_or(96)
+                    .max(96);
+                jobs::spawn_cpu(move |cancel| {
+                    let result = (|| -> Result<Bitmap, String> {
+                        let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+                        if cancel.is_cancelled() {
+                            return Err("预览渲染已取消".to_owned());
+                        }
+                        render_rich_text_pin(&doc, dpi).map_err(|error| error.to_string())
+                    })();
+                    if sender.send(result).is_ok()
+                        && let Err(error) = main_handle.post_app_message(
+                            MSG_HISTORY_PREVIEW_READY,
+                            message_token,
+                            0,
+                        )
+                    {
+                        log::warn!("failed to wake UI after history text preview render: {error}");
+                    }
+                })
+            }
+            CopyHistoryEntry::Text { rich: None, .. } => return,
+        };
         self.history_preview = Some(HistoryPreviewState {
             key: key.clone(),
             status: HistoryPreviewStatus::Loading,
@@ -735,7 +798,7 @@ impl App {
         let index = self.history_selected_index()?;
         match self.copy_history.get(index)? {
             CopyHistoryEntry::Image { fingerprint, .. } => Some(*fingerprint),
-            CopyHistoryEntry::Text(_) => None,
+            CopyHistoryEntry::Text { .. } => None,
         }
     }
 
@@ -838,7 +901,7 @@ impl App {
             .iter()
             .filter_map(|entry| match entry {
                 CopyHistoryEntry::Image { png, fingerprint } => Some((*fingerprint, png.clone())),
-                CopyHistoryEntry::Text(_) => None,
+                CopyHistoryEntry::Text { .. } => None,
             })
             .collect();
         self.history_thumbnails
@@ -1015,7 +1078,12 @@ impl App {
                 {
                     state.status = HistoryPreviewStatus::Failed;
                 }
-                self.history_status = "无法解码预览图片。".to_owned();
+                let message = if matches!(key, HistoryKey::Image(_)) {
+                    "无法解码预览图片。"
+                } else {
+                    "无法生成文字预览。"
+                };
+                self.history_status = message.to_owned();
             }
         }
         self.invalidate_history_panel();
@@ -1118,9 +1186,15 @@ impl App {
         };
         let sequence = clipboard::sequence_number();
         match entry {
-            CopyHistoryEntry::Text(text) => {
-                match clipboard::publish_text(main_handle, sequence, &text) {
+            CopyHistoryEntry::Text { text, rich } => {
+                match clipboard::publish_text_with_html(
+                    main_handle,
+                    sequence,
+                    &text,
+                    rich.as_deref(),
+                ) {
                     Ok(()) => {
+                        self.mark_own_clipboard();
                         self.history_status = "已复制文字到剪贴板。".to_owned();
                         log::info!("history text copied to clipboard");
                     }
@@ -1207,6 +1281,7 @@ impl App {
                 };
                 match clipboard::publish_image(main_handle, pending.sequence, &dib, &pending.png) {
                     Ok(()) => {
+                        self.mark_own_clipboard();
                         self.history_status = "已复制图片到剪贴板。".to_owned();
                         log::info!("history image copied to clipboard");
                     }
@@ -1247,15 +1322,139 @@ impl App {
         }
     }
 
+    /// Remembers Dimple's own clipboard write so the clipboard listener does
+    /// not re-record or reorder the entry it just published (ADR-0056).
+    pub(in crate::app) fn mark_own_clipboard(&mut self) {
+        self.own_clipboard_sequence = Some(clipboard::sequence_number());
+    }
+
+    pub(in crate::app) fn cancel_pending_clipboard_image(&mut self) {
+        if let Some(pending) = self.pending_clipboard_image.take() {
+            pending.job.cancel();
+        }
+    }
+
+    /// Mirrors every external system clipboard change into copy history while
+    /// the feature is enabled (ADR-0056).
+    pub(in crate::app) fn on_clipboard_changed(&mut self) {
+        if self.exiting || !self.context.config.record_copy_history {
+            return;
+        }
+        if self.own_clipboard_sequence == Some(clipboard::sequence_number()) {
+            return;
+        }
+        let Some(main_handle) = self.main_handle else {
+            return;
+        };
+        let content = match clipboard::read_content(main_handle) {
+            Ok(Some(content)) => content,
+            Ok(None) => return,
+            Err(error) => {
+                log::warn!("failed to read external clipboard change: {error}");
+                return;
+            }
+        };
+        match content {
+            ClipboardContent::Text(text) => {
+                if text.plain.is_empty() {
+                    return;
+                }
+                let rich = text
+                    .html
+                    .as_deref()
+                    .and_then(|html| RichTextDoc::from_html(html, &text.plain))
+                    .map(Arc::new);
+                self.record_copy_history(CopyHistoryEntry::text(text.plain, rich));
+            }
+            ClipboardContent::Image(image) => {
+                self.start_clipboard_image_history(image);
+            }
+        }
+    }
+
+    pub(in crate::app) fn start_clipboard_image_history(&mut self, image: ClipboardImageData) {
+        let Some(main_handle) = self.main_handle else {
+            return;
+        };
+        self.cancel_pending_clipboard_image();
+        let (sender, receiver) = mpsc::channel();
+        let message_token = self.message_token;
+        let job = jobs::spawn_cpu(move |cancel| {
+            let result = (|| -> Result<ClipboardImageRecord, String> {
+                let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+                if cancel.is_cancelled() {
+                    return Err("剪贴板图片处理已取消".to_owned());
+                }
+                let decoded = match image {
+                    ClipboardImageData::Png(bytes) => {
+                        decode_png_scaled(&bytes, 0).map_err(|error| error.to_string())?
+                    }
+                    ClipboardImageData::Dib(bytes) => {
+                        decode_dib(&bytes).map_err(|error| error.to_string())?
+                    }
+                };
+                if cancel.is_cancelled() {
+                    return Err("剪贴板图片处理已取消".to_owned());
+                }
+                let png = encode_png(&decoded).map_err(|error| error.to_string())?;
+                let canonical = decode_png_scaled(&png, 0).map_err(|error| error.to_string())?;
+                Ok((Arc::new(png), bitmap_fingerprint(&canonical)))
+            })();
+            if sender.send(result).is_ok()
+                && let Err(error) =
+                    main_handle.post_app_message(MSG_CLIPBOARD_HISTORY_READY, message_token, 0)
+            {
+                log::warn!("failed to wake UI after clipboard image encoding: {error}");
+            }
+        });
+        self.pending_clipboard_image = Some(PendingClipboardImage { receiver, job });
+    }
+
+    pub(in crate::app) fn on_clipboard_history_ready(&mut self) {
+        let Some(pending) = self.pending_clipboard_image.as_ref() else {
+            return;
+        };
+        let received = pending.receiver.try_recv();
+        if matches!(received, Err(TryRecvError::Empty)) {
+            return;
+        }
+        let _pending = self
+            .pending_clipboard_image
+            .take()
+            .expect("pending clipboard image checked above");
+        if self.exiting {
+            return;
+        }
+        match received {
+            Ok(Ok((png, fingerprint))) => {
+                self.record_copy_history(CopyHistoryEntry::Image { png, fingerprint });
+                log::info!("external clipboard image recorded in copy history");
+            }
+            Ok(Err(error)) => {
+                log::warn!("failed to record external clipboard image: {error}");
+            }
+            Err(TryRecvError::Disconnected) => {
+                log::warn!("clipboard image worker ended before sending a result");
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
     pub(in crate::app) fn record_copy_history(&mut self, entry: CopyHistoryEntry) {
         if !self.context.config.record_copy_history {
             return;
         }
+        let recorded_key = entry.key();
+        let selected_rich_refresh =
+            self.history_visible && matches!(&entry, CopyHistoryEntry::Text { rich: Some(_), .. });
         self.copy_history.record(entry);
         if self.history_visible {
             let previous = self.history_selected.clone();
             self.reconcile_history_selection();
-            if self.history_selected != previous {
+            let selected_changed = self.history_selected != previous;
+            let same_selected_rich =
+                selected_rich_refresh && self.history_selected.as_ref() == Some(&recorded_key);
+            if selected_changed || same_selected_rich {
                 self.reset_history_preview_view();
                 self.start_history_preview();
             }
@@ -1556,7 +1755,7 @@ impl App {
                     thumbnail: self.history_thumbnail_ready(fingerprint),
                     is_image: true,
                 },
-                CopyHistoryEntry::Text(text) => RowText {
+                CopyHistoryEntry::Text { text, .. } => RowText {
                     badge: "文",
                     title: "文字".to_owned(),
                     meta: history_text_meta(text),
@@ -1583,6 +1782,9 @@ impl App {
         let mut preview_title = String::new();
         let mut preview_meta = String::new();
         let mut preview_text = String::new();
+        let mut text_preview_rich = false;
+        let mut text_preview_bitmap: Option<&Bitmap> = None;
+        let mut text_preview_loading = false;
         let mut image_preview: Option<(bool, Option<&Bitmap>)> = None;
         let mut is_text_preview = false;
         if let Some(entry) = selected_entry {
@@ -1612,18 +1814,43 @@ impl App {
                     }
                     image_preview = Some((loading, bitmap));
                 }
-                CopyHistoryEntry::Text(text) => {
+                CopyHistoryEntry::Text { text, rich } => {
                     is_text_preview = true;
                     preview_title = "文字".to_owned();
                     preview_meta = history_text_meta(text);
                     preview_text = history_preview_text(text);
+                    if rich.is_some() {
+                        text_preview_rich = true;
+                        text_preview_loading = true;
+                        let key = HistoryKey::Text(text.as_ref().clone());
+                        if let Some(state) = self.history_preview.as_ref()
+                            && state.key == key
+                        {
+                            match &state.status {
+                                HistoryPreviewStatus::Loading => text_preview_loading = true,
+                                HistoryPreviewStatus::Ready(ready) => {
+                                    text_preview_loading = false;
+                                    text_preview_bitmap = Some(ready);
+                                }
+                                HistoryPreviewStatus::Failed => text_preview_loading = false,
+                            }
+                        }
+                    }
                 }
             }
         }
         let preview = if is_text_preview {
-            Some(HistoryPreviewContent::Text {
-                text: &preview_text,
-            })
+            if text_preview_rich {
+                Some(HistoryPreviewContent::RichText {
+                    text: &preview_text,
+                    bitmap: text_preview_bitmap,
+                    loading: text_preview_loading,
+                })
+            } else {
+                Some(HistoryPreviewContent::Text {
+                    text: &preview_text,
+                })
+            }
         } else {
             image_preview.map(|(loading, bitmap)| HistoryPreviewContent::Image { bitmap, loading })
         };

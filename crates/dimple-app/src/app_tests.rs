@@ -2307,7 +2307,7 @@ fn history_image(first: u64, bytes: usize) -> CopyHistoryEntry {
 }
 
 fn history_text(text: &str) -> CopyHistoryEntry {
-    CopyHistoryEntry::Text(Arc::new(text.to_owned()))
+    CopyHistoryEntry::text(text.to_owned(), None)
 }
 
 #[test]
@@ -2346,7 +2346,7 @@ fn copy_history_deduplicates_moves_to_front_and_keeps_types_apart() {
     history.record(history_text("hello"));
     assert_eq!(history.entries.len(), 3);
     assert_eq!(history.bytes, 30 + "hello".len() + 20);
-    assert!(matches!(history.entries[0], CopyHistoryEntry::Text(_)));
+    assert!(matches!(history.entries[0], CopyHistoryEntry::Text { .. }));
     // Text and image fingerprints never collide in the same namespace.
     assert!(
         history
@@ -2459,7 +2459,7 @@ fn copy_history_remove_updates_bytes_and_index_lookup() {
     assert_eq!(history.index_of(&text_key), Some(1));
     let bytes_before = history.bytes;
     let removed = history.remove(1).expect("removed entry");
-    assert!(matches!(removed, CopyHistoryEntry::Text(_)));
+    assert!(matches!(removed, CopyHistoryEntry::Text { .. }));
     assert_eq!(history.len(), 2);
     assert_eq!(history.bytes, bytes_before - "hello".len());
     assert_eq!(history.index_of(&text_key), None);
@@ -2974,10 +2974,10 @@ fn record_copy_history_switch_and_annotation_defaults_follow_config() {
         crate::config::ANNOTATION_COLOR_PRESETS[2]
     );
     assert_eq!(app.annotation_width_dip, 7);
-    app.record_copy_history(CopyHistoryEntry::Text(Arc::new("hello".to_owned())));
+    app.record_copy_history(CopyHistoryEntry::text("hello".to_owned(), None));
     assert_eq!(app.copy_history.len(), 0);
     app.context.config.record_copy_history = true;
-    app.record_copy_history(CopyHistoryEntry::Text(Arc::new("hello".to_owned())));
+    app.record_copy_history(CopyHistoryEntry::text("hello".to_owned(), None));
     assert_eq!(app.copy_history.len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }

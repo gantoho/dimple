@@ -32,11 +32,11 @@ use dimple_win::{
 
 use crate::StartupError;
 use crate::app::{
-    App, Effect, MSG_CAPTURE_READY, MSG_COPY_READY, MSG_HISTORY_BACKDROP_READY,
-    MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_THUMBNAIL_READY,
-    MSG_PIN_CLIPBOARD_READY, MSG_PIN_COPY_READY, MSG_PIN_SAVE_READY, MSG_PIN_ZOOM_READY,
-    MSG_SAVE_READY, MSG_UPDATE_READY, MSG_WINDOW_REFINED, Phase, VK_ESCAPE, VK_RETURN, VK_SPACE,
-    VK_TAB, scale_dip,
+    App, Effect, MSG_CAPTURE_READY, MSG_CLIPBOARD_HISTORY_READY, MSG_COPY_READY,
+    MSG_HISTORY_BACKDROP_READY, MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY,
+    MSG_HISTORY_THUMBNAIL_READY, MSG_PIN_CLIPBOARD_READY, MSG_PIN_COPY_READY, MSG_PIN_SAVE_READY,
+    MSG_PIN_ZOOM_READY, MSG_SAVE_READY, MSG_UPDATE_READY, MSG_WINDOW_REFINED, Phase, VK_ESCAPE,
+    VK_RETURN, VK_SPACE, VK_TAB, scale_dip,
 };
 use crate::cli::StartupCommand;
 
@@ -510,6 +510,10 @@ impl App {
             // corner when the work area or resolution changes (ADR-0026).
             WindowEventKind::DisplayChanged => {
                 self.reposition_main_bottom_right();
+                return;
+            }
+            WindowEventKind::ClipboardChanged => {
+                self.on_clipboard_changed();
                 return;
             }
             WindowEventKind::DpiChanged { .. } => {
@@ -1175,6 +1179,14 @@ impl App {
             self.on_text_input_moved(wparam as u32 as i32, lparam as i32);
             return;
         }
+        if message == MSG_CLIPBOARD_HISTORY_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored clipboard-history wake with an invalid token");
+                return;
+            }
+            self.on_clipboard_history_ready();
+            return;
+        }
         if message == MSG_PIN_CLIPBOARD_READY {
             if wparam != self.message_token {
                 log::warn!("ignored pin-clipboard wake with an invalid token");
@@ -1559,7 +1571,14 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 if state.exiting {
                     None
                 } else {
-                    state.main_handle.filter(|_| state.main_visible)
+                    // The copy history panel is topmost; own native dialogs by
+                    // it while visible so the dialog is never covered (ADR-0056).
+                    let history_owner = if state.history_visible {
+                        state.history_handle.filter(|handle| handle.is_valid())
+                    } else {
+                        None
+                    };
+                    history_owner.or_else(|| state.main_handle.filter(|_| state.main_visible))
                 }
             };
             {
