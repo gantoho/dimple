@@ -1654,6 +1654,7 @@ impl App {
             capture.document.can_redo(),
             capture.selected_annotation.is_some(),
             capture.style_panel,
+            &self.context.config.recent_picked_colors,
             selection_screen,
             slot.work_area,
             slot.dpi,

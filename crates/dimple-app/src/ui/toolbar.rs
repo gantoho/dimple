@@ -45,6 +45,8 @@ pub(in crate::app) const TOOLBAR_SWATCH_CELL_DIP: i32 = 26;
 
 pub(in crate::app) const TOOLBAR_SWATCH_GAP_DIP: i32 = 6;
 
+pub(in crate::app) const TOOLBAR_RECENT_ROW_GAP_DIP: i32 = 6;
+
 pub(in crate::app) const TOOLBAR_STYLE_PANEL_WIDTH_DIP: i32 = 300;
 
 pub(in crate::app) const TOOLBAR_STROKE_CELL_DIP: i32 = 64;
@@ -408,7 +410,16 @@ pub(in crate::app) fn toolbar_buttons(
     )
 }
 
+#[cfg(test)]
 pub(in crate::app) fn build_panel_layout(kind: StylePanelKind, dpi: u32) -> BuiltPanelLayout {
+    build_panel_layout_with_recent(kind, dpi, &[])
+}
+
+pub(in crate::app) fn build_panel_layout_with_recent(
+    kind: StylePanelKind,
+    dpi: u32,
+    recent_colors: &[u32],
+) -> BuiltPanelLayout {
     let padding = scale_dip(TOOLBAR_PANEL_PADDING_DIP, dpi).max(0);
     let top_padding = scale_dip(TOOLBAR_PANEL_TOP_PADDING_DIP, dpi).max(0);
     let title_height = scale_dip(TOOLBAR_PANEL_TITLE_HEIGHT_DIP, dpi).max(0);
@@ -428,7 +439,7 @@ pub(in crate::app) fn build_panel_layout(kind: StylePanelKind, dpi: u32) -> Buil
         StylePanelKind::Color => {
             let cell = scale_dip(TOOLBAR_SWATCH_CELL_DIP, dpi).max(1);
             let gap = scale_dip(TOOLBAR_SWATCH_GAP_DIP, dpi).max(0);
-            let items = ANNOTATION_PRESET_COLORS
+            let mut items: Vec<ToolbarPanelItemLayout> = ANNOTATION_PRESET_COLORS
                 .iter()
                 .enumerate()
                 .map(|(index, color)| {
@@ -446,8 +457,33 @@ pub(in crate::app) fn build_panel_layout(kind: StylePanelKind, dpi: u32) -> Buil
                     }
                 })
                 .collect();
+            let mut controls_bottom = items_top.saturating_add(cell);
+            let recent: Vec<u32> = recent_colors
+                .iter()
+                .copied()
+                .take(crate::config::RECENT_PICKED_COLORS_MAX)
+                .collect();
+            if !recent.is_empty() {
+                let recent_gap = scale_dip(TOOLBAR_RECENT_ROW_GAP_DIP, dpi).max(0);
+                let recent_top = controls_bottom.saturating_add(recent_gap);
+                for (index, color) in recent.into_iter().enumerate() {
+                    let x = padding
+                        .saturating_add((index as i32).saturating_mul(cell.saturating_add(gap)));
+                    items.push(ToolbarPanelItemLayout {
+                        command: ToolbarCommand::SelectColor(color),
+                        bounds: RectI::new(
+                            x,
+                            recent_top,
+                            x.saturating_add(cell),
+                            recent_top.saturating_add(cell),
+                        ),
+                        entry: ToolbarPanelEntryLayout::Swatch(color),
+                    });
+                }
+                controls_bottom = recent_top.saturating_add(cell);
+            }
             let picker_gap = scale_dip(TOOLBAR_COLOR_PICKER_GAP_DIP, dpi).max(0);
-            let area_top = items_top.saturating_add(cell).saturating_add(picker_gap);
+            let area_top = controls_bottom.saturating_add(picker_gap);
             let area_height = scale_dip(TOOLBAR_COLOR_AREA_HEIGHT_DIP, dpi).max(1);
             let area = RectI::new(
                 padding,
@@ -591,11 +627,13 @@ pub(in crate::app) fn argb_to_hsv(color: u32) -> (f32, f32, f32) {
     (hue, saturation, max)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn build_toolbar_layout(
     can_undo: bool,
     can_redo: bool,
     can_delete: bool,
     panel_kind: Option<StylePanelKind>,
+    recent_colors: &[u32],
     selection_screen: RectI,
     work_area: RectI,
     dpi: u32,
@@ -616,7 +654,7 @@ pub(in crate::app) fn build_toolbar_layout(
         };
     };
 
-    let built = build_panel_layout(kind, dpi);
+    let built = build_panel_layout_with_recent(kind, dpi, recent_colors);
     let BuiltPanelLayout {
         title,
         items: mut panel_items,

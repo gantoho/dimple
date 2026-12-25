@@ -13,14 +13,18 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, CoCreateInstance,
     CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTreeWalker,
-    UIA_CONTROLTYPE_ID, UIA_DataGridControlTypeId, UIA_DocumentControlTypeId,
+    AccessibleObjectFromWindow, CUIAutomation, IAccessible, IUIAutomation, IUIAutomation2,
+    IUIAutomationElement, IUIAutomationTreeWalker, UIA_CONTROLTYPE_ID, UIA_ComboBoxControlTypeId,
+    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DocumentControlTypeId,
     UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_ListControlTypeId, UIA_MenuBarControlTypeId,
-    UIA_PaneControlTypeId, UIA_StatusBarControlTypeId, UIA_TableControlTypeId,
+    UIA_PaneControlTypeId, UIA_StatusBarControlTypeId, UIA_TableControlTypeId, UIA_TextPatternId,
     UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, IsIconic, IsWindowVisible, OBJID_CARET,
+};
 use windows::core::Interface;
 
 use crate::error::{WinError, WinResultExt};
@@ -35,6 +39,26 @@ const CONNECTION_TIMEOUT_MS: u32 = 1_000;
 const TRANSACTION_TIMEOUT_MS: u32 = 2_000;
 const QUERY_ATTEMPTS: usize = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(200);
+/// Bounded timeouts for the compact-clipboard focused-input query so a hung
+/// provider cannot delay opening the panel for long (ADR-0061).
+const FOCUS_CONNECTION_TIMEOUT_MS: u32 = 300;
+const FOCUS_TRANSACTION_TIMEOUT_MS: u32 = 600;
+/// A text caret is at most a few pixels wide; anything wider than this
+/// height-to-width ratio is an element rectangle, not a caret (ADR-0061).
+const MAX_CARET_ASPECT: i32 = 4;
+
+/// Interpretation of a raw MSAA caret location (ADR-0061).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MsaaCaret {
+    /// A plausible text caret rectangle in screen physical pixels.
+    Caret(RectI),
+    /// MSAA answered with a position but no plausible caret (for example zero
+    /// width), meaning focus is on a non-text element; UIA must not substitute
+    /// a whole document rectangle in that case.
+    NotText,
+    /// MSAA had no usable information; fall back to UIA.
+    NoInfo,
+}
 
 /// Container and content-area control types selectable as finer regions.
 const ACCEPTED_CONTROL_TYPES: &[UIA_CONTROLTYPE_ID] = &[
@@ -131,7 +155,157 @@ fn pause_before_retry(budget: &Budget, cancelled: &impl Fn() -> bool) -> bool {
     !cancelled() && Instant::now() < budget.deadline
 }
 
+/// Returns the screen physical rectangle of the focused text caret or input
+/// element in `window`, queried on the fixed UIA worker (ADR-0030, ADR-0061).
+///
+/// The MSAA caret object (`OBJID_CARET`) is queried first: Chromium and
+/// Electron expose the real focused text caret there even when their
+/// accessibility tree is disabled, and it follows keyboard focus changes such
+/// as Tab. When MSAA has no information, UI Automation is used for native UWP/
+/// WinUI/Explorer inputs. Returns `None` when the window is no longer
+/// foreground, focus is not on a text input, or the query fails.
+pub fn focused_input_anchor(window: isize) -> Result<Option<RectI>, WinError> {
+    if window == 0 {
+        return Ok(None);
+    }
+    let hwnd = HWND(window as *mut core::ffi::c_void);
+    // SAFETY: read-only foreground/window queries on a live captured handle.
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return Ok(None);
+    }
+    let Some(window_bounds) = window_bounds(hwnd) else {
+        return Ok(None);
+    };
+
+    // SAFETY: `None` requests a fresh MTA COM apartment for this worker thread.
+    let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE) };
+    result.ok().context("CoInitializeEx")?;
+    let _guard = ComGuard;
+
+    let caret = msaa_caret_rect(hwnd, window_bounds);
+    // SAFETY: read-only foreground recheck; the panel has not been activated
+    // yet, so a changed foreground means the query result is stale.
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return Ok(None);
+    }
+    match caret {
+        MsaaCaret::Caret(rect) => return Ok(Some(rect)),
+        MsaaCaret::NotText => return Ok(None),
+        MsaaCaret::NoInfo => {}
+    }
+
+    let automation =
+        create_automation_with_timeouts(FOCUS_CONNECTION_TIMEOUT_MS, FOCUS_TRANSACTION_TIMEOUT_MS)?;
+    // SAFETY: `automation` is a live IUIAutomation instance on this thread.
+    let element = match unsafe { automation.GetFocusedElement() } {
+        Ok(element) => element,
+        Err(_) => return Ok(None),
+    };
+    // SAFETY: read-only property query on a live focused element.
+    let control_type = match unsafe { element.CurrentControlType() } {
+        Ok(control_type) => control_type,
+        Err(_) => return Ok(None),
+    };
+    if !is_text_input_control_type(control_type) {
+        return Ok(None);
+    }
+    if control_type == UIA_CustomControlTypeId {
+        // Accept custom controls only when they expose a text pattern.
+        // SAFETY: read-only pattern query on a live element.
+        if unsafe { element.GetCurrentPattern(UIA_TextPatternId) }.is_err() {
+            return Ok(None);
+        }
+    }
+    // SAFETY: read-only geometry query on a live focused element.
+    let rect = match unsafe { element.CurrentBoundingRectangle() } {
+        Ok(rect) => RectI::new(rect.left, rect.top, rect.right, rect.bottom),
+        Err(_) => return Ok(None),
+    };
+    // SAFETY: read-only foreground recheck; the panel has not been activated
+    // yet, so a changed foreground means the query result is stale.
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return Ok(None);
+    }
+    let Some(rect) = rect.intersect(&window_bounds) else {
+        return Ok(None);
+    };
+    if rect.width() <= 0 || rect.height() <= 0 {
+        return Ok(None);
+    }
+    Ok(Some(rect))
+}
+
+fn msaa_caret_rect(hwnd: HWND, window_bounds: RectI) -> MsaaCaret {
+    let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `hwnd` is a live foreground window; AccessibleObjectFromWindow
+    // requests its MSAA caret object and writes an owned interface pointer.
+    let result = unsafe {
+        AccessibleObjectFromWindow(hwnd, OBJID_CARET.0 as u32, &IAccessible::IID, &mut raw)
+    };
+    if result.is_err() || raw.is_null() {
+        return MsaaCaret::NoInfo;
+    }
+    // SAFETY: `raw` is a non-null IAccessible pointer returned by COM; taking
+    // ownership here releases the reference when `accessible` is dropped.
+    let accessible = unsafe { IAccessible::from_raw(raw) };
+    let child = VARIANT::from(0i32);
+    let (mut left, mut top, mut width, mut height) = (0i32, 0i32, 0i32, 0i32);
+    // SAFETY: live IAccessible interface, stack output pointers and a
+    // CHILDID_SELF variant for the caret object itself.
+    let result =
+        unsafe { accessible.accLocation(&mut left, &mut top, &mut width, &mut height, &child) };
+    if result.is_err() {
+        return MsaaCaret::NoInfo;
+    }
+    classify_msaa_caret(left, top, width, height, window_bounds)
+}
+
+/// Classifies a raw MSAA caret location so unit tests can cover the
+/// Chromium zero-width / whole-element cases without a live desktop
+/// (ADR-0061).
+fn classify_msaa_caret(
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    window_bounds: RectI,
+) -> MsaaCaret {
+    if left == 0 && top == 0 && width == 0 && height == 0 {
+        return MsaaCaret::NoInfo;
+    }
+    if width <= 0 || height <= 0 || width > height.saturating_mul(MAX_CARET_ASPECT) {
+        return MsaaCaret::NotText;
+    }
+    let rect = RectI::new(
+        left,
+        top,
+        left.saturating_add(width),
+        top.saturating_add(height),
+    );
+    let Some(rect) = rect.intersect(&window_bounds) else {
+        return MsaaCaret::NoInfo;
+    };
+    if rect.width() <= 0 || rect.height() <= 0 {
+        return MsaaCaret::NotText;
+    }
+    MsaaCaret::Caret(rect)
+}
+
+fn is_text_input_control_type(control_type: UIA_CONTROLTYPE_ID) -> bool {
+    control_type == UIA_EditControlTypeId
+        || control_type == UIA_DocumentControlTypeId
+        || control_type == UIA_ComboBoxControlTypeId
+        || control_type == UIA_CustomControlTypeId
+}
+
 fn create_automation() -> Result<IUIAutomation, WinError> {
+    create_automation_with_timeouts(CONNECTION_TIMEOUT_MS, TRANSACTION_TIMEOUT_MS)
+}
+
+fn create_automation_with_timeouts(
+    connection_timeout_ms: u32,
+    transaction_timeout_ms: u32,
+) -> Result<IUIAutomation, WinError> {
     // SAFETY: CUIAutomation is a registered in-process COM class; no interface
     // pointer is passed in and the returned interface is owned by this thread.
     let automation: IUIAutomation =
@@ -142,8 +316,8 @@ fn create_automation() -> Result<IUIAutomation, WinError> {
     if let Ok(automation2) = automation.cast::<IUIAutomation2>() {
         // SAFETY: best-effort timeout tuning on a live IUIAutomation2.
         unsafe {
-            let _ = automation2.SetConnectionTimeout(CONNECTION_TIMEOUT_MS);
-            let _ = automation2.SetTransactionTimeout(TRANSACTION_TIMEOUT_MS);
+            let _ = automation2.SetConnectionTimeout(connection_timeout_ms);
+            let _ = automation2.SetTransactionTimeout(transaction_timeout_ms);
         }
     }
     Ok(automation)
@@ -284,6 +458,49 @@ mod tests {
     use dimple_core::PointI;
 
     use super::*;
+
+    #[test]
+    fn msaa_caret_classification_tracks_text_focus_only() {
+        let window = RectI::new(0, 0, 1920, 1032);
+        // Chromium chat input caret: 1x15 at the caret position.
+        assert_eq!(
+            classify_msaa_caret(1390, 894, 1, 15, window),
+            MsaaCaret::Caret(RectI::new(1390, 894, 1391, 909))
+        );
+        // Chromium non-text focus keeps the old position but reports width 0.
+        assert_eq!(
+            classify_msaa_caret(235, 49, 0, 20, window),
+            MsaaCaret::NotText
+        );
+        // Whole-element/line rectangles are rejected, not treated as carets.
+        assert_eq!(
+            classify_msaa_caret(100, 100, 1663, 19, window),
+            MsaaCaret::NotText
+        );
+        assert_eq!(classify_msaa_caret(0, 0, 0, 0, window), MsaaCaret::NoInfo);
+        // A caret outside the frozen window is not usable.
+        assert_eq!(
+            classify_msaa_caret(3000, 3000, 1, 15, window),
+            MsaaCaret::NoInfo
+        );
+        // A caret partly outside is clipped to the window bounds.
+        assert_eq!(
+            classify_msaa_caret(1919, 894, 2, 15, window),
+            MsaaCaret::Caret(RectI::new(1919, 894, 1920, 909))
+        );
+    }
+
+    #[test]
+    fn focused_text_input_control_types_are_accepted() {
+        use windows::Win32::UI::Accessibility::UIA_TextControlTypeId;
+
+        assert!(is_text_input_control_type(UIA_EditControlTypeId));
+        assert!(is_text_input_control_type(UIA_DocumentControlTypeId));
+        assert!(is_text_input_control_type(UIA_ComboBoxControlTypeId));
+        assert!(is_text_input_control_type(UIA_CustomControlTypeId));
+        assert!(!is_text_input_control_type(UIA_TextControlTypeId));
+        assert!(!is_text_input_control_type(UIA_PaneControlTypeId));
+    }
 
     #[test]
     fn accepts_container_and_content_control_types_only() {

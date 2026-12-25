@@ -1133,7 +1133,7 @@ fn toolbar_layout_expands_style_panels_within_the_work_area() {
     let work = RectI::new(0, 0, 1000, 800);
     let selection = RectI::new(100, 100, 300, 200);
 
-    let without_panel = build_toolbar_layout(false, false, false, None, selection, work, 96);
+    let without_panel = build_toolbar_layout(false, false, false, None, &[], selection, work, 96);
     assert!(without_panel.panel.is_none());
     assert_eq!(without_panel.width, 662);
     assert_eq!(without_panel.height, 44);
@@ -1146,6 +1146,7 @@ fn toolbar_layout_expands_style_panels_within_the_work_area() {
         false,
         false,
         Some(StylePanelKind::Color),
+        &[],
         selection,
         work,
         96,
@@ -1171,6 +1172,7 @@ fn toolbar_layout_expands_style_panels_within_the_work_area() {
         false,
         false,
         Some(StylePanelKind::StrokeWidth),
+        &[],
         low_selection,
         work,
         96,
@@ -1184,6 +1186,45 @@ fn toolbar_layout_expands_style_panels_within_the_work_area() {
     assert_eq!(
         panel.slider.as_ref().expect("slider").track,
         RectI::new(252, 68, 514, 96)
+    );
+}
+
+#[test]
+fn toolbar_color_panel_shows_recent_picks_in_a_second_row() {
+    let work = RectI::new(0, 0, 1000, 800);
+    let selection = RectI::new(100, 100, 300, 200);
+    let recent = [0xFF123456, 0xFFABCDEF];
+    let layout = build_toolbar_layout(
+        false,
+        false,
+        false,
+        Some(StylePanelKind::Color),
+        &recent,
+        selection,
+        work,
+        96,
+    );
+    let panel = layout.panel.as_ref().expect("color panel");
+    assert_eq!(panel.items.len(), 7);
+    assert_eq!(panel.bounds, RectI::new(195, 50, 495, 296));
+    assert_eq!(panel.items[5].bounds, RectI::new(205, 110, 231, 136));
+    assert_eq!(panel.items[6].bounds, RectI::new(237, 110, 263, 136));
+    assert_eq!(
+        panel.items[5].command,
+        ToolbarCommand::SelectColor(0xFF123456)
+    );
+    assert_eq!(panel.bounds.height(), 246);
+    assert_eq!(layout.height, 296);
+    let picker = panel.color_picker.as_ref().expect("color picker");
+    assert_eq!(picker.area, RectI::new(205, 146, 485, 266));
+    assert_eq!(picker.hue, RectI::new(205, 274, 485, 288));
+    let item_point = PointI::new(
+        panel.items[5].bounds.left + 1,
+        panel.items[5].bounds.top + 1,
+    );
+    assert_eq!(
+        hit_test_toolbar_controls(&layout.buttons, layout.panel.as_ref(), item_point),
+        Some(ToolbarHit::Panel(5))
     );
 }
 
@@ -1221,6 +1262,7 @@ fn toolbar_hit_testing_respects_enablement_and_panel_bounds() {
         false,
         false,
         Some(StylePanelKind::Color),
+        &[],
         selection,
         work,
         96,
@@ -1281,6 +1323,7 @@ fn toolbar_hit_testing_respects_enablement_and_panel_bounds() {
         false,
         false,
         Some(StylePanelKind::StrokeWidth),
+        &[],
         selection,
         work,
         96,

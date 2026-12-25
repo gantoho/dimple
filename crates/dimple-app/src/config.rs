@@ -42,6 +42,9 @@ pub const PIN_OPACITY_MAX: i32 = 100;
 pub const PIN_OPACITY_STEP: i32 = 10;
 /// Default opacity for newly created pins (ADR-0053).
 pub const DEFAULT_PIN_OPACITY: i32 = 100;
+/// Maximum number of recent loupe-picked colors retained in the color panel
+/// (ADR-0062).
+pub const RECENT_PICKED_COLORS_MAX: usize = 5;
 
 /// Normalizes a configured annotation color to one of the presets.
 pub fn normalize_annotation_color(value: u32) -> u32 {
@@ -55,6 +58,23 @@ pub fn normalize_annotation_color(value: u32) -> u32 {
 /// Normalizes a configured annotation width into the supported range.
 pub fn normalize_annotation_width(value: i32) -> i32 {
     value.clamp(ANNOTATION_WIDTH_MIN_DIP, ANNOTATION_WIDTH_MAX_DIP)
+}
+
+/// Normalizes recent loupe-picked colors: opaque RGB, deduplicated, skipping
+/// the built-in presets and capped to the newest `RECENT_PICKED_COLORS_MAX`.
+pub fn normalize_recent_picked_colors(colors: Vec<u32>) -> Vec<u32> {
+    let mut normalized = Vec::new();
+    for value in colors {
+        let color = 0xFF00_0000 | (value & 0x00FF_FFFF);
+        if ANNOTATION_COLOR_PRESETS.contains(&color) || normalized.contains(&color) {
+            continue;
+        }
+        normalized.push(color);
+        if normalized.len() == RECENT_PICKED_COLORS_MAX {
+            break;
+        }
+    }
+    normalized
 }
 
 /// Normalizes a configured pin opacity into the supported range and snaps it
@@ -123,6 +143,9 @@ pub struct AppConfig {
     /// When true, the history hotkey opens a compact Windows-style clipboard
     /// panel instead of the full-screen history overlay (ADR-0057).
     pub clipboard_only_mode: bool,
+    /// Recently picked loupe colors shown under the preset swatches; opaque
+    /// RGB, newest first, excluding presets (ADR-0062).
+    pub recent_picked_colors: Vec<u32>,
 }
 
 impl Default for AppConfig {
@@ -143,6 +166,7 @@ impl Default for AppConfig {
             pin_opacity: DEFAULT_PIN_OPACITY,
             record_copy_history: true,
             clipboard_only_mode: false,
+            recent_picked_colors: Vec::new(),
         }
     }
 }
@@ -243,6 +267,8 @@ impl AppConfig {
                 config.annotation_color = normalize_annotation_color(config.annotation_color);
                 config.annotation_width = normalize_annotation_width(config.annotation_width);
                 config.pin_opacity = normalize_pin_opacity(config.pin_opacity);
+                config.recent_picked_colors =
+                    normalize_recent_picked_colors(config.recent_picked_colors);
                 Ok(LoadedConfig {
                     config,
                     source: ConfigSource::Loaded,
@@ -541,6 +567,7 @@ mod tests {
         assert_eq!(config.pin_opacity, DEFAULT_PIN_OPACITY);
         assert!(config.record_copy_history);
         assert!(!config.clipboard_only_mode);
+        assert!(config.recent_picked_colors.is_empty());
 
         assert_eq!(normalize_annotation_color(0xFFFFCC00), 0xFFFFCC00);
         assert_eq!(
@@ -611,6 +638,54 @@ mod tests {
         let loaded = AppConfig::load(&path).expect("reload config");
         assert_eq!(loaded.config, config);
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recent_picked_colors_are_bounded_opaque_and_skip_presets() {
+        assert_eq!(
+            normalize_recent_picked_colors(vec![
+                ANNOTATION_COLOR_PRESETS[0],
+                0x00123456,
+                0xFF123456,
+                0x80ABCDEF,
+                0xFF000001,
+                0xFF000002,
+                0xFF000003,
+                0xFF000004,
+                0xFF000005,
+            ]),
+            vec![0xFF123456, 0xFFABCDEF, 0xFF000001, 0xFF000002, 0xFF000003,]
+        );
+        assert!(normalize_recent_picked_colors(Vec::new()).is_empty());
+
+        let dir = test_dir("recent-picked-colors");
+        let path = dir.join("settings.json");
+        fs::write(&path, br#"{ "schema_version": 1 }"#).expect("write legacy config");
+        let loaded = AppConfig::load(&path).expect("load legacy config");
+        assert!(loaded.config.recent_picked_colors.is_empty());
+
+        fs::write(
+            &path,
+            br#"{
+                "schema_version": 1,
+                "recent_picked_colors": [4279383126, 4278190080, 4279383126, 255]
+            }"#,
+        )
+        .expect("write recent colors");
+        let loaded = AppConfig::load(&path).expect("load recent colors");
+        assert_eq!(
+            loaded.config.recent_picked_colors,
+            vec![0xFF123456, 0xFF000000, 0xFF0000FF]
+        );
+
+        let config = AppConfig {
+            recent_picked_colors: vec![0xFF123456, 0xFF654321],
+            ..AppConfig::default()
+        };
+        config.save(&path).expect("save recent colors");
+        let loaded = AppConfig::load(&path).expect("reload recent colors");
+        assert_eq!(loaded.config, config);
         let _ = fs::remove_dir_all(dir);
     }
 

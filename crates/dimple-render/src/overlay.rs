@@ -200,13 +200,15 @@ pub enum LoupeColorFormat {
     #[default]
     Rgb,
     Hex,
+    Hsl,
 }
 
 impl LoupeColorFormat {
     pub const fn toggled(self) -> Self {
         match self {
             Self::Rgb => Self::Hex,
-            Self::Hex => Self::Rgb,
+            Self::Hex => Self::Hsl,
+            Self::Hsl => Self::Rgb,
         }
     }
 
@@ -214,8 +216,43 @@ impl LoupeColorFormat {
         match self {
             Self::Rgb => format!("{}, {}, {}", rgb[0], rgb[1], rgb[2]),
             Self::Hex => format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+            Self::Hsl => {
+                let (hue, saturation, lightness) = rgb_to_hsl(rgb);
+                format!("hsl({hue}, {saturation}%, {lightness}%)")
+            }
         }
     }
+}
+
+fn rgb_to_hsl(rgb: [u8; 3]) -> (u16, u8, u8) {
+    let r = f64::from(rgb[0]) / 255.0;
+    let g = f64::from(rgb[1]) / 255.0;
+    let b = f64::from(rgb[2]) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let lightness = (max + min) / 2.0;
+    let delta = max - min;
+    if delta <= f64::EPSILON {
+        return (0, 0, (lightness * 100.0).round().clamp(0.0, 100.0) as u8);
+    }
+    let saturation = if lightness > 0.5 {
+        delta / (2.0 - max - min)
+    } else {
+        delta / (max + min)
+    };
+    let hue = if max == r {
+        ((g - b) / delta) % 6.0
+    } else if max == g {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    } * 60.0;
+    let hue = hue.rem_euclid(360.0).round() as u16 % 360;
+    (
+        hue,
+        (saturation * 100.0).round().clamp(0.0, 100.0) as u8,
+        (lightness * 100.0).round().clamp(0.0, 100.0) as u8,
+    )
 }
 
 /// The pixel the pointer assist is locked onto. It is the selection endpoint
@@ -1949,7 +1986,30 @@ mod tests {
         let rgb = [234, 198, 72];
         assert_eq!(LoupeColorFormat::Rgb.format(rgb), "234, 198, 72");
         assert_eq!(LoupeColorFormat::Hex.format(rgb), "#EAC648");
+        assert_eq!(LoupeColorFormat::Hsl.format(rgb), "hsl(47, 79%, 60%)");
         assert_eq!(LoupeColorFormat::Rgb.toggled(), LoupeColorFormat::Hex);
-        assert_eq!(LoupeColorFormat::Hex.toggled(), LoupeColorFormat::Rgb);
+        assert_eq!(LoupeColorFormat::Hex.toggled(), LoupeColorFormat::Hsl);
+        assert_eq!(LoupeColorFormat::Hsl.toggled(), LoupeColorFormat::Rgb);
+        assert_eq!(
+            LoupeColorFormat::Hsl.format([255, 0, 0]),
+            "hsl(0, 100%, 50%)"
+        );
+        assert_eq!(
+            LoupeColorFormat::Hsl.format([0, 255, 0]),
+            "hsl(120, 100%, 50%)"
+        );
+        assert_eq!(
+            LoupeColorFormat::Hsl.format([0, 0, 255]),
+            "hsl(240, 100%, 50%)"
+        );
+        assert_eq!(
+            LoupeColorFormat::Hsl.format([128, 128, 128]),
+            "hsl(0, 0%, 50%)"
+        );
+        assert_eq!(LoupeColorFormat::Hsl.format([0, 0, 0]), "hsl(0, 0%, 0%)");
+        assert_eq!(
+            LoupeColorFormat::Hsl.format([255, 255, 255]),
+            "hsl(0, 0%, 100%)"
+        );
     }
 }

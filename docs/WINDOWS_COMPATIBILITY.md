@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 状态 | v1 兼容性基线 |
-| 更新日期 | 2026-12-24 |
+| 更新日期 | 2026-12-25 |
 | 支持平台 | Windows 10 1809（build 17763）及以上 x64；Windows 11 x64 |
 | 构建目标 | `x86_64-pc-windows-msvc` |
 | 上游文档 | [架构设计](ARCHITECTURE.md) 第 8 节 |
@@ -69,6 +69,7 @@ API 最低版本以 Microsoft 官方文档和实机验证为准。若本文与�
 | 剪贴板图片格式 | `CF_DIBV5`、`CF_DIB`、`RegisterClipboardFormatW("PNG")` | DIBV5 和注册格式机制早于基线 | 发布时同时提供 DIBV5 与 PNG、一次性写入且不覆盖已变化内容；贴图读取按注册 PNG、CF_DIBV5、CF_DIB 顺序，DIB 解码支持 24/32 位 BI_RGB、BI_BITFIELDS、V4/V5 alpha |
 | 托盘图标 | `Shell_NotifyIconW`、`NOTIFYICON_VERSION_4`、`TaskbarCreated` | 通知区域版本 4 自 Windows Vista；基线内 | 使用版本 4；处理 Explorer 重启；v1 使用托盘通知而非 WinRT Toast |
 | 全局热键 | `RegisterHotKey`、`MOD_NOREPEAT` | `MOD_NOREPEAT` 为 Windows 7+；基线内 | 不用低级键盘钩子；冲突时保留旧值并提示 |
+| 前台输入锚点与紧凑剪贴板自动粘贴 | `GetForegroundWindow`、`GetWindowThreadProcessId`、`GetGUIThreadInfo`、`ClientToScreen`、`GetWindowRect`、`GetClientRect`、`GetClassNameW`、`GetCursorPos`、`SetForegroundWindow`、`SendInput`；MSAA `AccessibleObjectFromWindow`/`IAccessible::accLocation`/`OBJID_CARET` 与 UIA `GetFocusedElement`/`CurrentControlType`/`CurrentBoundingRectangle`/`GetCurrentPattern`（均仅在固定工作池，MTA COM） | 均早于基线；UIA Core 自 Windows 7+ | 先用目标线程的 `GetGUIThreadInfo` 光标矩形经 `ClientToScreen` 换算屏幕物理坐标，无光标时取聚焦输入控件/子控件矩形；Win32 无明确输入控件时在固定工作池（短连接/事务超时）先用 MSAA `OBJID_CARET` 读取文本光标屏幕矩形（Chromium/Electron 关闭辅助功能树时仍可用，跟随 Tab 等焦点变化；宽度 0 表示非文本焦点且不再用 UIA 整块矩形兜底），无信息再用 UIA 查询聚焦文本输入元素矩形并裁剪到目标窗口，查询期间不阻塞 UI；仍无信息才取鼠标位置，均失败回退主显示器右下角；不安装鼠标/键盘钩子；目标过滤与 `Ctrl+V` 注入失败回退为仅复制（ADR-0058、ADR-0061） |
 | 分层贴图/工具栏/历史浮层窗口 | `WS_EX_LAYERED`、`WS_EX_TOOLWINDOW`、`UpdateLayeredWindow`/`UpdateLayeredWindowIndirect` | 早于基线 | 静态使用；预乘 alpha；贴图阴影帧与复制历史浮层（含模糊桌面背景与列表缩略图，ADR-0035、ADR-0036）均由 CPU 合成并提交预乘 BGRA，不依赖 DirectComposition、DWM Acrylic/Mica 或 Windows 11 圆角属性；背景模糊失败时回退纯黑半透明遮罩 |
 | 现代文件对话框 | `IFileSaveDialog` / `IFileOpenDialog` | Windows Vista+；基线内 | 使用系统保存对话框；取消即不改状态 |
 | 用户目录 | `SHGetKnownFolderPath` | Windows Vista+；基线内 | 获取 LocalAppData/Pictures 等，不手拼或展开环境变量 |

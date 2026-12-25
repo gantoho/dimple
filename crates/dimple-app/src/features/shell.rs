@@ -34,10 +34,10 @@ use dimple_win::{
 use crate::StartupError;
 use crate::app::{
     App, Effect, MSG_CAPTURE_READY, MSG_CLIPBOARD_HISTORY_READY, MSG_COPY_READY,
-    MSG_HISTORY_BACKDROP_READY, MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY,
-    MSG_HISTORY_THUMBNAIL_READY, MSG_PIN_CLIPBOARD_READY, MSG_PIN_COPY_READY, MSG_PIN_SAVE_READY,
-    MSG_PIN_ZOOM_READY, MSG_SAVE_READY, MSG_UPDATE_READY, MSG_WINDOW_REFINED, Phase, ScrollbarDrag,
-    VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB, scale_dip,
+    MSG_HISTORY_ANCHOR_READY, MSG_HISTORY_BACKDROP_READY, MSG_HISTORY_COPY_READY,
+    MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_THUMBNAIL_READY, MSG_PIN_CLIPBOARD_READY,
+    MSG_PIN_COPY_READY, MSG_PIN_SAVE_READY, MSG_PIN_ZOOM_READY, MSG_SAVE_READY, MSG_UPDATE_READY,
+    MSG_WINDOW_REFINED, Phase, ScrollbarDrag, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB, scale_dip,
 };
 use crate::cli::StartupCommand;
 
@@ -1227,6 +1227,14 @@ impl App {
                 return;
             }
             self.on_history_backdrop_ready();
+            return;
+        }
+        if message == MSG_HISTORY_ANCHOR_READY {
+            if wparam != self.message_token {
+                log::warn!("ignored history anchor wake with an invalid token");
+                return;
+            }
+            self.on_history_anchor_ready();
             return;
         }
         if message == MSG_HISTORY_COPY_READY {

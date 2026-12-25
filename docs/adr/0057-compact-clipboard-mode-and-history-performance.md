@@ -1,6 +1,6 @@
 # ADR-0057：纯剪贴板模式（紧凑剪贴板面板）与历史面板性能优化
 
-- **状态**：已接受
+- **状态**：已接受（固定底部右侧锚定由 [ADR-0061](0061-compact-clipboard-anchor-near-input.md) 修订为跟随输入锚点弹出，保留鼠标/无锚点时的右下角回退）
 - **日期**：2026-12-25
 - **决策者**：用户请求
 - **关联文档**：[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[ADR-0035](0035-copy-history-overlay.md)、[ADR-0049](0049-history-thumbnail-list-preview-zoom-and-copy-menu.md)、[ADR-0053](0053-more-settings-scroll-and-hotkey-extensions.md)、[ADR-0056](0056-clipboard-history-and-rich-text.md)

@@ -12,9 +12,9 @@ use dimple_win::app_ui::{
     CompactClipboardSurface, HISTORY_PREVIEW_ZOOM_STEP, HISTORY_THUMBNAIL_AREA_HEIGHT_DIP,
     HistoryAction, HistoryPanelRow, HistoryPanelSurface, HistoryPreviewContent,
     clamp_history_preview_pan, clamp_history_preview_zoom, compact_clipboard_bounds_for,
-    compact_clipboard_layout, history_panel_layout, history_preview_fit_rect,
-    history_preview_viewport, history_scrollbar_geometry, render_compact_clipboard,
-    render_history_panel,
+    compact_clipboard_bounds_near, compact_clipboard_layout, history_panel_layout,
+    history_preview_fit_rect, history_preview_viewport, history_scrollbar_geometry,
+    render_compact_clipboard, render_history_panel,
 };
 use dimple_win::capture_gdi::capture_monitor;
 use dimple_win::clipboard::{self, ClipboardContent, ClipboardImageData, PublishError};
@@ -23,14 +23,16 @@ use dimple_win::layered::update_layered_window;
 use dimple_win::monitor::enumerate_monitors;
 use dimple_win::os::{ComApartment, cursor_position, settle_desktop_composition};
 use dimple_win::window::{
-    KeyModifiers, Window, WindowEvent, WindowEventKind, foreground_paste_target,
-    send_paste_shortcut,
+    KeyModifiers, Window, WindowEvent, WindowEventKind, foreground_input_anchor,
+    foreground_paste_target, send_paste_shortcut,
 };
+use dimple_win::window_elements::focused_input_anchor;
 
 use crate::app::{
-    App, Effect, MSG_CLIPBOARD_HISTORY_READY, MSG_HISTORY_BACKDROP_READY, MSG_HISTORY_COPY_READY,
-    MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_THUMBNAIL_READY, Phase, ScrollbarDrag, VK_C, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_UP, scale_dip,
+    App, Effect, MSG_CLIPBOARD_HISTORY_READY, MSG_HISTORY_ANCHOR_READY, MSG_HISTORY_BACKDROP_READY,
+    MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_THUMBNAIL_READY, Phase,
+    ScrollbarDrag, VK_C, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_UP,
+    scale_dip,
 };
 use crate::jobs;
 use crate::jobs::JobHandle;
@@ -130,6 +132,14 @@ pub(in crate::app) struct HistoryBackdrop {
 pub(in crate::app) struct PendingHistoryBackdrop {
     pub(in crate::app) receiver: Receiver<Result<HistoryBackdrop, String>>,
     pub(in crate::app) job: JobHandle,
+}
+
+/// In-flight UIA query used to locate the focused input field before opening
+/// the compact clipboard (ADR-0061).
+pub(in crate::app) struct PendingHistoryAnchor {
+    pub(in crate::app) receiver: Receiver<Option<RectI>>,
+    pub(in crate::app) job: JobHandle,
+    pub(in crate::app) fallback: Option<RectI>,
 }
 
 pub(in crate::app) enum HistoryThumbnailStatus {
@@ -368,9 +378,44 @@ impl App {
         if !handle.is_valid() {
             return;
         }
+        if !self.history_visible && self.pending_history_anchor.is_some() {
+            return;
+        }
         self.cancel_recording_if_active();
         let compact = self.context.config.clipboard_only_mode;
         self.history_compact = compact;
+        if !self.history_visible {
+            if compact {
+                self.history_paste_target = foreground_paste_target();
+                let win32_anchor = self.history_paste_target.and_then(foreground_input_anchor);
+                let needs_uia = self.history_paste_target.is_some()
+                    && win32_anchor.is_none_or(|anchor| !anchor.from_input);
+                if needs_uia {
+                    self.history_input_anchor = None;
+                    self.start_history_anchor_query(win32_anchor.map(|anchor| anchor.rect));
+                    return;
+                }
+                self.history_input_anchor = win32_anchor
+                    .map(|anchor| anchor.rect)
+                    .or_else(cursor_anchor);
+            } else {
+                self.history_paste_target = None;
+                self.history_input_anchor = None;
+            }
+        }
+        self.present_history_panel();
+    }
+
+    /// Shows the history panel using the already resolved compact anchor (or
+    /// starts the full-screen backdrop preparation).
+    fn present_history_panel(&mut self) {
+        let Some(handle) = self.history_handle else {
+            return;
+        };
+        if !handle.is_valid() {
+            return;
+        }
+        let compact = self.history_compact;
         let bounds = self.history_bounds();
         if self.history_visible {
             self.history_backdrop_pressed = false;
@@ -393,7 +438,6 @@ impl App {
             return;
         }
         if compact {
-            self.history_paste_target = foreground_paste_target();
             self.cancel_history_backdrop();
             if self.main_visible {
                 self.hide_main();
@@ -411,7 +455,6 @@ impl App {
         if self.pending_history_backdrop.is_some() {
             return;
         }
-        self.history_paste_target = None;
         if self.main_visible {
             self.hide_main();
         }
@@ -425,6 +468,77 @@ impl App {
         self.start_history_backdrop(bounds);
     }
 
+    fn start_history_anchor_query(&mut self, fallback: Option<RectI>) {
+        let Some(target) = self.history_paste_target else {
+            self.history_input_anchor = fallback.or_else(cursor_anchor);
+            self.present_history_panel();
+            return;
+        };
+        let Some(main_handle) = self.main_handle else {
+            self.history_input_anchor = fallback.or_else(cursor_anchor);
+            self.present_history_panel();
+            return;
+        };
+        let message_token = self.message_token;
+        let (sender, receiver) = mpsc::channel();
+        let raw = target.raw_handle();
+        let job = jobs::spawn_uia(move |token| {
+            let result = if token.is_cancelled() {
+                None
+            } else {
+                match focused_input_anchor(raw) {
+                    Ok(anchor) => anchor,
+                    Err(error) => {
+                        log::warn!("focused input anchor query failed: {error}");
+                        None
+                    }
+                }
+            };
+            if sender.send(result).is_ok()
+                && let Err(error) =
+                    main_handle.post_app_message(MSG_HISTORY_ANCHOR_READY, message_token, 0)
+            {
+                log::warn!("failed to wake UI after focused input anchor query: {error}");
+            }
+        });
+        self.pending_history_anchor = Some(PendingHistoryAnchor {
+            receiver,
+            job,
+            fallback,
+        });
+    }
+
+    pub(in crate::app) fn on_history_anchor_ready(&mut self) {
+        let Some(pending) = self.pending_history_anchor.as_ref() else {
+            return;
+        };
+        let result = match pending.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        let pending = self
+            .pending_history_anchor
+            .take()
+            .expect("pending anchor checked above");
+        if self.exiting || self.phase != Phase::Idle {
+            self.history_paste_target = None;
+            self.history_input_anchor = None;
+            return;
+        }
+        if self.history_visible {
+            return;
+        }
+        self.history_input_anchor = result.or(pending.fallback).or_else(cursor_anchor);
+        self.present_history_panel();
+    }
+
+    pub(in crate::app) fn cancel_history_anchor_query(&mut self) {
+        if let Some(pending) = self.pending_history_anchor.take() {
+            pending.job.cancel();
+        }
+    }
+
     pub(in crate::app) fn history_bounds(&self) -> RectI {
         if self.history_compact {
             let handle_dpi = self
@@ -432,14 +546,38 @@ impl App {
                 .map(|handle| handle.dpi())
                 .unwrap_or(96)
                 .max(96);
+            let anchor = self.history_input_anchor;
             let (work_area, dpi) = match enumerate_monitors() {
-                Ok(monitors) => match monitors.into_iter().find(|monitor| monitor.is_primary) {
-                    Some(primary) => (primary.work_area, primary.dpi.max(96)),
-                    None => (history_panel_bounds(), handle_dpi),
-                },
+                Ok(monitors) => {
+                    let chosen = anchor
+                        .and_then(|anchor| {
+                            let center = PointI::new(
+                                anchor.left.saturating_add(anchor.width() / 2),
+                                anchor.top.saturating_add(anchor.height() / 2),
+                            );
+                            monitors
+                                .iter()
+                                .find(|monitor| monitor.bounds.contains_point(center))
+                                .or_else(|| {
+                                    monitors
+                                        .iter()
+                                        .find(|monitor| monitor.bounds.intersect(&anchor).is_some())
+                                })
+                        })
+                        .or_else(|| monitors.iter().find(|monitor| monitor.is_primary));
+                    match chosen {
+                        Some(monitor) => (monitor.work_area, monitor.dpi.max(96)),
+                        None => (history_panel_bounds(), handle_dpi),
+                    }
+                }
                 Err(_) => (history_panel_bounds(), handle_dpi),
             };
-            return compact_clipboard_bounds_for(work_area, dpi, self.copy_history.len());
+            return match anchor {
+                Some(anchor) => {
+                    compact_clipboard_bounds_near(work_area, dpi, self.copy_history.len(), anchor)
+                }
+                None => compact_clipboard_bounds_for(work_area, dpi, self.copy_history.len()),
+            };
         }
         history_panel_bounds()
     }
@@ -581,10 +719,12 @@ impl App {
         if let Some(handle) = self.history_handle {
             handle.hide();
         }
+        self.cancel_history_anchor_query();
         self.history_visible = false;
         self.history_compact = false;
         self.history_close_after_copy = false;
         self.history_paste_target = None;
+        self.history_input_anchor = None;
         self.history_scroll_drag = None;
         self.history_hovered = None;
         self.history_pressed = None;
@@ -2255,6 +2395,17 @@ impl App {
         self._history_window = None;
         self.history_handle = None;
     }
+}
+
+fn cursor_anchor() -> Option<RectI> {
+    cursor_position().ok().map(|point| {
+        RectI::new(
+            point.x,
+            point.y,
+            point.x.saturating_add(1),
+            point.y.saturating_add(1),
+        )
+    })
 }
 
 pub(in crate::app) fn history_panel_bounds() -> RectI {

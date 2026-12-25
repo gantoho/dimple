@@ -68,11 +68,15 @@ pub const FIXED_SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             },
             ShortcutItem {
                 action: "放大镜切换颜色格式",
-                keys: "松开 Shift",
+                keys: "松开 Shift（RGB/HEX/HSL）",
             },
             ShortcutItem {
                 action: "复制放大镜颜色值",
                 keys: "C",
+            },
+            ShortcutItem {
+                action: "放大镜颜色设为标注色",
+                keys: "I",
             },
             ShortcutItem {
                 action: "放大镜倍率",

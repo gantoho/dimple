@@ -21,6 +21,8 @@ const HISTORY_OVERLAY_SUPERSAMPLE_MAX_PIXELS: u64 = 1_200_000;
 /// Compact Windows-style clipboard panel geometry (ADR-0057).
 pub const COMPACT_CLIPBOARD_WIDTH_DIP: i32 = 360;
 pub const COMPACT_CLIPBOARD_MARGIN_DIP: i32 = 12;
+/// Gap between the focused input anchor and the compact clipboard panel.
+pub const COMPACT_CLIPBOARD_ANCHOR_GAP_DIP: i32 = 8;
 const COMPACT_CLIPBOARD_PADDING_DIP: i32 = 10;
 const COMPACT_CLIPBOARD_HEADER_HEIGHT_DIP: i32 = 32;
 const COMPACT_CLIPBOARD_HEADER_GAP_DIP: i32 = 8;
@@ -393,6 +395,56 @@ pub fn compact_clipboard_bounds_for(work_area: RectI, dpi: u32, entry_count: usi
     let right = work_area.right - margin;
     let bottom = work_area.bottom - margin;
     RectI::new(right - width, bottom - height, right, bottom)
+}
+
+/// Bounds of the compact clipboard placed next to a focused input anchor
+/// (ADR-0061). The panel prefers below the anchor, falls back above it, and
+/// stays within `work_area` margins so the taskbar is never covered.
+pub fn compact_clipboard_bounds_near(
+    work_area: RectI,
+    dpi: u32,
+    entry_count: usize,
+    anchor: RectI,
+) -> RectI {
+    let dpi = dpi.max(96);
+    let margin = dip_px(COMPACT_CLIPBOARD_MARGIN_DIP, dpi);
+    let gap = dip_px(COMPACT_CLIPBOARD_ANCHOR_GAP_DIP, dpi);
+    let min_left = work_area.left.saturating_add(margin);
+    let max_right = work_area.right.saturating_sub(margin);
+    let min_top = work_area.top.saturating_add(margin);
+    let max_bottom = work_area.bottom.saturating_sub(margin);
+    let available_width = max_right.saturating_sub(min_left).max(1);
+    let available_height = max_bottom.saturating_sub(min_top).max(1);
+    let width = dip_px(COMPACT_CLIPBOARD_WIDTH_DIP, dpi)
+        .min(available_width)
+        .max(1);
+    let height = dip_px(compact_clipboard_height_dip(entry_count), dpi)
+        .min(available_height)
+        .max(1);
+    let max_left = max_right.saturating_sub(width).max(min_left);
+    let left = anchor.left.clamp(min_left, max_left);
+    let max_top = max_bottom.saturating_sub(height).max(min_top);
+    let below = anchor.bottom.saturating_add(gap);
+    let above = anchor.top.saturating_sub(gap).saturating_sub(height);
+    let top = if below <= max_top {
+        below.max(min_top)
+    } else if above >= min_top {
+        above
+    } else {
+        let below_space = max_bottom.saturating_sub(below);
+        let above_space = anchor.top.saturating_sub(gap).saturating_sub(min_top);
+        if below_space >= above_space {
+            below.clamp(min_top, max_top)
+        } else {
+            above.clamp(min_top, max_top)
+        }
+    };
+    RectI::new(
+        left,
+        top,
+        left.saturating_add(width),
+        top.saturating_add(height),
+    )
 }
 
 /// Layout of the compact clipboard panel. It reuses the full-history layout
@@ -2403,6 +2455,50 @@ mod tests {
         };
         let empty_frame = render_compact_clipboard(&empty).expect("render empty compact clipboard");
         assert_eq!(empty_frame.height() as i32, compact_clipboard_height_dip(0));
+    }
+
+    #[test]
+    fn compact_clipboard_bounds_follow_input_anchor_and_clamp_to_work_area() {
+        let work_area = RectI::new(0, 0, 1920, 1040);
+        let panel_height = compact_clipboard_height_dip(4);
+        let width = COMPACT_CLIPBOARD_WIDTH_DIP;
+        let gap = COMPACT_CLIPBOARD_ANCHOR_GAP_DIP;
+        let margin = COMPACT_CLIPBOARD_MARGIN_DIP;
+
+        // Caret in the middle: panel opens below it with aligned left edge.
+        let anchor = RectI::new(400, 300, 402, 320);
+        let bounds = compact_clipboard_bounds_near(work_area, 96, 4, anchor);
+        assert_eq!(bounds.left, 400);
+        assert_eq!(bounds.top, 320 + gap);
+        assert_eq!(bounds.width(), width);
+        assert_eq!(bounds.height(), panel_height);
+
+        // Near the bottom: flips above the caret, clamped to the work area.
+        let anchor = RectI::new(600, 950, 602, 970);
+        let bounds = compact_clipboard_bounds_near(work_area, 96, 4, anchor);
+        assert_eq!(bounds.left, 600);
+        assert_eq!(bounds.top, 950 - gap - panel_height);
+        assert!(bounds.bottom < 970);
+
+        // Near the right edge: left edge shifts left to keep the panel on screen.
+        let anchor = RectI::new(1850, 300, 1852, 320);
+        let bounds = compact_clipboard_bounds_near(work_area, 96, 4, anchor);
+        assert_eq!(bounds.right, 1920 - margin);
+
+        // Negative-origin work area (secondary monitor to the left).
+        let work_area = RectI::new(-1920, 0, 0, 1040);
+        let anchor = RectI::new(-1500, 200, -1498, 220);
+        let bounds = compact_clipboard_bounds_near(work_area, 96, 4, anchor);
+        assert_eq!(bounds.left, -1500);
+        assert_eq!(bounds.top, 220 + gap);
+        assert!(bounds.left >= -1920 + margin);
+
+        // High DPI scales the gap, margin and panel size together.
+        let work_area = RectI::new(0, 0, 2560, 1440);
+        let anchor = RectI::new(100, 100, 102, 130);
+        let bounds = compact_clipboard_bounds_near(work_area, 144, 4, anchor);
+        assert_eq!(bounds.width(), (width as f32 * 1.5).round() as i32);
+        assert_eq!(bounds.top, 130 + (gap as f32 * 1.5).round() as i32);
     }
 
     #[test]

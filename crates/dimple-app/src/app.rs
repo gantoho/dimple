@@ -32,8 +32,8 @@ use crate::app::features::capture::{CaptureResult, CaptureState, PendingRefineme
 use crate::app::features::editor::{AnnotationTool, TextEditInfo};
 use crate::app::features::history::{
     CopyHistory, HistoryBackdrop, HistoryKey, HistoryPreviewDrag, HistoryPreviewState,
-    HistoryThumbnailEntry, ImageFingerprint, PendingClipboardImage, PendingHistoryBackdrop,
-    PendingHistoryCopy, PendingHistoryPreview, PendingHistoryThumbnail,
+    HistoryThumbnailEntry, ImageFingerprint, PendingClipboardImage, PendingHistoryAnchor,
+    PendingHistoryBackdrop, PendingHistoryCopy, PendingHistoryPreview, PendingHistoryThumbnail,
 };
 use crate::app::features::pin::{
     PendingPinRequest, PendingPinSave, PendingPinZoom, PinCopyState, PinState,
@@ -63,6 +63,7 @@ const VK_A: u32 = 0x41;
 const VK_C: u32 = 0x43;
 const VK_D: u32 = 0x44;
 const VK_E: u32 = 0x45;
+const VK_I: u32 = 0x49;
 const VK_S: u32 = 0x53;
 const VK_T: u32 = 0x54;
 const VK_W: u32 = 0x57;
@@ -86,6 +87,7 @@ const MSG_HISTORY_BACKDROP_READY: u32 = APP_MESSAGE_BASE + 31;
 const MSG_PIN_ZOOM_READY: u32 = APP_MESSAGE_BASE + 32;
 const MSG_HISTORY_COPY_READY: u32 = APP_MESSAGE_BASE + 33;
 const MSG_CLIPBOARD_HISTORY_READY: u32 = APP_MESSAGE_BASE + 34;
+const MSG_HISTORY_ANCHOR_READY: u32 = APP_MESSAGE_BASE + 35;
 
 /// Pointer-drag state shared by the history and settings scrollbars.
 #[derive(Clone, Copy, Debug)]
@@ -288,6 +290,9 @@ struct App {
     /// Previously foreground external window that receives Ctrl+V after a
     /// compact clipboard activation copies an entry (ADR-0058).
     history_paste_target: Option<WindowHandle>,
+    /// Screen-space focused input caret/control or cursor anchor used to place
+    /// the compact clipboard near where text will be entered (ADR-0061).
+    history_input_anchor: Option<RectI>,
     history_selected: Option<HistoryKey>,
     history_scroll: usize,
     history_hovered: Option<HistoryAction>,
@@ -303,6 +308,7 @@ struct App {
     pending_history_copy: Option<PendingHistoryCopy>,
     history_backdrop: Option<HistoryBackdrop>,
     pending_history_backdrop: Option<PendingHistoryBackdrop>,
+    pending_history_anchor: Option<PendingHistoryAnchor>,
     history_thumbnails: Vec<HistoryThumbnailEntry>,
     pending_history_thumbnails: Vec<PendingHistoryThumbnail>,
     pins: Vec<PinState>,
@@ -400,6 +406,7 @@ impl App {
             history_scroll_drag: None,
             settings_scroll_drag: None,
             history_paste_target: None,
+            history_input_anchor: None,
             history_selected: None,
             history_scroll: 0,
             history_hovered: None,
@@ -415,6 +422,7 @@ impl App {
             pending_history_copy: None,
             history_backdrop: None,
             pending_history_backdrop: None,
+            pending_history_anchor: None,
             history_thumbnails: Vec::new(),
             pending_history_thumbnails: Vec::new(),
             pins: Vec::new(),

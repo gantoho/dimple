@@ -36,7 +36,7 @@ use crate::app::ui::toolbar::ToolbarUi;
 use crate::app::{
     App, CopyPayload, Effect, GraphicsFailure, MSG_CAPTURE_READY, MSG_COPY_READY, MSG_SAVE_READY,
     MSG_WINDOW_REFINED, Phase, SaveFailure, SavingState, VK_A, VK_C, VK_D, VK_DELETE, VK_DOWN,
-    VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_T, VK_UP, VK_W, VK_Y, VK_Z,
+    VK_ESCAPE, VK_I, VK_LEFT, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_T, VK_UP, VK_W, VK_Y, VK_Z,
     clamp_point, io_error_summary, normalize_png_destination, path_label,
     save_image_to_temp_with_cancel, scale_dip,
 };
@@ -1075,13 +1075,16 @@ impl App {
                 self.begin_copy();
             }
             VK_C if modifiers.control
-                && self.phase == Phase::Editing
-                && !self.editing_gesture_in_progress() =>
+                && ((self.phase == Phase::Editing && !self.editing_gesture_in_progress())
+                    || self.phase == Phase::Selecting) =>
             {
                 self.begin_copy();
             }
             VK_C if !modifiers.control && !modifiers.alt && self.loupe_visible() => {
                 self.copy_loupe_color();
+            }
+            VK_I if !modifiers.control && !modifiers.alt && self.loupe_visible() => {
+                self.apply_loupe_color();
             }
             VK_SHIFT => self.on_shift_key_down(),
             VK_S if modifiers.control
@@ -1273,32 +1276,72 @@ impl App {
         }
     }
 
+    fn loupe_target_rgb(&self) -> Option<[u8; 3]> {
+        let capture = self.capture.as_ref()?;
+        let index = capture.cursor_monitor?;
+        let position = pointer_assist_target(self.phase, capture, index)?;
+        capture
+            .slots
+            .get(index)
+            .and_then(|slot| slot.frame.rgb(position.x, position.y))
+    }
+
+    fn remember_picked_color(&mut self, color: u32) {
+        let color = 0xFF00_0000 | (color & 0x00FF_FFFF);
+        let mut colors = Vec::with_capacity(crate::config::RECENT_PICKED_COLORS_MAX);
+        if !crate::config::ANNOTATION_COLOR_PRESETS.contains(&color) {
+            colors.push(color);
+        }
+        for existing in self.context.config.recent_picked_colors.iter().copied() {
+            if colors.len() >= crate::config::RECENT_PICKED_COLORS_MAX {
+                break;
+            }
+            let existing = 0xFF00_0000 | (existing & 0x00FF_FFFF);
+            if existing != color
+                && !crate::config::ANNOTATION_COLOR_PRESETS.contains(&existing)
+                && !colors.contains(&existing)
+            {
+                colors.push(existing);
+            }
+        }
+        if colors != self.context.config.recent_picked_colors {
+            self.context.config.recent_picked_colors = colors;
+            if let Err(error) = self.context.config.save(&self.context.paths.settings_file) {
+                log::warn!("failed to persist recent picked colors: {error}");
+            }
+        }
+    }
+
     pub(in crate::app) fn copy_loupe_color(&mut self) {
         let Some(main_handle) = self.main_handle else {
             return;
         };
-        let Some(capture) = self.capture.as_ref() else {
+        let Some(rgb) = self.loupe_target_rgb() else {
             return;
         };
-        let Some(index) = capture.cursor_monitor else {
-            return;
-        };
-        let Some(position) = pointer_assist_target(self.phase, capture, index) else {
-            return;
-        };
-        let Some(rgb) = capture
-            .slots
-            .get(index)
-            .and_then(|slot| slot.frame.rgb(position.x, position.y))
+        let Some(format) = self
+            .capture
+            .as_ref()
+            .map(|capture| capture.loupe_color_format)
         else {
             return;
         };
-        let text = capture.loupe_color_format.format(rgb);
+        let text = format.format(rgb);
         let sequence = clipboard::sequence_number();
         match clipboard::publish_text(main_handle, sequence, &text) {
             Ok(()) => {
                 self.mark_own_clipboard();
                 self.record_copy_history(CopyHistoryEntry::text(text.clone(), None));
+                self.remember_picked_color(
+                    0xFF00_0000
+                        | (u32::from(rgb[0]) << 16)
+                        | (u32::from(rgb[1]) << 8)
+                        | u32::from(rgb[2]),
+                );
+                self.show_capture_hint(format!("已复制颜色值 {text}"));
+                if self.phase == Phase::Editing {
+                    self.show_toolbar();
+                }
                 log::info!("loupe color copied to clipboard: {text}");
             }
             Err(PublishError::Changed) => {
@@ -1308,6 +1351,25 @@ impl App {
                 log::warn!("failed to copy loupe color to clipboard: {error}");
             }
         }
+    }
+
+    /// Applies the sampled loupe color as the current annotation color
+    /// (ADR-0062); the session-only style rule of ADR-0053 still applies.
+    pub(in crate::app) fn apply_loupe_color(&mut self) {
+        let Some(rgb) = self.loupe_target_rgb() else {
+            return;
+        };
+        let color =
+            0xFF00_0000 | (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+        self.set_annotation_color(color);
+        self.finish_style_edit();
+        self.remember_picked_color(color);
+        let text = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+        self.show_capture_hint(format!("标注颜色已设为 {text}"));
+        if self.phase == Phase::Editing {
+            self.show_toolbar();
+        }
+        log::info!("loupe color applied to annotation style: {text}");
     }
 
     /// Pixel-precision cursor movement with WASD/arrows ("moving the mouse"
@@ -1571,6 +1633,20 @@ impl App {
         self.show_toolbar();
     }
 
+    fn finish_selection_for_copy(&mut self) {
+        if let Some(capture) = self.capture.as_mut() {
+            capture.anchor = None;
+            capture.drag_started = false;
+            capture.press_region = None;
+            capture.preview = None;
+            capture.preview_monitor = None;
+            capture.style_panel = None;
+            capture.hint = selection_hint(capture.selection);
+        }
+        self.annotation_tool = None;
+        self.phase = Phase::Editing;
+    }
+
     pub(in crate::app) fn invalidate_preview_change(
         &self,
         old_preview_monitor: Option<usize>,
@@ -1595,6 +1671,18 @@ impl App {
     }
 
     pub(in crate::app) fn begin_copy(&mut self) {
+        if self.phase == Phase::Selecting {
+            // A drag selection that has not been released yet can still be
+            // copied directly with Ctrl+C; finalize it like a pointer release
+            // before entering the shared copy flow.
+            let has_selection = self.capture.as_ref().is_some_and(|capture| {
+                capture.selection.is_some() && capture.active_monitor.is_some()
+            });
+            if !has_selection {
+                return;
+            }
+            self.finish_selection_for_copy();
+        }
         if self.phase != Phase::Editing {
             return;
         }

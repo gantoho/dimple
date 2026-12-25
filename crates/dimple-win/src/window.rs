@@ -13,15 +13,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use dimple_core::{RectI, SizeU};
 use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_WINDOW, EndPaint, GetSysColorBrush, HDC, InvalidateRect, PAINTSTRUCT,
-    UpdateWindow,
+    BeginPaint, COLOR_WINDOW, ClientToScreen, EndPaint, GetSysColorBrush, HDC, InvalidateRect,
+    PAINTSTRUCT, UpdateWindow,
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
@@ -39,19 +39,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetShellWindow,
-    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HTCLIENT, IDC_ARROW,
-    IDI_APPLICATION, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, LoadIconW, MSG,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_CLOSE, SC_MINIMIZE,
-    SHOW_WINDOW_CMD, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_HOTKEY, WM_IME_SETCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    GUITHREADINFO, GWLP_USERDATA, GetClassNameW, GetClientRect, GetForegroundWindow,
+    GetGUIThreadInfo, GetMessageW, GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, HTCLIENT, IDC_ARROW, IDI_APPLICATION, IsIconic,
+    IsWindow, IsWindowVisible, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage,
+    PostThreadMessageW, RegisterClassW, SC_CLOSE, SC_MINIMIZE, SHOW_WINDOW_CMD, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_IME_SETCONTEXT,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -185,6 +186,118 @@ pub fn foreground_paste_target() -> Option<WindowHandle> {
         }
         Some(WindowHandle::from_hwnd(hwnd))
     }
+}
+
+/// Screen-space physical rectangle of the focused input caret or focused input
+/// control in a foreground window (ADR-0061).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForegroundInputAnchor {
+    pub rect: RectI,
+    /// True when the rectangle comes from a native caret or an edit-like
+    /// control; false for a generic focused child surface.
+    pub from_input: bool,
+}
+
+/// Returns the screen-space physical rectangle of the focused input caret or
+/// focused input control in `target`, used to position the compact clipboard
+/// near where text will be entered (ADR-0061).
+///
+/// A native caret rectangle wins; otherwise the focused child control's window
+/// rectangle is used even when it fills most of the target client area (for
+/// example a multi-line editor), so an active input field takes precedence over
+/// the mouse cursor. Returns `None` only when no caret or focused child control
+/// is available.
+pub fn foreground_input_anchor(target: WindowHandle) -> Option<ForegroundInputAnchor> {
+    // SAFETY: All calls are read-only queries on a live target handle and
+    // stack-owned output structures.
+    unsafe {
+        let hwnd = target.hwnd();
+        let thread_id = GetWindowThreadProcessId(hwnd, None);
+        if thread_id == 0 {
+            return None;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(thread_id, &mut info).is_err() {
+            return None;
+        }
+        if !info.hwndCaret.0.is_null() {
+            let caret = info.rcCaret;
+            if caret.right > caret.left && caret.bottom > caret.top {
+                let mut top_left = POINT {
+                    x: caret.left,
+                    y: caret.top,
+                };
+                let mut bottom_right = POINT {
+                    x: caret.right,
+                    y: caret.bottom,
+                };
+                if ClientToScreen(info.hwndCaret, &mut top_left).as_bool()
+                    && ClientToScreen(info.hwndCaret, &mut bottom_right).as_bool()
+                {
+                    let rect = RectI::new(
+                        top_left.x.min(bottom_right.x),
+                        top_left.y.min(bottom_right.y),
+                        top_left.x.max(bottom_right.x),
+                        top_left.y.max(bottom_right.y),
+                    );
+                    if rect.width() > 0 && rect.height() > 0 {
+                        return Some(ForegroundInputAnchor {
+                            rect,
+                            from_input: true,
+                        });
+                    }
+                }
+            }
+        }
+        if !info.hwndFocus.0.is_null() {
+            let focus_is_target = info.hwndFocus == hwnd;
+            let input_control = window_class_name(info.hwndFocus)
+                .as_deref()
+                .is_some_and(is_input_control_class);
+            if (!focus_is_target || input_control)
+                && let Some(rect) = window_screen_rect(info.hwndFocus)
+            {
+                return Some(ForegroundInputAnchor {
+                    rect,
+                    from_input: input_control,
+                });
+            }
+        }
+        None
+    }
+}
+
+fn window_screen_rect(hwnd: HWND) -> Option<RectI> {
+    let mut window_rect = RECT::default();
+    // SAFETY: `hwnd` is a live focused control handle owned by a GUI thread;
+    // GetWindowRect writes into the stack-owned RECT.
+    if unsafe { GetWindowRect(hwnd, &mut window_rect) }.is_err() {
+        return None;
+    }
+    let rect = RectI::new(
+        window_rect.left,
+        window_rect.top,
+        window_rect.right,
+        window_rect.bottom,
+    );
+    (rect.width() > 0 && rect.height() > 0).then_some(rect)
+}
+
+fn window_class_name(hwnd: HWND) -> Option<String> {
+    let mut class_name = [0u16; 128];
+    // SAFETY: `hwnd` is a valid window handle; GetClassNameW writes at most
+    // the provided buffer length into the stack-owned array.
+    let length = unsafe { GetClassNameW(hwnd, &mut class_name) };
+
+    (length > 0).then(|| String::from_utf16_lossy(&class_name[..length as usize]))
+}
+
+fn is_input_control_class(class: &str) -> bool {
+    let lower = class.to_ascii_lowercase();
+    lower.contains("edit") || lower.contains("scintilla") || lower.contains("textbox")
 }
 
 /// Synthesizes a Ctrl+V key chord into the current foreground window.
@@ -1399,6 +1512,20 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_control_classes_are_recognized_for_top_level_focus_anchor() {
+        assert!(is_input_control_class("Edit"));
+        assert!(is_input_control_class("RichEdit50W"));
+        assert!(is_input_control_class("RichEditD2DPT"));
+        assert!(is_input_control_class("Scintilla"));
+        assert!(is_input_control_class(
+            "WindowsForms10.EDIT.app.0.141b42a_r6_ad1"
+        ));
+        assert!(!is_input_control_class("Chrome_RenderWidgetHostHWND"));
+        assert!(!is_input_control_class("Notepad"));
+        assert!(!is_input_control_class(""));
+    }
 
     #[test]
     fn mouse_coordinates_are_signed_16_bit_values() {
