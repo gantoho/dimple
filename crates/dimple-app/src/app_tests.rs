@@ -5,14 +5,25 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dimple_core::{Annotation, AnnotationShape, Bitmap, PointI, RectI, SizeU};
-use dimple_render::{MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES};
+use dimple_core::document::Document;
+use dimple_core::{
+    Annotation, AnnotationShape, AnnotationStyle, Bitmap, PointI, RectI, SizeU,
+    sample_mosaic_blocks,
+};
+use dimple_render::overlay::LoupeColorFormat;
+use dimple_render::{
+    GpuContext, MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES, OverlayRenderer, OverlayScene,
+    measure_text, rasterize_annotations,
+};
 use dimple_win::app_ui::{MainTab, hotkey_layout, tab_bar_layout};
 use dimple_win::hotkey::HotkeyBinding;
 use dimple_win::monitor::MonitorInfo;
 use dimple_win::os::ComApartment;
 use dimple_win::toolbar::hsv_to_argb;
-use dimple_win::window::{KeyModifiers, WindowEvent, WindowEventKind};
+use dimple_win::update::ReleaseInfo;
+use dimple_win::window::{
+    KeyModifiers, Window, WindowConfig, WindowEvent, WindowEventKind, WindowKind,
+};
 use dimple_win::window_regions::{WindowRegion, WindowRegionKind};
 
 use crate::AppContext;
@@ -24,6 +35,7 @@ use super::features::history::*;
 use super::features::pin::*;
 use super::features::preferences::*;
 use super::features::shell::*;
+use super::features::update::{PreparedUpdate, UpdateOutcome};
 use super::ui::toolbar::*;
 use super::*;
 
@@ -878,10 +890,21 @@ fn save_worker_writes_a_png_temporary_file() {
     let image = Bitmap::from_bgra8(2, 2, vec![255; 16]).expect("test image");
 
     let temporary = save_image_to_temp(&image, &destination).expect("write temporary png");
-    assert_eq!(temporary, temp_save_path(&destination));
+    let temp_name = temporary
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("temporary file name")
+        .to_owned();
+    assert!(temp_name.starts_with("shot.png."));
+    assert!(temp_name.ends_with(".tmp"));
+    assert!(is_managed_temp_path(&temporary));
+    let root = test_pending_save_root();
+    assert!(pending_save_marker_path(&root, &temporary).exists());
     let bytes = fs::read(&temporary).expect("read temporary png");
     assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
     assert!(!destination.exists());
+    clear_pending_save_marker(&root, &temporary);
+    assert!(!pending_save_marker_path(&root, &temporary).exists());
     fs::remove_dir_all(dir).expect("remove save test directory");
 }
 
@@ -1800,8 +1823,38 @@ fn save_worker_failure_leaves_no_temporary_file() {
 
     let failure = save_image_to_temp(&image, &destination).expect_err("write should fail");
     assert_eq!(failure.summary, "目标文件夹不存在");
-    assert!(!temp_save_path(&destination).exists());
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .expect("check dir")
+        .flatten()
+        .filter(|entry| is_managed_temp_path(&entry.path()))
+        .collect();
+    assert!(leftovers.is_empty());
     fs::remove_dir_all(dir).expect("remove save test directory");
+}
+
+#[test]
+fn stale_pending_save_files_are_cleaned_without_touching_unrelated_files() {
+    let data_dir = test_dir("stale-pending-save");
+    let temp = data_dir.join("shot.png.123.7.tmp");
+    fs::write(&temp, b"partial png").expect("write stale temp");
+    register_pending_save(&data_dir, &temp).expect("register marker");
+    let unrelated = data_dir.join("unrelated.tmp");
+    fs::write(&unrelated, b"not ours").expect("write unrelated file");
+    let fake_marker = pending_save_marker_dir(&data_dir).join("0000000000000001.marker");
+    fs::write(&fake_marker, unrelated.to_string_lossy().as_bytes()).expect("write fake marker");
+
+    let cleaned = cleanup_stale_pending_saves(&data_dir);
+    assert_eq!(cleaned, 1);
+    assert!(!temp.exists(), "managed temp file should be removed");
+    assert!(unrelated.exists(), "unrelated temp-like file must remain");
+    assert!(
+        !pending_save_marker_dir(&data_dir)
+            .join("0000000000000001.marker")
+            .exists()
+    );
+    assert!(!pending_save_marker_path(&data_dir, &temp).exists());
+    assert_eq!(cleanup_stale_pending_saves(&data_dir), 0);
+    fs::remove_dir_all(data_dir).expect("remove stale test dir");
 }
 
 #[test]
@@ -3064,6 +3117,7 @@ fn record_copy_history_switch_and_annotation_defaults_follow_config() {
         config,
         config_source: crate::ConfigSource::Defaults,
         logging_error: None,
+        update_failure: None,
         _com: ComApartment::initialize().expect("initialize COM"),
     };
     let mut app = App::new(context).expect("create app");
@@ -3094,6 +3148,7 @@ fn hotkey_conflict_marker_persists_and_reminds_once() {
         config: crate::AppConfig::default(),
         config_source: crate::ConfigSource::Defaults,
         logging_error: None,
+        update_failure: None,
         _com: ComApartment::initialize().expect("initialize COM"),
     };
     let mut app = App::new(context).expect("create app");
@@ -3146,6 +3201,7 @@ fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
         config,
         config_source: crate::ConfigSource::Defaults,
         logging_error: None,
+        update_failure: None,
         _com: ComApartment::initialize().expect("initialize COM"),
     };
     let app = Rc::new(RefCell::new(App::new(context).expect("create app")));
@@ -3261,6 +3317,101 @@ fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
 }
 
 #[test]
+#[ignore = "requires an interactive Windows desktop session"]
+fn hotkey_conflict_clears_and_rebinds_after_activation_when_chord_is_released() {
+    let dir = test_dir("hotkey-conflict-clear");
+    let capture_chord = "Ctrl+Alt+Shift+F5";
+    let capture = HotkeyBinding::parse(capture_chord).expect("parse capture chord");
+    let blocker = Window::create(
+        &WindowConfig {
+            title: "Dimple hotkey conflict probe",
+            bounds: RectI::from_xywh(0, 0, 1, 1),
+            kind: WindowKind::Overlay,
+            visible: false,
+        },
+        |_| {},
+    )
+    .expect("create blocker window");
+    capture
+        .register(blocker.handle(), 1)
+        .expect("blocker should own the chord before startup");
+
+    let mut config = crate::AppConfig::default();
+    config.hotkeys.capture = capture_chord.to_owned();
+    config.hotkeys.pin_clipboard = Some("Ctrl+Alt+Shift+F6".to_owned());
+    config.hotkeys.history = Some("Ctrl+Alt+Shift+F7".to_owned());
+    config.hotkeys.toggle_main = Some("Ctrl+Alt+Shift+F8".to_owned());
+    config.hotkeys.close_pins = Some("Ctrl+Alt+Shift+F9".to_owned());
+    config.hotkeys.open_settings = Some("Ctrl+Alt+Shift+F10".to_owned());
+    config.check_updates_on_start = false;
+    let paths = crate::AppPaths {
+        data_dir: dir.clone(),
+        settings_file: dir.join("settings.json"),
+        logs_dir: dir.join("logs"),
+        log_file: dir.join("logs").join("dimple.log"),
+    };
+    let context = AppContext {
+        paths,
+        config,
+        config_source: crate::ConfigSource::Defaults,
+        logging_error: None,
+        update_failure: None,
+        _com: ComApartment::initialize().expect("initialize COM"),
+    };
+    let app = Rc::new(RefCell::new(App::new(context).expect("create app")));
+    {
+        let mut state = app.borrow_mut();
+        state.this = Rc::downgrade(&app);
+    }
+    app.borrow_mut().create_ui(false).expect("create ui");
+    let handle = app.borrow().main_handle.expect("main handle");
+    {
+        let mut state = app.borrow_mut();
+        let conflict = state
+            .hotkey_conflict(HotkeyField::Capture)
+            .expect("startup should record the capture conflict");
+        assert_eq!(conflict.attempted, capture);
+        assert!(conflict.reminded);
+        assert!(state.capture_hotkey_id.is_none());
+        assert!(
+            state
+                .hotkey_ids()
+                .iter()
+                .enumerate()
+                .all(|(index, id)| index == HotkeyField::Capture.index() || id.is_some())
+        );
+        let _ = state.take_effects();
+    }
+
+    dimple_win::hotkey::unregister(blocker.handle(), 1).expect("release the external chord");
+    {
+        let mut state = app.borrow_mut();
+        // The main window activation handler re-probes persistent conflicts.
+        state.on_main_event(WindowEvent {
+            handle,
+            kind: WindowEventKind::Activated { active: true },
+        });
+        assert!(
+            state.hotkey_conflict(HotkeyField::Capture).is_none(),
+            "conflict marker should clear after the chord is released"
+        );
+        assert!(
+            state.capture_hotkey_id.is_some(),
+            "released chord should be registered again"
+        );
+        let _ = state.take_effects();
+    }
+    assert!(
+        capture.register(blocker.handle(), 2).is_err(),
+        "the rebound chord must now be owned by the app"
+    );
+    app.borrow_mut().shutdown();
+    drop(app);
+    drop(blocker);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn copy_history_replace_updates_bytes_and_respects_budget() {
     let mut history = CopyHistory::default();
     history.record(CopyHistoryEntry::text("first".to_owned(), None));
@@ -3283,4 +3434,832 @@ fn copy_history_replace_updates_bytes_and_respects_budget() {
     assert!(!history.replace(0, oversized));
     assert_eq!(history.bytes, before);
     assert!(!history.replace(9, CopyHistoryEntry::text("x".to_owned(), None)));
+}
+
+fn app_for_update_test(name: &str) -> (App, PathBuf) {
+    let dir = test_dir(name);
+    let paths = crate::AppPaths {
+        data_dir: dir.clone(),
+        settings_file: dir.join("settings.json"),
+        logs_dir: dir.join("logs"),
+        log_file: dir.join("logs").join("dimple.log"),
+    };
+    let context = AppContext {
+        paths,
+        config: crate::AppConfig::default(),
+        config_source: crate::ConfigSource::Defaults,
+        logging_error: None,
+        update_failure: None,
+        _com: ComApartment::initialize().expect("initialize COM"),
+    };
+    (App::new(context).expect("create app"), dir)
+}
+
+fn release_info(version: &str) -> ReleaseInfo {
+    ReleaseInfo {
+        version: version.to_owned(),
+        zip_url: "https://example.test/dimple.zip".to_owned(),
+        sha256_url: "https://example.test/dimple.zip.sha256".to_owned(),
+    }
+}
+
+#[test]
+fn update_download_while_editing_defers_install_and_keeps_prepared() {
+    let (mut app, dir) = app_for_update_test("update-deferred");
+    app.phase = Phase::Editing;
+    app.update_available = Some(release_info("0.2.0"));
+    app.update_busy = true;
+    app.settings = Some(app.build_settings_ui());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender
+        .send(UpdateOutcome::Download(Ok((
+            PathBuf::from("dimple.zip"),
+            PathBuf::from("dimple.zip.sha256"),
+        ))))
+        .expect("queue download outcome");
+    app.pending_update = Some(receiver);
+
+    app.on_update_ready();
+    assert!(!app.exiting);
+    assert_eq!(app.phase, Phase::Editing);
+    assert!(!app.update_busy);
+    assert!(
+        app.prepared_update
+            .as_ref()
+            .is_some_and(|prepared| prepared.version == "0.2.0")
+    );
+    assert_eq!(app.update_action_label(), "重启并安装 v0.2.0");
+    assert_eq!(
+        app.settings.as_ref().expect("settings ui").update_label,
+        "重启并安装 v0.2.0"
+    );
+    let effects = app.take_effects();
+    assert!(effects.iter().any(
+        |effect| matches!(effect, Effect::Alert { title, message, .. }
+            if title == "Dimple 更新" && message.contains("已下载"))
+    ));
+
+    // Triggering the install action during a session keeps the prepared update.
+    app.on_update_action();
+    assert!(!app.exiting);
+    assert!(app.prepared_update.is_some());
+    let effects = app.take_effects();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Alert { message, .. }
+            if message.contains("请先结束当前截图")))
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_task_completion_is_consumed_while_modal_scope_is_active() {
+    let (mut app, dir) = app_for_update_test("modal-completion");
+    app.message_token = 0x0BAD_CAFE;
+    app.phase = Phase::Editing;
+    app.update_available = Some(release_info("0.2.0"));
+    app.update_busy = true;
+    app.settings = Some(app.build_settings_ui());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender
+        .send(UpdateOutcome::Download(Ok((
+            PathBuf::from("dimple.zip"),
+            PathBuf::from("dimple.zip.sha256"),
+        ))))
+        .expect("queue download outcome");
+    app.pending_update = Some(receiver);
+
+    let _modal = dimple_win::window::ModalScope::enter();
+    app.on_app_message(MSG_UPDATE_READY, app.message_token, 0);
+
+    assert!(
+        app.pending_update.is_none(),
+        "completion should be consumed"
+    );
+    assert!(!app.update_busy, "button must not stay in the busy state");
+    assert_eq!(app.phase, Phase::Editing);
+    assert!(
+        app.prepared_update
+            .as_ref()
+            .is_some_and(|prepared| prepared.version == "0.2.0")
+    );
+    assert_eq!(app.update_action_label(), "重启并安装 v0.2.0");
+    assert_eq!(
+        app.settings.as_ref().expect("settings ui").update_label,
+        "重启并安装 v0.2.0"
+    );
+    let effects = app.take_effects();
+    assert!(effects.iter().any(
+        |effect| matches!(effect, Effect::Alert { title, message, .. }
+            if title == "Dimple 更新" && message.contains("已下载"))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_spawn_failure_rolls_back_pending_state() {
+    let (mut app, dir) = app_for_update_test("update-spawn-failure");
+    let prepared = PreparedUpdate {
+        version: "0.2.0".to_owned(),
+        zip: dir.join("dimple-0.2.0-windows-x64.zip"),
+        sha256_file: dir.join("dimple-0.2.0-windows-x64.zip.sha256"),
+    };
+    app.install_prepared_update_with(prepared, |_, _, _, _| {
+        Err("injected spawn failure".to_owned())
+    });
+    assert!(!app.exiting);
+    assert!(
+        app.prepared_update
+            .as_ref()
+            .is_some_and(|prepared| prepared.version == "0.2.0")
+    );
+    assert_eq!(app.context.config.pending_update, None);
+    let loaded = crate::AppConfig::load(&dir.join("settings.json")).expect("load settings");
+    assert_eq!(loaded.config.pending_update, None);
+    let effects = app.take_effects();
+    assert!(effects.iter().any(
+        |effect| matches!(effect, Effect::Alert { title, message, .. }
+            if title == "Dimple 更新" && message.contains("injected spawn failure"))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_download_failure_reports_and_clears_busy() {
+    let (mut app, dir) = app_for_update_test("update-download-fail");
+    app.phase = Phase::Editing;
+    app.update_available = Some(release_info("0.2.0"));
+    app.update_busy = true;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender
+        .send(UpdateOutcome::Download(Err("网络中断".to_owned())))
+        .expect("queue failed download outcome");
+    app.pending_update = Some(receiver);
+    app.on_update_ready();
+    assert!(!app.exiting);
+    assert_eq!(app.phase, Phase::Editing);
+    assert!(!app.update_busy);
+    assert!(app.prepared_update.is_none());
+    assert!(app.update_available.is_some());
+    let effects = app.take_effects();
+    assert!(effects.iter().any(
+        |effect| matches!(effect, Effect::Alert { title, message, .. }
+            if title == "Dimple 更新" && message.contains("下载更新失败") && message.contains("网络中断"))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_wake_token_does_not_mutate_pending_tasks() {
+    let (mut app, dir) = app_for_update_test("wake-token");
+    app.message_token = 0x1234_5678;
+    app.update_busy = true;
+    let (_update_sender, update_receiver) = std::sync::mpsc::channel();
+    app.pending_update = Some(update_receiver);
+    app.phase = Phase::Copying;
+    let (_copy_sender, copy_receiver) = std::sync::mpsc::channel();
+    app.pending_copy = Some(copy_receiver);
+
+    app.on_app_message(MSG_UPDATE_READY, 0xDEAD_BEEF, 0);
+    app.on_app_message(MSG_COPY_READY, 0xDEAD_BEEF, 0);
+    app.on_app_message(0x8000 + 999, 0, 0);
+    assert!(app.pending_update.is_some());
+    assert!(app.update_busy);
+    assert!(app.pending_copy.is_some());
+    assert_eq!(app.phase, Phase::Copying);
+    assert!(app.take_effects().is_empty());
+
+    // Sentinel: an unknown forwarded command is ignored without touching state.
+    app.on_forwarded_command(999);
+    assert_eq!(app.phase, Phase::Copying);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_check_hides_previously_installed_version() {
+    let (mut app, dir) = app_for_update_test("update-confirmed");
+    app.context.config.updated_to = Some("0.2.0".to_owned());
+    app.update_busy = true;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender
+        .send(UpdateOutcome::Check(Ok(Some(release_info("0.2.0")))))
+        .expect("queue check outcome");
+    app.pending_update = Some(receiver);
+    app.on_update_ready();
+    assert!(app.update_available.is_none());
+    assert!(!app.update_busy);
+    let effects = app.take_effects();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Alert { message, .. }
+            if message.contains("已是最新版本")))
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn overlay_paint_recovery_policy_retries_once_then_fails() {
+    assert_eq!(
+        overlay_paint_action(true, 0),
+        OverlayPaintAction::RetryAfterRebuild
+    );
+    assert_eq!(
+        overlay_paint_action(true, 1),
+        OverlayPaintAction::FailDeviceLost
+    );
+    assert_eq!(overlay_paint_action(false, 0), OverlayPaintAction::ShowHint);
+}
+
+#[test]
+fn rebuild_gpu_after_loss_replaces_device_context_and_failure_reports() {
+    let (mut app, dir) = app_for_update_test("gpu-rebuild");
+    app.gpu = None;
+    app.capture = None;
+    app.rebuild_gpu_after_loss()
+        .expect("rebuild GPU context after device loss");
+    assert!(app.gpu.is_some());
+    app.gpu = None;
+
+    app.fail_capture_for_graphics_loss("injected device loss");
+    assert_eq!(app.phase, Phase::Idle);
+    assert!(app.capture.is_none());
+    let effects = app.take_effects();
+    assert!(effects.iter().any(
+        |effect| matches!(effect, Effect::Alert { title, message, .. }
+            if title == "Dimple 截图" && message.contains("图形设备丢失且无法恢复"))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_notices_surface_config_degradation_and_update_failure() {
+    let dir = test_dir("startup-notices");
+    let paths = crate::AppPaths {
+        data_dir: dir.clone(),
+        settings_file: dir.join("settings.json"),
+        logs_dir: dir.join("logs"),
+        log_file: dir.join("logs").join("dimple.log"),
+    };
+    let context = AppContext {
+        paths,
+        config: crate::AppConfig::default(),
+        config_source: crate::ConfigSource::Unsupported { found: 7 },
+        logging_error: None,
+        update_failure: Some("上次更新未完成（拒绝访问）；当前仍运行 v0.1.9。".to_owned()),
+        _com: ComApartment::initialize().expect("initialize COM"),
+    };
+    let notices = startup_notices(&context);
+    assert_eq!(notices.len(), 2);
+    assert!(notices[0].contains("schema_version 7"));
+    assert!(notices[1].contains("上次更新未完成"));
+
+    let quiet = AppContext {
+        paths: crate::AppPaths {
+            data_dir: dir.clone(),
+            settings_file: dir.join("settings.json"),
+            logs_dir: dir.join("logs"),
+            log_file: dir.join("logs").join("dimple.log"),
+        },
+        config: crate::AppConfig::default(),
+        config_source: crate::ConfigSource::Loaded,
+        logging_error: None,
+        update_failure: None,
+        _com: ComApartment::initialize().expect("initialize COM"),
+    };
+    assert!(startup_notices(&quiet).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Builds an App with one hidden real overlay window, a CPU frame and a GPU
+/// context for desktop-dependent recovery and topology tests.
+fn app_with_hidden_overlay(name: &str, phase: Phase) -> (App, PathBuf) {
+    let (mut app, dir) = app_for_update_test(name);
+    let bounds = RectI::from_xywh(0, 0, 64, 64);
+    let frame = Bitmap::new(64, 64).expect("test frame");
+    let window = Window::create(
+        &WindowConfig {
+            title: "Dimple test overlay",
+            bounds,
+            kind: WindowKind::Overlay,
+            visible: false,
+        },
+        |_| {},
+    )
+    .expect("create hidden overlay window");
+    let handle = window.handle();
+    let slot = OverlaySlot {
+        _window: window,
+        handle,
+        bounds,
+        work_area: bounds,
+        dpi: 96,
+        frame,
+        renderer: None,
+    };
+    app.capture = Some(CaptureState {
+        toolbar: None,
+        capture_id: 1,
+        slots: vec![slot],
+        selection: Some(RectI::new(0, 0, 32, 32)),
+        anchor: None,
+        active_monitor: Some(0),
+        windows: Vec::new(),
+        refinements: std::collections::HashMap::new(),
+        preview: None,
+        preview_monitor: None,
+        press_region: None,
+        drag_started: false,
+        selection_gesture_cancelled: false,
+        drag_threshold: PointI::new(4, 4),
+        cursor: None,
+        cursor_monitor: None,
+        loupe_color_format: LoupeColorFormat::Rgb,
+        loupe_zoom: 8.0,
+        loupe_offset: PointI::new(0, 0),
+        hint: String::new(),
+        document: Document::default(),
+        mosaics_revision: 0,
+        selected_annotation: None,
+        annotation_adjust: None,
+        style_edit_origin: None,
+        draft: None,
+        shape_anchor: None,
+        line_angle_lock: None,
+        mosaic_source: None,
+        adjust: None,
+        style_panel: None,
+    });
+    app.phase = phase;
+    app.gpu = Some(GpuContext::new().expect("create GPU context"));
+    (app, dir)
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop and D3D11/DXGI"]
+fn overlay_rebuild_discards_renderers_and_repaints_from_cpu_frame() {
+    let (mut app, dir) = app_with_hidden_overlay("overlay-gpu-rebuild", Phase::Selecting);
+    app.paint_overlay_with_recovery(0);
+    assert!(
+        app.capture
+            .as_ref()
+            .and_then(|capture| capture.slots[0].renderer.as_ref())
+            .is_some(),
+        "first paint should create an overlay renderer"
+    );
+
+    app.rebuild_gpu_after_loss().expect("rebuild GPU context");
+    assert!(
+        app.capture
+            .as_ref()
+            .and_then(|capture| capture.slots[0].renderer.as_ref())
+            .is_none(),
+        "rebuild must drop renderers tied to the lost device"
+    );
+
+    app.paint_overlay_with_recovery(0);
+    assert!(
+        app.capture
+            .as_ref()
+            .and_then(|capture| capture.slots[0].renderer.as_ref())
+            .is_some(),
+        "repaint after rebuild should recreate the renderer lazily"
+    );
+    assert_eq!(app.phase, Phase::Selecting);
+    app.finish_capture("测试结束");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session"]
+fn display_or_dpi_change_during_copy_or_save_clears_real_capture() {
+    for (phase, kind) in [
+        (Phase::Copying, WindowEventKind::DisplayChanged),
+        (Phase::Saving, WindowEventKind::DisplayChanged),
+        (Phase::Saving, WindowEventKind::DpiChanged { dpi: 120 }),
+    ] {
+        let (mut app, dir) = app_with_hidden_overlay("overlay-topology", phase);
+        let handle = app.capture.as_ref().expect("capture").slots[0].handle;
+        app.on_overlay_event(WindowEvent { handle, kind });
+        assert_eq!(app.phase, Phase::Idle);
+        assert!(app.capture.is_none());
+        app.on_save_ready();
+        app.return_to_editing();
+        app.on_copy_ready();
+        assert_eq!(
+            app.phase,
+            Phase::Idle,
+            "late completions must not revive editing"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop and D3D11/DXGI"]
+fn mosaic_sync_never_bakes_upper_layers_and_refreshes_on_lower_edits() {
+    let (mut app, dir) = app_with_hidden_overlay("mosaic-sync", Phase::Editing);
+    let white = || Bitmap::from_bgra8(16, 16, [255u8; 4].repeat(256)).expect("white base");
+    let bounds = RectI::new(0, 0, 16, 16);
+    {
+        let capture = app.capture.as_mut().expect("capture");
+        capture.slots[0].frame = white();
+        capture.selection = Some(bounds);
+        capture.active_monitor = Some(0);
+    }
+
+    let highlight = Annotation::highlight(
+        vec![PointI::new(0, 4), PointI::new(16, 4)],
+        AnnotationStyle::new(0x8000_FF00, 8),
+    );
+    let mut document = Document::default();
+    document.commit(Annotation::mosaic(bounds, 8, vec![0; 4]));
+    document.commit(highlight.clone());
+    app.capture.as_mut().expect("capture").document = document;
+    app.sync_mosaics().expect("sync initial mosaic");
+    let blocks = match &app.capture.as_ref().expect("capture").document.items[0].shape {
+        AnnotationShape::Mosaic { blocks, .. } => blocks.clone(),
+        other => panic!("expected mosaic, got {other:?}"),
+    };
+    assert_eq!(
+        blocks,
+        vec![0xFFFF_FFFF; 4],
+        "mosaic samples lower base only"
+    );
+
+    let with_upper = app.final_image().expect("final with upper highlight");
+    let gpu = app.gpu.as_ref().expect("gpu");
+    let reference_upper =
+        rasterize_annotations(gpu, &white(), std::slice::from_ref(&highlight)).expect("ref upper");
+    assert_eq!(with_upper.rgb(8, 4), reference_upper.rgb(8, 4));
+
+    // Removing the upper highlight must not leave its color baked in the mosaic.
+    app.capture
+        .as_mut()
+        .expect("capture")
+        .document
+        .remove(1)
+        .expect("remove upper");
+    app.sync_mosaics().expect("sync after upper removal");
+    let removed = app.final_image().expect("final after removal");
+    assert_eq!(removed.rgb(8, 4), Some([255, 255, 255]));
+
+    // Undo restores the exact previous composite.
+    app.capture.as_mut().expect("capture").document.undo();
+    app.sync_mosaics().expect("sync after undo");
+    let restored = app.final_image().expect("final after undo");
+    assert_eq!(restored.rgb(8, 4), with_upper.rgb(8, 4));
+
+    // Moving the upper highlight moves its color without changing the mosaic.
+    let moved = Annotation::highlight(
+        vec![PointI::new(0, 12), PointI::new(16, 12)],
+        AnnotationStyle::new(0x8000_FF00, 8),
+    );
+    app.capture
+        .as_mut()
+        .expect("capture")
+        .document
+        .replace(1, moved);
+    app.sync_mosaics().expect("sync after upper move");
+    let moved_image = app.final_image().expect("final after upper move");
+    assert_eq!(moved_image.rgb(8, 4), Some([255, 255, 255]));
+    assert_ne!(moved_image.rgb(8, 12), Some([255, 255, 255]));
+
+    // Editing a lower layer invalidates and refreshes the mosaic above it.
+    let red = Annotation::highlight(
+        vec![PointI::new(0, 4), PointI::new(16, 4)],
+        AnnotationStyle::new(0x80FF_0000, 8),
+    );
+    let green = Annotation::highlight(
+        vec![PointI::new(0, 4), PointI::new(16, 4)],
+        AnnotationStyle::new(0x8000_FF00, 8),
+    );
+    let mut lower_document = Document::default();
+    lower_document.commit(red.clone());
+    lower_document.commit(Annotation::mosaic(bounds, 8, vec![0xFFFF_FFFF; 4]));
+    {
+        let capture = app.capture.as_mut().expect("capture");
+        capture.document = lower_document;
+        capture.mosaics_revision = 0;
+    }
+    app.sync_mosaics().expect("sync lower red");
+    let red_final = app.final_image().expect("final lower red");
+    let red_reference = {
+        let gpu = app.gpu.as_ref().expect("gpu");
+        rasterize_annotations(gpu, &white(), std::slice::from_ref(&red)).expect("ref red")
+    };
+    assert_eq!(red_final.rgb(8, 4), red_reference.rgb(8, 4));
+
+    app.capture
+        .as_mut()
+        .expect("capture")
+        .document
+        .replace(0, green.clone());
+    app.sync_mosaics().expect("sync lower green");
+    let green_final = app.final_image().expect("final lower green");
+    let green_reference = {
+        let gpu = app.gpu.as_ref().expect("gpu");
+        rasterize_annotations(gpu, &white(), std::slice::from_ref(&green)).expect("ref green")
+    };
+    assert_eq!(green_final.rgb(8, 4), green_reference.rgb(8, 4));
+    assert_ne!(red_final.rgb(8, 4), green_final.rgb(8, 4));
+
+    // The mosaic blocks themselves now match the resampled lower layer.
+    let sampled_green = sample_mosaic_blocks(&green_reference, bounds, 8);
+    let blocks = match &app.capture.as_ref().expect("capture").document.items[1].shape {
+        AnnotationShape::Mosaic { blocks, .. } => blocks.clone(),
+        other => panic!("expected mosaic, got {other:?}"),
+    };
+    assert_eq!(blocks, sampled_green);
+
+    app.finish_capture("测试结束");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn display_change_cancels_copying_and_saving_without_returning_to_editing() {
+    for phase in [
+        Phase::Selecting,
+        Phase::Editing,
+        Phase::Copying,
+        Phase::Saving,
+    ] {
+        let (mut app, dir) = app_for_update_test("display-change");
+        app.phase = phase;
+        app.on_session_display_changed();
+        assert_eq!(app.phase, Phase::Idle);
+        assert!(app.capture.is_none());
+        assert!(app.pending_save.is_none());
+        assert!(app.pending_copy.is_none());
+        // Late task completions after the topology change must not revive editing.
+        app.on_save_ready();
+        app.return_to_editing();
+        app.on_copy_ready();
+        assert_eq!(app.phase, Phase::Idle);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    let (mut app, dir) = app_for_update_test("display-change-idle");
+    app.phase = Phase::Idle;
+    app.on_session_display_changed();
+    assert_eq!(app.phase, Phase::Idle);
+    assert!(app.take_effects().is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop and D3D11/DXGI"]
+fn overlay_draw_error_closes_draw_scope_and_keeps_renderer_usable() {
+    let (mut app, dir) = app_with_hidden_overlay("overlay-draw-error", Phase::Selecting);
+    let broken = Annotation::text(
+        PointI::new(0, 0),
+        "W".repeat(2000),
+        18,
+        dimple_core::TextExtent::new(10, 10),
+        AnnotationStyle::new(0xFF00_0000, 1),
+    );
+    app.capture
+        .as_mut()
+        .expect("capture")
+        .document
+        .commit(broken);
+    app.paint_overlay_with_recovery(0);
+    assert_eq!(app.phase, Phase::Selecting);
+    let capture = app.capture.as_ref().expect("capture");
+    assert!(
+        capture.slots[0].renderer.is_some(),
+        "renderer should remain created after a draw error"
+    );
+    assert!(
+        capture.hint.contains("遮罩绘制失败"),
+        "unexpected hint: {}",
+        capture.hint
+    );
+
+    app.capture.as_mut().expect("capture").document = Document::default();
+    app.paint_overlay_with_recovery(0);
+    assert_eq!(app.phase, Phase::Selecting);
+    assert!(
+        app.capture.as_ref().expect("capture").slots[0]
+            .renderer
+            .is_some()
+    );
+    let effects = app.take_effects();
+    assert!(!effects.iter().any(
+        |effect| matches!(effect, Effect::Alert { message, .. } if message.contains("图形设备丢失"))
+    ));
+    app.finish_capture("测试结束");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn run_overlay_interaction_frame_benchmark(
+    width: u32,
+    height: u32,
+    scale: i32,
+    text_repeat: usize,
+    uncapped: bool,
+) -> (f64, f64, usize) {
+    let window = Window::create(
+        &WindowConfig {
+            title: "Dimple frame benchmark",
+            bounds: RectI::from_xywh(0, 0, width as i32, height as i32),
+            kind: WindowKind::Overlay,
+            visible: false,
+        },
+        |_| {},
+    )
+    .expect("create hidden benchmark window");
+    let gpu = GpuContext::new().expect("GPU context");
+    let mut renderer = OverlayRenderer::new(&gpu, window.handle().raw_handle(), width, height)
+        .expect("overlay renderer");
+    let frame = Bitmap::from_bgra8(
+        width,
+        height,
+        [96u8, 100, 110, 255].repeat((width * height) as usize),
+    )
+    .expect("benchmark frame");
+    renderer.set_frame(&frame).expect("upload benchmark frame");
+
+    let mut annotations = Vec::new();
+    for index in 0..19i32 {
+        let x = 40 * scale + (index % 5) * 360 * scale;
+        let y = 40 * scale + (index / 5) * 190 * scale;
+        let style = AnnotationStyle::new(0xFFFF_3B30, 4 * scale);
+        let annotation = match index % 5 {
+            0 => Annotation::rectangle(RectI::new(x, y, x + 240 * scale, y + 110 * scale), style),
+            1 => Annotation::ellipse(RectI::new(x, y, x + 240 * scale, y + 110 * scale), style),
+            2 => Annotation::line(
+                PointI::new(x, y),
+                PointI::new(x + 240 * scale, y + 110 * scale),
+                style,
+            ),
+            3 => Annotation::pen(
+                (0..16)
+                    .map(|step| PointI::new(x + step * 15 * scale, y + (step % 4) * 24 * scale))
+                    .collect(),
+                style,
+            ),
+            _ => Annotation::highlight(
+                vec![
+                    PointI::new(x, y + 55 * scale),
+                    PointI::new(x + 240 * scale, y + 55 * scale),
+                ],
+                AnnotationStyle::new(0x66FF_EE00, 14 * scale),
+            ),
+        };
+        annotations.push(annotation);
+    }
+    let long_text =
+        "长文本交互帧基准：这是一段用于测试重绘耗时的中文与 English 混合文本，".repeat(text_repeat);
+    let (extent_width, extent_height) =
+        measure_text(&long_text, 18 * scale).expect("measure long text");
+    annotations.push(Annotation::text(
+        PointI::new(80 * scale, 840 * scale),
+        long_text,
+        18 * scale,
+        dimple_core::TextExtent::new(extent_width, extent_height),
+        AnnotationStyle::new(0xFFFF_FFFF, 1),
+    ));
+
+    let selection = RectI::new(
+        20 * scale,
+        20 * scale,
+        width as i32 - 20 * scale,
+        height as i32 - 20 * scale,
+    );
+    let handles = [
+        RectI::new(10 * scale, 10 * scale, 22 * scale, 22 * scale),
+        RectI::new(100 * scale, 100 * scale, 112 * scale, 112 * scale),
+    ];
+    let scene = || OverlayScene {
+        selection: Some(selection),
+        preview: None,
+        annotations: &annotations,
+        draft: None,
+        handles: &handles,
+        selected_outline: None,
+        pointer: None,
+        toolbar: None,
+    };
+    for _ in 0..10 {
+        if uncapped {
+            renderer
+                .render_annotated_uncapped(scene())
+                .expect("warmup frame");
+        } else {
+            renderer.render_annotated(scene()).expect("warmup frame");
+        }
+    }
+    let mut samples = Vec::with_capacity(120);
+    for _ in 0..120 {
+        let start = std::time::Instant::now();
+        if uncapped {
+            renderer
+                .render_annotated_uncapped(scene())
+                .expect("benchmark frame");
+        } else {
+            renderer.render_annotated(scene()).expect("benchmark frame");
+        }
+        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    let p50 = samples[samples.len() / 2];
+    let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
+    (p50, p95, samples.len())
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop and D3D11/DXGI; interaction frame benchmark"]
+fn overlay_interaction_frame_benchmark_with_20_annotations_and_long_text() {
+    let (p50, p95, count) = run_overlay_interaction_frame_benchmark(1920, 1080, 1, 4, false);
+    eprintln!(
+        "interaction frame benchmark 1920x1080 20 annotations + long text: P50 {p50:.2} ms, P95 {p95:.2} ms (n={count})"
+    );
+    assert!(p50.is_finite() && p95.is_finite());
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop and D3D11/DXGI; 4K interaction frame benchmark"]
+fn overlay_interaction_frame_benchmark_4k_20_annotations_and_long_text() {
+    let (p50, p95, count) = run_overlay_interaction_frame_benchmark(3840, 2160, 2, 8, false);
+    eprintln!(
+        "interaction frame benchmark 3840x2160 20 annotations + long text: P50 {p50:.2} ms, P95 {p95:.2} ms (n={count})"
+    );
+    assert!(p50.is_finite() && p95.is_finite());
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop and D3D11/DXGI; uncapped interaction frame benchmark"]
+fn overlay_interaction_frame_benchmark_without_vsync_1080p_and_4k() {
+    for (width, height, scale, text_repeat) in [(1920, 1080, 1, 4), (3840, 2160, 2, 8)] {
+        let (p50, p95, count) =
+            run_overlay_interaction_frame_benchmark(width, height, scale, text_repeat, true);
+        eprintln!(
+            "uncapped interaction frame benchmark {width}x{height} 20 annotations + long text: P50 {p50:.2} ms, P95 {p95:.2} ms (n={count})"
+        );
+        assert!(p50.is_finite() && p95.is_finite());
+    }
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop session"]
+fn oversized_text_commit_keeps_native_editor_open() {
+    let (mut app, dir) = app_with_hidden_overlay("text-commit-limit", Phase::Editing);
+    let overlay_handle = app.capture.as_ref().expect("capture").slots[0].handle;
+    app.main_handle = Some(overlay_handle);
+    app.begin_text_edit(
+        PointI::new(4, 4),
+        18,
+        AnnotationStyle::new(0xFFFF_0000, 3),
+        String::new(),
+        None,
+        None,
+    );
+    assert!(app.text_edit.is_some(), "native text editor should open");
+    app.text_edit
+        .as_ref()
+        .expect("text edit")
+        .input
+        .set_text(&"W".repeat(2000))
+        .expect("fill oversized text");
+    app.commit_text_edit();
+    assert!(
+        app.text_edit.is_some(),
+        "oversized commit must keep the editor"
+    );
+    assert!(
+        app.capture
+            .as_ref()
+            .expect("capture")
+            .document
+            .items
+            .is_empty(),
+        "oversized text must not become a primitive"
+    );
+    assert!(
+        app.capture
+            .as_ref()
+            .expect("capture")
+            .hint
+            .contains("文本过大"),
+        "unexpected hint: {}",
+        app.capture.as_ref().expect("capture").hint
+    );
+
+    app.text_edit
+        .as_ref()
+        .expect("text edit")
+        .input
+        .set_text("hello")
+        .expect("fill valid text");
+    app.commit_text_edit();
+    assert!(app.text_edit.is_none());
+    assert_eq!(
+        app.capture.as_ref().expect("capture").document.items.len(),
+        1
+    );
+    app.finish_capture("测试结束");
+    app.main_handle = None;
+    let _ = fs::remove_dir_all(&dir);
 }

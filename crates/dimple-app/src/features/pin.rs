@@ -26,8 +26,8 @@ use dimple_win::{clipboard, pin};
 use crate::app::{
     App, CopyPayload, CopyResult, Effect, MSG_PIN_CLIPBOARD_READY, MSG_PIN_COPY_READY,
     MSG_PIN_SAVE_READY, MSG_PIN_ZOOM_READY, Phase, SaveFailure, SaveResult, VK_0, VK_C, VK_D, VK_E,
-    VK_S, clamp_point, io_error_summary, normalize_png_destination, save_image_to_temp_with_cancel,
-    scale_dip,
+    VK_S, clamp_point, clear_pending_save_marker, io_error_summary, normalize_png_destination,
+    save_image_to_temp_with_cancel, scale_dip,
 };
 use crate::jobs;
 use crate::jobs::{JobHandle, JobToken};
@@ -1694,11 +1694,16 @@ impl App {
             return;
         };
         let worker_destination = destination.clone();
+        let pending_root = self.context.paths.data_dir.clone();
         let (sender, receiver) = mpsc::channel();
         let message_token = self.message_token;
         let job = jobs::spawn_cpu(move |cancel| {
-            let result =
-                save_image_to_temp_with_cancel(source.as_ref(), &worker_destination, Some(&cancel));
+            let result = save_image_to_temp_with_cancel(
+                source.as_ref(),
+                &worker_destination,
+                Some(&cancel),
+                Some(&pending_root),
+            );
             let temporary = result.as_ref().ok().cloned();
             if sender.send(result).is_ok() {
                 if let Err(error) =
@@ -1707,7 +1712,8 @@ impl App {
                     log::warn!("failed to wake UI after saving pin image: {error}");
                 }
             } else if let Some(temporary) = temporary {
-                let _ = fs::remove_file(temporary);
+                let _ = fs::remove_file(&temporary);
+                clear_pending_save_marker(&pending_root, &temporary);
             }
         });
         self.pending_pin_save = Some(PendingPinSave {
@@ -1742,10 +1748,12 @@ impl App {
             Ok(temporary) => {
                 if let Err(error) = fs::rename(&temporary, &destination) {
                     let _ = fs::remove_file(&temporary);
+                    clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
                     let summary = io_error_summary(&error);
                     self.pin_operation_failed(&format!("保存贴图失败：{summary}"));
                     return;
                 }
+                clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
                 self.last_save_dir = destination.parent().map(Path::to_path_buf);
                 let file_name = destination
                     .file_name()
@@ -1822,7 +1830,8 @@ impl App {
         if let Some(saving) = self.pending_pin_save.take() {
             saving.job.cancel();
             if let Ok(Ok(temporary)) = saving.receiver.try_recv() {
-                let _ = fs::remove_file(temporary);
+                let _ = fs::remove_file(&temporary);
+                clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
             }
         }
     }

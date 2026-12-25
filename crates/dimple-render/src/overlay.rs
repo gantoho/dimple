@@ -577,6 +577,23 @@ impl OverlayRenderer {
     /// so the preview matches copied/saved pixels; handles, outline and pointer
     /// assist are overlay-only visuals and never become part of the output.
     pub fn render_annotated(&mut self, scene: OverlayScene<'_>) -> Result<(), RenderError> {
+        self.draw_annotated(scene)?;
+        self.present(1)
+    }
+
+    /// Draws the overlay without vertical sync (swap chain sync interval 0).
+    /// Used only for frame-time diagnostics where `Present(1)` is dominated by
+    /// the display refresh rate; normal rendering always uses
+    /// [`Self::render_annotated`].
+    pub fn render_annotated_uncapped(
+        &mut self,
+        scene: OverlayScene<'_>,
+    ) -> Result<(), RenderError> {
+        self.draw_annotated(scene)?;
+        self.present(0)
+    }
+
+    fn draw_annotated(&mut self, scene: OverlayScene<'_>) -> Result<(), RenderError> {
         let OverlayScene {
             selection,
             preview,
@@ -749,9 +766,12 @@ impl OverlayRenderer {
             }
         }
         draw_scope.finish()?;
+        Ok(())
+    }
 
+    fn present(&mut self, sync_interval: u32) -> Result<(), RenderError> {
         // SAFETY: Present is called on the UI thread with a valid swap chain.
-        let present = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
+        let present = unsafe { self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)) };
         present.ok().context("IDXGISwapChain1::Present")?;
         Ok(())
     }

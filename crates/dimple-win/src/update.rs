@@ -9,9 +9,9 @@
 //! SHA256 of the downloaded zip, swaps the exe at the running image's path
 //! and restarts the app.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use windows::Win32::Foundation::CloseHandle;
@@ -30,6 +30,15 @@ use crate::error::{WinError, WinResultExt};
 
 const API_LATEST: &str = "https://api.github.com/repos/gantoho/dimple/releases/latest";
 const MAX_REDIRECTS: usize = 5;
+/// Failure receipt written by the detached updater when hashing, extraction,
+/// replacement or restart fails. Read and removed on the next launch so the
+/// user sees why the previous update did not complete.
+pub const UPDATE_RESULT_FILE: &str = "update-result.txt";
+
+/// Path of the updater failure receipt inside the update cache directory.
+pub fn update_result_path(directory: &Path) -> PathBuf {
+    directory.join(UPDATE_RESULT_FILE)
+}
 
 #[derive(Debug, Deserialize)]
 struct ReleaseDto {
@@ -104,7 +113,12 @@ pub fn check_for_update(current: &str) -> Result<Option<ReleaseInfo>, WinError> 
     if !(200..300).contains(&status) {
         return Err(WinError::update(format!("检查失败：HTTP {status}")));
     }
-    let release: ReleaseDto = serde_json::from_slice(&body)
+    parse_release(&body, current)
+}
+
+/// Parses a release payload and selects the assets for a newer stable release.
+fn parse_release(body: &[u8], current: &str) -> Result<Option<ReleaseInfo>, WinError> {
+    let release: ReleaseDto = serde_json::from_slice(body)
         .map_err(|error| WinError::update(format!("无法解析发布信息：{error}")))?;
     if release.prerelease {
         return Ok(None);
@@ -171,30 +185,21 @@ fn host_of(url: &str) -> &str {
 
 /// Spawns the detached updater: waits for `pid` to exit, verifies the zip
 /// against the `.sha256` sidecar, replaces the exe at `exe_path` and restarts
-/// it. Failures keep the existing installation untouched.
+/// it. Failures keep the existing installation untouched and leave a receipt
+/// in the update cache so the next launch can explain what went wrong.
 pub fn spawn_updater(
     pid: u32,
     zip_path: &Path,
     sha256_file: &Path,
     exe_path: &Path,
 ) -> Result<(), WinError> {
-    // One inline command; no script files are written to disk.
-    let command = format!(
-        "-NoProfile -ExecutionPolicy Bypass -Command \"\
-$ErrorActionPreference = 'Stop'; try {{ \
-while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}; \
-$zip = '{zip}'; $sha = (Get-Content '{sha}').Split(' ')[0].Trim(); \
-if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) {{ exit 2 }}; \
-$tmp = Join-Path $env:TEMP ('dimple-update-' + [guid]::NewGuid().ToString('N')); \
-Expand-Archive -Path $zip -DestinationPath $tmp -Force; \
-Move-Item (Join-Path $tmp 'dimple.exe') '{exe}' -Force; \
-Remove-Item $tmp -Recurse -Force; \
-Start-Process '{exe}' }} catch {{ exit 3 }}\"",
-        pid = pid,
-        zip = native_path(zip_path),
-        sha = native_path(sha256_file),
-        exe = native_path(exe_path),
-    );
+    let result_directory = zip_path
+        .parent()
+        .ok_or_else(|| WinError::invalid("update archive path"))?;
+    let result_path = update_result_path(result_directory);
+    // Drop any stale receipt from an earlier attempt before handing off.
+    let _ = fs::remove_file(&result_path);
+    let command = build_updater_command(pid, zip_path, sha256_file, exe_path, &result_path);
     let mut cmdline: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
     // Resolve Windows PowerShell by its fixed system location; CreateProcess
     // does not reliably locate a bare `powershell.exe` through PATH.
@@ -239,6 +244,37 @@ Start-Process '{exe}' }} catch {{ exit 3 }}\"",
         let _ = CloseHandle(info.hThread);
     }
     Ok(())
+}
+
+/// Inline PowerShell updater. Every failure path writes a short receipt and
+/// exits non-zero so the next launch can report the reason; only a full
+/// replacement reaches `Start-Process`.
+fn build_updater_command(
+    pid: u32,
+    zip_path: &Path,
+    sha256_file: &Path,
+    exe_path: &Path,
+    result_path: &Path,
+) -> String {
+    format!(
+        "-NoProfile -ExecutionPolicy Bypass -Command \"\
+$ErrorActionPreference = 'Stop'; try {{ \
+while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}; \
+$result = '{result}'; $zip = '{zip}'; $sha = (Get-Content '{sha}').Split(' ')[0].Trim(); \
+if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) {{ \
+Set-Content -LiteralPath $result -Value 'sha256-mismatch' -Encoding UTF8 -ErrorAction SilentlyContinue; exit 2 }}; \
+$tmp = Join-Path $env:TEMP ('dimple-update-' + [guid]::NewGuid().ToString('N')); \
+Expand-Archive -Path $zip -DestinationPath $tmp -Force; \
+Move-Item (Join-Path $tmp 'dimple.exe') '{exe}' -Force; \
+Remove-Item $tmp -Recurse -Force; \
+Start-Process '{exe}' }} catch {{ \
+try {{ Set-Content -LiteralPath $result -Value ('failed: ' + $_.Exception.Message) -Encoding UTF8 -ErrorAction SilentlyContinue }} catch {{}}; exit 3 }}\"",
+        pid = pid,
+        result = native_path(result_path),
+        zip = native_path(zip_path),
+        sha = native_path(sha256_file),
+        exe = native_path(exe_path),
+    )
 }
 
 fn native_path(path: &Path) -> String {
@@ -465,5 +501,262 @@ mod tests {
             resolve_location(base, "sibling.zip"),
             "https://github.com/gantoho/dimple/releases/download/v0.1.3/sibling.zip"
         );
+    }
+
+    #[test]
+    fn release_parsing_selects_assets_and_rejects_incomplete_payloads() {
+        let release = br#"{
+            "tag_name": "v0.2.0",
+            "prerelease": false,
+            "assets": [
+                { "name": "dimple-0.2.0-windows-x64.zip", "browser_download_url": "https://example.test/a.zip" },
+                { "name": "dimple-0.2.0-windows-x64.zip.sha256", "browser_download_url": "https://example.test/a.sha" }
+            ]
+        }"#;
+        let selected = parse_release(release, "0.1.9")
+            .expect("release parses")
+            .expect("newer release");
+        assert_eq!(selected.version, "0.2.0");
+        assert_eq!(selected.zip_url, "https://example.test/a.zip");
+        assert_eq!(selected.sha256_url, "https://example.test/a.sha");
+
+        let same_version = parse_release(release, "0.2.0").expect("same version parses");
+        assert!(same_version.is_none());
+
+        let prerelease = br#"{
+            "tag_name": "v0.2.0",
+            "prerelease": true,
+            "assets": [
+                { "name": "dimple-0.2.0-windows-x64.zip", "browser_download_url": "https://example.test/a.zip" },
+                { "name": "dimple-0.2.0-windows-x64.zip.sha256", "browser_download_url": "https://example.test/a.sha" }
+            ]
+        }"#;
+        assert!(
+            parse_release(prerelease, "0.1.9")
+                .expect("prerelease parses")
+                .is_none()
+        );
+
+        let missing_zip = br#"{
+            "tag_name": "v0.2.0",
+            "prerelease": false,
+            "assets": [
+                { "name": "dimple-0.2.0-windows-x64.zip.sha256", "browser_download_url": "https://example.test/a.sha" }
+            ]
+        }"#;
+        assert!(parse_release(missing_zip, "0.1.9").is_err());
+
+        let missing_sha = br#"{
+            "tag_name": "v0.2.0",
+            "prerelease": false,
+            "assets": [
+                { "name": "dimple-0.2.0-windows-x64.zip", "browser_download_url": "https://example.test/a.zip" }
+            ]
+        }"#;
+        assert!(parse_release(missing_sha, "0.1.9").is_err());
+
+        assert!(parse_release(b"not json", "0.1.9").is_err());
+    }
+
+    #[test]
+    fn updater_command_stops_on_errors_and_writes_failure_receipts() {
+        let zip = Path::new("C:/tmp/dimple-0.2.0-windows-x64.zip");
+        let sha = Path::new("C:/tmp/dimple-0.2.0-windows-x64.zip.sha256");
+        let exe = Path::new("C:/tmp's/dimple.exe");
+        let result = update_result_path(Path::new("C:/tmp"));
+        let command = build_updater_command(4242, zip, sha, exe, &result);
+        assert!(command.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(command.contains("Get-Process -Id 4242"));
+        assert!(command.contains("Get-FileHash $zip -Algorithm SHA256"));
+        assert!(command.contains("sha256-mismatch"));
+        assert!(command.contains("Set-Content -LiteralPath $result"));
+        assert!(command.contains("failed: "));
+        assert!(command.contains("exit 2"));
+        assert!(command.contains("exit 3"));
+        assert!(command.contains("C:/tmp's/dimple.exe".replace('\'', "''").as_str()));
+        assert!(command.contains("Start-Process"));
+        assert_eq!(result, PathBuf::from("C:/tmp").join(UPDATE_RESULT_FILE));
+    }
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join("..")
+                    .join("target")
+                    .join("test-tmp")
+            });
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!(
+            "dimple-updater-test-{}-{stamp}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create updater test directory");
+        dir
+    }
+
+    /// A PID that already exited so the updater script skips its wait loop.
+    fn finished_pid() -> u32 {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit"])
+            .spawn()
+            .expect("spawn short-lived helper process");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
+    fn powershell_output(script: &str) -> String {
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .expect("run powershell");
+        assert!(
+            output.status.success(),
+            "powershell failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn sha256_of(path: &Path) -> String {
+        let script = format!(
+            "(Get-FileHash -LiteralPath '{}' -Algorithm SHA256).Hash.ToLowerInvariant()",
+            native_path(path)
+        );
+        powershell_output(&script).to_lowercase()
+    }
+
+    fn wait_for_failure_receipt(path: &Path) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Ok(text) = fs::read_to_string(path) {
+                let receipt = text.trim_start_matches('\u{feff}').trim().to_owned();
+                if !receipt.is_empty() {
+                    return receipt;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "updater did not leave a failure receipt at {}",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    #[ignore = "spawns the real PowerShell updater; run during fault-injection verification"]
+    fn updater_script_records_sha_mismatch_without_touching_exe() {
+        let dir = temp_test_dir("sha-mismatch");
+        let zip = dir.join("dimple-0.2.0-windows-x64.zip");
+        let sha = dir.join("dimple-0.2.0-windows-x64.zip.sha256");
+        let exe = dir.join("dimple.exe");
+        fs::write(&zip, b"corrupt download payload").expect("write zip");
+        fs::write(
+            &sha,
+            format!("{}  dimple-0.2.0-windows-x64.zip\n", "0".repeat(64)),
+        )
+        .expect("write sha");
+        fs::write(&exe, b"old exe").expect("write old exe");
+
+        spawn_updater(finished_pid(), &zip, &sha, &exe).expect("spawn updater");
+        let receipt = wait_for_failure_receipt(&update_result_path(&dir));
+        assert!(
+            receipt.contains("sha256-mismatch"),
+            "unexpected receipt: {receipt}"
+        );
+        assert_eq!(fs::read(&exe).expect("read old exe"), b"old exe");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "spawns the real PowerShell updater; run during fault-injection verification"]
+    fn updater_script_records_extract_failure_for_corrupt_archive() {
+        let dir = temp_test_dir("extract-failure");
+        let zip = dir.join("dimple-0.2.0-windows-x64.zip");
+        let sha = dir.join("dimple-0.2.0-windows-x64.zip.sha256");
+        let exe = dir.join("dimple.exe");
+        fs::write(&zip, b"not a valid zip archive").expect("write corrupt zip");
+        let hash = sha256_of(&zip);
+        fs::write(&sha, format!("{hash}  dimple-0.2.0-windows-x64.zip\n")).expect("write sha");
+        fs::write(&exe, b"old exe").expect("write old exe");
+
+        spawn_updater(finished_pid(), &zip, &sha, &exe).expect("spawn updater");
+        let receipt = wait_for_failure_receipt(&update_result_path(&dir));
+        assert!(
+            receipt.starts_with("failed:"),
+            "unexpected receipt: {receipt}"
+        );
+        assert!(!receipt.contains("sha256-mismatch"));
+        assert_eq!(fs::read(&exe).expect("read old exe"), b"old exe");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "spawns the real PowerShell updater; run during fault-injection verification"]
+    fn updater_script_records_replace_failure_when_exe_is_locked() {
+        let dir = temp_test_dir("exe-locked");
+        let source_dir = dir.join("source");
+        fs::create_dir_all(&source_dir).expect("create source dir");
+        let source_exe = source_dir.join("dimple.exe");
+        fs::write(&source_exe, b"new exe").expect("write new exe");
+        let zip = dir.join("dimple-0.2.0-windows-x64.zip");
+        let compress = format!(
+            "Compress-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+            native_path(&source_exe),
+            native_path(&zip)
+        );
+        let _ = powershell_output(&compress);
+        let sha = dir.join("dimple-0.2.0-windows-x64.zip.sha256");
+        let hash = sha256_of(&zip);
+        fs::write(&sha, format!("{hash}  dimple-0.2.0-windows-x64.zip\n")).expect("write sha");
+        let exe = dir.join("dimple.exe");
+        fs::write(&exe, b"old exe").expect("write old exe");
+
+        // Hold the installed exe without FILE_SHARE_DELETE so Move-Item fails.
+        let ready = dir.join("locked.ready");
+        let stop = dir.join("locked.stop");
+        let lock_script = format!(
+            "$fs = [System.IO.File]::Open('{exe}','Open','ReadWrite','Read'); \
+Set-Content -LiteralPath '{ready}' -Value 'locked'; \
+while (-not (Test-Path -LiteralPath '{stop}')) {{ Start-Sleep -Milliseconds 50 }}; \
+$fs.Close()",
+            exe = native_path(&exe),
+            ready = native_path(&ready),
+            stop = native_path(&stop),
+        );
+        let mut locker = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &lock_script])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn exe locker");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "exe locker never became ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        spawn_updater(finished_pid(), &zip, &sha, &exe).expect("spawn updater");
+        let receipt = wait_for_failure_receipt(&update_result_path(&dir));
+        let _ = fs::write(&stop, b"stop");
+        let status = locker.wait().expect("wait for exe locker");
+        assert!(status.success());
+        assert!(
+            receipt.starts_with("failed:"),
+            "unexpected receipt: {receipt}"
+        );
+        assert_eq!(fs::read(&exe).expect("read old exe"), b"old exe");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,15 +7,49 @@
 
 | 环境 | 状态 | 备注 |
 | --- | --- | --- |
-| Windows 11（build 26300，x64，100% 缩放） | ✅ 实测 | 本机参考环境；全部交互路径与故障注入在此完成 |
-| Windows 10 1809 x64（最低支持） | ⏳ 待测 | 重点：WinHTTP/更新通道、D2D/WIC 路径 |
-| Windows 10 22H2 x64 | ⏳ 待测 | |
-| Windows 11 混合 DPI 多屏（100%+150%） | ⏳ 待测 | v1 单屏框选；验证遮罩逐屏与工具栏 DPI |
-| 负坐标多屏（左侧/上侧副屏） | ⏳ 待测 | 坐标平移与贴图回落 |
-| 任务栏置顶/侧置/自动隐藏 | ⏳ 待测 | 工具栏避让 |
-| Explorer 重启后托盘重建 | ⏳ 待测 | 托盘再注册路径已有错误提示 |
-| 远程桌面 / HDR / 缩放模式切换 | ⏳ 待测 | 已知限制见发布说明 |
+| Windows 11（build 26300，x64，100% 缩放） | ✅ 实测 | 本机参考环境（NVIDIA GeForce GTX 1060 6GB + OrayIddDriver 1920×1080）；全部交互路径与可执行故障注入在此完成 |
+| Windows 10 1809 x64（最低支持） | ⏳ 待测 | 重点：WinHTTP/更新通道、D2D/WIC 路径；当前本机无该环境 |
+| Windows 10 22H2 x64 | ⏳ 待测 | 当前本机无该环境（安装器历史验证见 §5） |
+| Windows 11 混合 DPI 多屏（100%+150%） | ⏳ 待测 | v1 单屏框选；验证遮罩逐屏与工具栏 DPI；当前仅单屏 1920×1080 |
+| 负坐标多屏（左侧/上侧副屏） | ⏳ 待测 | 坐标平移与贴图回落；当前无副屏 |
+| 任务栏置顶/侧置/自动隐藏 | ⏳ 待测 | 工具栏避让；需更改系统任务栏设置 |
+| Explorer 重启后托盘重建 | ⏳ 待测 | 托盘再注册路径已有错误提示；避免中断当前桌面会话未执行 |
+| 远程桌面 / HDR / 缩放模式切换 | ⏳ 待测 | 已知限制见发布说明；当前为本地显示会话 |
 | UAC 安全桌面切换 | ⏳ 待测 | 焦点转移取消应覆盖；需人工触发 UAC |
+
+### 1.1 桌面依赖 ignored 测试执行记录
+
+执行时间：2026-12-26；环境：上表 Windows 11 build 26300（交互式桌面、NVIDIA GTX 1060 + Oray 1920×1080）；命令：
+
+```text
+cargo test --workspace --locked -- --ignored --test-threads=1 --nocapture
+```
+
+结果：**21 passed、0 failed**（`dimple-app` 7、`tests/overlay_rebuild.rs` 1、`dimple-win` 13；含 2026-12-26 按 T-08 新增的 `single_instance::tests::concurrent_forwarded_commands_are_acked_and_processed_once`）；之后新增 4 项桌面 ignored 测试（4K 基准、非 vsync 基准、热键冲突解除重绑、显示/DPI 消息注入）均在隔离 release 测试构建（`CARGO_TARGET_DIR=target/release-verify`）通过；当前 ignored 总数为 25（`dimple-app` 10、集成 1、`dimple-win` 14）。同日复跑 `dimple-app` ignored（`--skip immediate_hotkey_recording_applies_and_defers_conflict_reminder`）：**9 passed、0 failed**（包含 4K/非 vsync 基准与新增冲突重绑测试）。**整轮复跑前必须退出其他 Dimple 实例**：若用户实例正在托盘运行并占用默认全局热键，`immediate_hotkey_recording_applies_and_defers_conflict_reminder` 的初始冲突断言会失败（2026-12-26 复跑时遇到，未终止用户实例）。
+
+- `dimple-app`：`display_or_dpi_change_during_copy_or_save_clears_real_capture`、`hotkey_conflict_clears_and_rebinds_after_activation_when_chord_is_released`、`immediate_hotkey_recording_applies_and_defers_conflict_reminder`、`mosaic_sync_never_bakes_upper_layers_and_refreshes_on_lower_edits`、`overlay_draw_error_closes_draw_scope_and_keeps_renderer_usable`、`overlay_interaction_frame_benchmark_with_20_annotations_and_long_text`（P50 16.69 ms / P95 16.88 ms）、`overlay_interaction_frame_benchmark_4k_20_annotations_and_long_text`（P50 16.68 ms / P95 16.86 ms）、`overlay_interaction_frame_benchmark_without_vsync_1080p_and_4k`（1080p P50 0.25 ms / P95 0.42 ms；4K P50 0.64 ms / P95 0.93 ms）、`overlay_rebuild_discards_renderers_and_repaints_from_cpu_frame`、`oversized_text_commit_keeps_native_editor_open`。
+- `dimple-app` 集成测试：`gpu_stack_can_be_rebuilt_from_the_cpu_frame`。
+- `dimple-win`：`capture_gdi::captures_each_monitor_with_matching_dimensions`、`clipboard::{clipboard_race_stress_never_overwrites_newer_content, publish_image_rejects_sequence_changed_while_waiting_for_clipboard_lock}`、`monitor::enumerates_at_least_one_monitor_with_valid_geometry`、`single_instance::concurrent_forwarded_commands_are_acked_and_processed_once`、`text_input::text_input_grows_with_content_without_wrapping`、`update::{updater_script_records_extract_failure_for_corrupt_archive, updater_script_records_replace_failure_when_exe_is_locked, updater_script_records_sha_mismatch_without_touching_exe}`、`window::{display_and_dpi_messages_are_queued_for_overlay_windows, owned_window_reports_its_owner, pin_double_click_is_queued_while_other_windows_keep_mouse_down}`、`window_elements::detects_child_controls_inside_a_real_window`、`window_regions::includes_a_visible_top_level_window`。
+
+说明：本记录为固定本机手动触发的自动验证，证明这些桌面依赖测试在当前环境可运行且通过；CI 的 `windows-latest` 仍只跑默认测试集，交互式桌面 runner 的定期执行尚未接入。桌面测试未覆盖的真实环境项继续在 §1 标待测。
+
+### 1.2 2026-12-26 实机专项验证记录（T-03～T-11）
+
+使用 v0.1.9 release 测试副本（普通用户目录）、隔离启动参数与测试配置；测试前备份 `%LOCALAPPDATA%\Dimple`，测试后已恢复原配置、日志与数据文件。
+
+| ID | 结果 | 实际观察与证据 |
+| --- | --- | --- |
+| T-03 | 自动通过（真实网络待复核） | `update_download_while_editing_defers_install_and_keeps_prepared` 增加设置页 `update_label` 断言并通过：Selecting/Editing/Copying/Saving 阶段下载完成不打断会话、不丢文档，结束后可“重启并安装”。真实 GitHub Release 下载完成时机未在本机注入（当前无更高版本资产）。 |
+| T-04 | 部分通过 | 原生“Dimple 启动”模态弹窗显示期间注入全局 `Alt+Q`：关闭弹窗后未出现 `Dimple 截图` 窗口（模态期间热键被忽略）；`Esc` 只关闭模态、应用继续存活；托盘/主窗口仍可经 `--settings` 到达。队列保活/模态过滤单测通过。新增 `app::tests::background_task_completion_is_consumed_while_modal_scope_is_active` 通过：`ModalScope` 生效期间更新下载完成消息仍被消费（`pending_update` 清空、`update_busy=false`、按钮与设置标签为“重启并安装 v0.2.0”）。真实保存对话框打开期间后台任务完成、托盘/贴图/历史弹出菜单期间按全局热键的实机回归仍待手测。 |
+| T-05 | 通过 | ① `schema_version: 2`：启动弹出“Dimple 启动”提示“配置文件来自更高版本（schema_version 2），本次以默认设置启动，未修改原配置。”，配置文件 SHA256 与测试前一致；六项热键与托盘正常注册。② `settings.json` 为不可读目录：弹出“无法读取配置文件（PermissionDenied），本次以默认设置启动。”，路径类型与内容未被改写，托盘/热键仍正常注册。测试后已恢复原配置。 |
+| T-06 | 部分通过 | 新增 `dimple-render gpu::tests::{falls_back_to_warp_when_hardware_creation_fails, reports_both_driver_errors_when_warp_fails_too}` 通过：硬件创建失败时回退 WARP（`is_software()==true`），硬件与 WARP 均失败时返回 `DeviceUnavailable` 且保留双方原因；既有 `can_create_a_warp_device_stack` 在当前参考机真实创建 WARP 设备通过。真实 TDR/设备移除、硬件适配器实际创建失败注入与运行中 WARP 失效需专项测试机（E6），未执行。 |
+| T-07 | 部分通过 | 新增 ignored `dimple-win window::tests::display_and_dpi_messages_are_queued_for_overlay_windows` 通过：向真实隐藏 Overlay/Toolbar/Pin/Canvas/HistoryPanel 窗口发送 `WM_DISPLAYCHANGE` 与 `WM_DPICHANGED`（120 DPI），均入队产生 `DisplayChanged` / `DpiChanged { dpi: 120 }`；配合 `app::tests::display_or_dpi_change_during_copy_or_save_clears_real_capture` 覆盖 Copying/Saving 收到事件后清空真实 capture 且迟到完成不复活编辑。通过系统设置实际修改分辨率/DPI 与混合 DPI 场景仍待手测（E1/E5）。 |
+| T-08 | 通过（真实窗口消息路径） | 新增 ignored 测试 `single_instance::tests::concurrent_forwarded_commands_are_acked_and_processed_once`：真实隐藏 `Dimple` 窗口上双线程并发 `deliver_command(--settings/--capture)`，两条命令均收到 ACK，且隐藏消息循环各处理一次、无丢失无重复。`cargo test ... --ignored --exact ...` 通过。 |
+| T-09 | 部分通过 | 辅助进程占用全部六项默认热键后启动应用：原生启动弹窗列出六项“注册失败：RegisterHotKey: 热键已注册。 (0x80070581)”；关闭弹窗后应用存活、托盘/主窗口可用（`--settings` 退出码 0）；日志记录六项冲突标记。六项键帽在界面上的持续“快捷键冲突”文字仍未单独截图确认。新增 ignored `app::tests::hotkey_conflict_clears_and_rebinds_after_activation_when_chord_is_released` 通过：真实 `RegisterHotKey` 冲突登记后，释放占用并触发主窗口 `Activated { active: true }` 会清除冲突标记并重新注册（再尝试外部注册失败，证明应用已持有）。 |
+| T-10 | 通过 | 截图选区后使用文本工具输入 10 行中英文混合文本，`Ctrl+Enter` 提交、`Esc` 结束会话，等待 30 秒：隐藏托盘基线私有工作集 3.50 MiB / 工作集 16.51 MiB；会话结束 30 秒后私有工作集 **10.30 MiB** / 工作集 40.82 MiB，≤25 MiB 预算；已记录到 `docs/BENCHMARKS.md`。 |
+| T-11 | 部分通过 | 隐藏交换链基准：1920×1080 与 3840×2160（20 标注 + 长文本）`Present(1)` 均 P50 16.68–16.69 ms / P95 16.86–16.88 ms（受 60Hz vsync 下限主导）；新增非 vsync 基准 `overlay_interaction_frame_benchmark_without_vsync_1080p_and_4k`（`Present(0)`，不含 GPU 完成等待）：1080p P50 0.25 ms / P95 0.42 ms，4K P50 0.64 ms / P95 0.93 ms；均记录 `docs/BENCHMARKS.md`。真实 4K 显示器/多屏/独立 GPU 显示路径与 GPU 计时仍待硬件环境。 |
+
+T-01/T-02 阻塞：经 GitHub API 查询最新 Release 仍为 v0.1.8（低于本机 v0.1.9），需先发布 v0.1.9 真实资产后再执行端到端更新与只读目录失败回执验证。
 
 ## 2. 功能回归清单（发布前人工过一遍）
 
@@ -44,15 +78,18 @@
 | **更新：HTTP 5xx** | 自动重试一次，仍失败则显示原因 | ✅ 实测（CDN 偶发 500，重试后成功） |
 | **更新：跨主机重定向** | 逐跳跟随至 CDN | ✅ 实测（真实 v0.1.2 资产全流程：下载→校验→替换→重启） |
 | **更新：地址不可达/解析失败** | 显示原因，不影响其他功能 | ✅ 实测（错误文案含 HTTP 状态与主机名） |
-| 设备丢失 / WARP 回退 / 抓屏失败 | 按 M2 错误矩阵提示并可重试 | ⏳ 待注入 |
-| 剪贴板序号竞争（准备期间被改写） | 不覆盖，提示重试 | ⏳ 待注入（代码有守卫，需时序注入） |
-| 热键全部冲突（含贴图热键） | 两项均提示；主窗口与托盘可用 | ⏳ 待注入 |
+| 设备丢失 / WARP 回退 / 抓屏失败 | 按 M2 错误矩阵提示并可重试 | ⏳ 真实 TDR/WARP 待注入；隐藏遮罩重建后重绘、WARP 回退策略（硬件失败回退、双失败保留原因）与真实 WARP 设备创建已自动验证（§1.2 T-06） |
+| 剪贴板序号竞争（准备期间被改写） | 不覆盖，提示重试 | ✅ 实测：真实剪贴板 1000 次持锁并发写入注入，发布均返回 `Changed`，0 次覆盖 |
+| 更新失败（SHA256 不符 / 解压失败 / exe 被占用） | 旧 exe 保留，失败回执写入，下次启动提示未完成及原因 | ✅ 实测：隔离目录真实 PowerShell 更新器失败注入通过 |
+| 配置文件为更高 schema 或无法读取 | 内存默认设置启动、不覆盖原文件、启动原生提示 | ✅ 实测（单测 + 真实 exe 启动：T-05，原文件未改、原生提示可见） |
+| 热键全部冲突（含贴图热键） | 两项均提示；主窗口与托盘可用 | ✅ 实测（T-09：六项失败启动弹窗列全、应用/托盘/主窗口可用；冲突解除后激活重绑由 ignored 测试覆盖；键帽视觉待手测） |
 
 ## 4. 结论
 
-- 已注入的 9 项错误路径行为均符合交互规范，未发现数据丢失；
+- 已注入并记录的配置损坏、剪贴板占用/并发竞争、热键冲突、焦点转移、显示器拓扑变化、更新失败（SHA256/解压/exe 占用）、配置降级等错误路径行为均符合交互规范，未发现数据丢失；
 - 配置损坏恢复在一次真实事故（测试脚本写入 BOM）中被自然触发并按设计工作；
-- 待测项集中在环境矩阵与硬件相关故障注入，建议在发 1.0 前按第 1 节逐行补齐。
+- 2026-12-26 已在交互桌面本机跑通整轮 21 项 ignored 测试（见 §1.1），其中包含更新器真实失败三注入、1000 次剪贴板竞争注入、隐藏遮罩 GPU 重建/拓扑取消、马赛克同步、超限文本与绘制错误恢复；之后新增 4 项桌面 ignored 测试（4K/非 vsync 基准、热键冲突解除重绑、真实窗口 `WM_DISPLAYCHANGE`/`WM_DPICHANGED` 消息注入）均在 release 测试构建通过，当前 ignored 共 25 项；本轮另补默认测试覆盖模态期间后台任务完成消费与 WARP 回退/双失败策略；
+- 待测项集中在无法在当前单机/无管理员环境覆盖的矩阵项（Windows 10 1809/22H2、混合 DPI 多屏、负坐标副屏、任务栏模式、Explorer 重启、RDP/HDR、UAC、真实 TDR/WARP、真实 Release 端到端更新），建议在发布前按第 1 节逐行补齐或明确保留为已知限制。
 
 ## 5. 安装器集成验证（2026-12-22）
 

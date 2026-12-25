@@ -37,8 +37,8 @@ use crate::app::{
     App, CopyPayload, Effect, GraphicsFailure, MSG_CAPTURE_READY, MSG_COPY_READY, MSG_SAVE_READY,
     MSG_WINDOW_REFINED, Phase, SaveFailure, SavingState, VK_A, VK_C, VK_D, VK_DELETE, VK_DOWN,
     VK_ESCAPE, VK_F, VK_I, VK_LEFT, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_T, VK_UP, VK_W, VK_Y,
-    VK_Z, clamp_point, io_error_summary, normalize_png_destination, path_label,
-    save_image_to_temp_with_cancel, scale_dip,
+    VK_Z, clamp_point, clear_pending_save_marker, io_error_summary, normalize_png_destination,
+    path_label, save_image_to_temp_with_cancel, scale_dip,
 };
 use crate::jobs;
 use crate::jobs::JobHandle;
@@ -646,25 +646,32 @@ impl App {
         for attempt in 0..2 {
             match self.render_overlay(index) {
                 Ok(()) => return,
-                Err(GraphicsFailure::Render(error)) if error.is_device_lost() && attempt == 0 => {
-                    log::warn!("overlay graphics device lost; rebuilding: {error}");
-                    if let Err(recovery_error) = self.rebuild_gpu_after_loss() {
-                        self.fail_capture_for_graphics_loss(&recovery_error);
-                        return;
-                    }
-                }
                 Err(error) => {
-                    let lost = matches!(
+                    let device_lost = matches!(
                         &error,
                         GraphicsFailure::Render(render_error) if render_error.is_device_lost()
                     );
-                    log::warn!("overlay render failed: {error}");
-                    if lost {
-                        self.fail_capture_for_graphics_loss(&error.to_string());
-                    } else {
-                        self.show_capture_hint("遮罩绘制失败，请重试或按 Esc 取消。".to_owned());
+                    match overlay_paint_action(device_lost, attempt) {
+                        OverlayPaintAction::RetryAfterRebuild => {
+                            log::warn!("overlay graphics device lost; rebuilding: {error}");
+                            if let Err(recovery_error) = self.rebuild_gpu_after_loss() {
+                                self.fail_capture_for_graphics_loss(&recovery_error);
+                                return;
+                            }
+                        }
+                        OverlayPaintAction::FailDeviceLost => {
+                            log::warn!("overlay render failed: {error}");
+                            self.fail_capture_for_graphics_loss(&error.to_string());
+                            return;
+                        }
+                        OverlayPaintAction::ShowHint => {
+                            log::warn!("overlay render failed: {error}");
+                            self.show_capture_hint(
+                                "遮罩绘制失败，请重试或按 Esc 取消。".to_owned(),
+                            );
+                            return;
+                        }
                     }
-                    return;
                 }
             }
         }
@@ -1826,9 +1833,14 @@ impl App {
         log::info!("save requested");
 
         let message_token = self.message_token;
+        let pending_root = self.context.paths.data_dir.clone();
         let job = jobs::spawn_cpu(move |cancel| {
-            let result =
-                save_image_to_temp_with_cancel(&cropped, &worker_destination, Some(&cancel));
+            let result = save_image_to_temp_with_cancel(
+                &cropped,
+                &worker_destination,
+                Some(&cancel),
+                Some(&pending_root),
+            );
             let temporary = result.as_ref().ok().cloned();
             if sender.send(result).is_ok() {
                 if let Err(error) = main_handle.post_app_message(MSG_SAVE_READY, message_token, 0) {
@@ -1836,7 +1848,8 @@ impl App {
                 }
             } else if let Some(temporary) = temporary {
                 // The UI abandoned this save before receiving the result.
-                let _ = fs::remove_file(temporary);
+                let _ = fs::remove_file(&temporary);
+                clear_pending_save_marker(&pending_root, &temporary);
             }
         });
         self.pending_save = Some(SavingState {
@@ -1878,6 +1891,7 @@ impl App {
             match result {
                 Ok(temporary) => {
                     let _ = fs::remove_file(&temporary);
+                    clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
                 }
                 Err(failure) => log::info!("save ended while canceling: {}", failure.detail),
             }
@@ -1893,6 +1907,7 @@ impl App {
             Ok(temporary) => {
                 if let Err(error) = fs::rename(&temporary, &destination) {
                     let _ = fs::remove_file(&temporary);
+                    clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
                     let summary = io_error_summary(&error).to_owned();
                     let detail = format!(
                         "failed to commit save {} -> {}: {error}",
@@ -1902,6 +1917,7 @@ impl App {
                     self.save_failed(SaveFailure::new(summary, detail));
                     return;
                 }
+                clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
                 self.last_save_dir = destination.parent().map(Path::to_path_buf);
                 let file_name = destination
                     .file_name()
@@ -2043,7 +2059,8 @@ impl App {
         if let Some(saving) = self.pending_save.take() {
             saving.job.cancel();
             if let Ok(Ok(temporary)) = saving.receiver.try_recv() {
-                let _ = fs::remove_file(temporary);
+                let _ = fs::remove_file(&temporary);
+                clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
             }
         }
     }
@@ -2057,7 +2074,8 @@ impl App {
             saving.job.cancel();
             match saving.receiver.recv_timeout(EXIT_SAVE_GRACE) {
                 Ok(Ok(temporary)) => {
-                    let _ = fs::remove_file(temporary);
+                    let _ = fs::remove_file(&temporary);
+                    clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
                 }
                 Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -2069,7 +2087,8 @@ impl App {
             saving.job.cancel();
             match saving.receiver.recv_timeout(EXIT_SAVE_GRACE) {
                 Ok(Ok(temporary)) => {
-                    let _ = fs::remove_file(temporary);
+                    let _ = fs::remove_file(&temporary);
+                    clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
                 }
                 Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -2179,6 +2198,28 @@ impl App {
         self.capture.as_ref().is_some_and(|capture| {
             capture.anchor.is_some() && capture.drag_started && capture.selection.is_some()
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum OverlayPaintAction {
+    RetryAfterRebuild,
+    FailDeviceLost,
+    ShowHint,
+}
+
+/// Recovery policy for one failed overlay paint: device loss rebuilds once,
+/// a second consecutive device loss ends the session, and ordinary render
+/// errors keep the session with a retry hint.
+pub(in crate::app) fn overlay_paint_action(device_lost: bool, attempt: u32) -> OverlayPaintAction {
+    if device_lost {
+        if attempt == 0 {
+            OverlayPaintAction::RetryAfterRebuild
+        } else {
+            OverlayPaintAction::FailDeviceLost
+        }
+    } else {
+        OverlayPaintAction::ShowHint
     }
 }
 

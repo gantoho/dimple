@@ -15,6 +15,11 @@ use crate::annotation::Annotation;
 /// order valid and bounds the stack.
 pub const MAX_UNDO_STEPS: usize = 512;
 
+/// Total storage budget for retained undo/redo commands. Long strokes and text
+/// strings are cloned into history records, so a step-count limit alone still
+/// allows unbounded memory use; oldest commands are evicted past this budget.
+pub const MAX_UNDO_BYTES: usize = 4 * 1024 * 1024;
+
 /// One reversible document command. Indices refer to the item list at the
 /// moment the command is applied; LIFO undo/redo keeps them valid.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +40,17 @@ pub enum DocumentEdit {
 }
 
 impl DocumentEdit {
+    fn storage_bytes(&self) -> usize {
+        match self {
+            DocumentEdit::Add { annotation, .. } | DocumentEdit::Delete { annotation, .. } => {
+                annotation.storage_bytes()
+            }
+            DocumentEdit::Replace { before, after, .. } => {
+                before.storage_bytes().saturating_add(after.storage_bytes())
+            }
+        }
+    }
+
     fn apply(&self, items: &mut Vec<Annotation>, forward: bool) -> bool {
         match self {
             DocumentEdit::Add { index, annotation } => {
@@ -91,6 +107,8 @@ pub struct Document {
     pub items: Vec<Annotation>,
     undo: Vec<DocumentEdit>,
     redo: Vec<DocumentEdit>,
+    undo_bytes: usize,
+    redo_bytes: usize,
     /// Monotonic version of content-affecting edits (not selection
     /// translation). Renderers use it to refresh derived caches such as
     /// baked mosaic colors without rescanning the document on every paint.
@@ -98,19 +116,33 @@ pub struct Document {
 }
 
 impl Document {
-    fn record_undo(&mut self, edit: DocumentEdit) {
-        self.undo.push(edit);
-        if self.undo.len() > MAX_UNDO_STEPS {
-            self.undo.remove(0);
+    fn clear_redo(&mut self) {
+        self.redo.clear();
+        self.redo_bytes = 0;
+    }
+
+    fn trim_history(&mut self) {
+        while self.history_bytes() > MAX_UNDO_BYTES || self.undo.len() > MAX_UNDO_STEPS {
+            if self.undo.is_empty() {
+                break;
+            }
+            let removed = self.undo.remove(0);
+            self.undo_bytes = self.undo_bytes.saturating_sub(removed.storage_bytes());
         }
+    }
+
+    fn record_undo(&mut self, edit: DocumentEdit) {
+        self.undo_bytes = self.undo_bytes.saturating_add(edit.storage_bytes());
+        self.undo.push(edit);
+        self.trim_history();
     }
 
     /// Commits a new primitive as one undoable command.
     pub fn commit(&mut self, annotation: Annotation) {
         let index = self.items.len();
         self.items.push(annotation.clone());
+        self.clear_redo();
         self.record_undo(DocumentEdit::Add { index, annotation });
-        self.redo.clear();
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -121,11 +153,11 @@ impl Document {
             return None;
         }
         let annotation = self.items.remove(index);
+        self.clear_redo();
         self.record_undo(DocumentEdit::Delete {
             index,
             annotation: annotation.clone(),
         });
-        self.redo.clear();
         self.revision = self.revision.wrapping_add(1);
         Some(annotation)
     }
@@ -137,12 +169,12 @@ impl Document {
             return Some(before);
         }
         self.items[index] = after.clone();
+        self.clear_redo();
         self.record_undo(DocumentEdit::Replace {
             index,
             before,
             after,
         });
-        self.redo.clear();
         self.revision = self.revision.wrapping_add(1);
         Some(self.items[index].clone())
     }
@@ -153,12 +185,12 @@ impl Document {
         if before == after {
             return;
         }
+        self.clear_redo();
         self.record_undo(DocumentEdit::Replace {
             index,
             before,
             after,
         });
-        self.redo.clear();
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -173,6 +205,9 @@ impl Document {
             self.undo.push(edit);
             return false;
         }
+        let bytes = edit.storage_bytes();
+        self.undo_bytes = self.undo_bytes.saturating_sub(bytes);
+        self.redo_bytes = self.redo_bytes.saturating_add(bytes);
         self.redo.push(edit);
         self.revision = self.revision.wrapping_add(1);
         true
@@ -188,9 +223,17 @@ impl Document {
             self.redo.push(edit);
             return false;
         }
+        let bytes = edit.storage_bytes();
+        self.redo_bytes = self.redo_bytes.saturating_sub(bytes);
+        self.undo_bytes = self.undo_bytes.saturating_add(bytes);
         self.undo.push(edit);
         self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    /// Total estimated bytes retained by undo/redo commands.
+    pub fn history_bytes(&self) -> usize {
+        self.undo_bytes.saturating_add(self.redo_bytes)
     }
 
     pub fn revision(&self) -> u64 {
@@ -395,5 +438,40 @@ mod tests {
             document.items[0].shape,
             AnnotationShape::Text { .. }
         ));
+    }
+
+    #[test]
+    fn undo_history_is_bounded_by_total_bytes() {
+        let mut document = Document::default();
+        let points = vec![crate::geometry::PointI::new(3, 4); 60_000];
+        for _ in 0..12 {
+            document.commit(Annotation::pen(points.clone(), AnnotationStyle::default()));
+        }
+        assert_eq!(document.items.len(), 12);
+        assert!(document.history_bytes() <= MAX_UNDO_BYTES);
+        assert!(document.undo.len() < 12);
+        let mut undone = 0;
+        while document.undo() {
+            undone += 1;
+        }
+        assert!(undone > 0 && undone < 12);
+        assert_eq!(document.items.len(), 12 - undone);
+        assert!(document.history_bytes() <= MAX_UNDO_BYTES);
+    }
+
+    #[test]
+    fn single_oversized_edit_is_not_retained_in_history() {
+        let mut document = Document::default();
+        let huge = Annotation::text(
+            crate::geometry::PointI::new(0, 0),
+            "x".repeat(MAX_UNDO_BYTES + 1),
+            18,
+            crate::annotation::TextExtent::new(60, 24),
+            AnnotationStyle::default(),
+        );
+        document.commit(huge);
+        assert_eq!(document.items.len(), 1);
+        assert!(!document.can_undo());
+        assert_eq!(document.history_bytes(), 0);
     }
 }

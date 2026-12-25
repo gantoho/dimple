@@ -231,10 +231,38 @@ pub enum ConfigSource {
     Unavailable { kind: io::ErrorKind },
 }
 
+impl ConfigSource {
+    /// User-facing startup notice for degraded configuration loading. `None`
+    /// for normal loads and first-run defaults; unsupported schemas and read
+    /// failures explain that defaults are used without touching the file.
+    pub fn startup_notice(&self) -> Option<String> {
+        match self {
+            Self::Unsupported { found } => Some(format!(
+                "配置文件来自更高版本（schema_version {found}），本次以默认设置启动，未修改原配置。"
+            )),
+            Self::Unavailable { kind } => Some(format!(
+                "无法读取配置文件（{kind:?}），本次以默认设置启动。"
+            )),
+            Self::Loaded | Self::Defaults | Self::Recovered { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedConfig {
     pub config: AppConfig,
     pub source: ConfigSource,
+}
+
+/// Outcome of checking a pending self-update tag against the running binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingUpdateStatus {
+    /// No update was waiting to be confirmed.
+    None,
+    /// The restarted binary matches the pending version.
+    Confirmed,
+    /// The old binary is still running after a failed replacement attempt.
+    Failed { version: String },
 }
 
 impl AppConfig {
@@ -243,14 +271,30 @@ impl AppConfig {
     /// pending tag is discarded and the release remains available on the next
     /// check.
     pub fn reconcile_pending_update(&mut self, running_version: &str) -> bool {
+        !matches!(
+            self.reconcile_pending_update_status(running_version),
+            PendingUpdateStatus::None
+        )
+    }
+
+    /// Same as [`Self::reconcile_pending_update`] while distinguishing a
+    /// completed update from one whose installer left the old binary running.
+    pub fn reconcile_pending_update_status(
+        &mut self,
+        running_version: &str,
+    ) -> PendingUpdateStatus {
         let Some(pending) = self.pending_update.take() else {
-            return false;
+            return PendingUpdateStatus::None;
         };
         let pending = pending.trim_start_matches('v');
         if pending == running_version.trim_start_matches('v') {
             self.updated_to = Some(pending.to_owned());
+            PendingUpdateStatus::Confirmed
+        } else {
+            PendingUpdateStatus::Failed {
+                version: pending.to_owned(),
+            }
         }
-        true
     }
 
     pub fn load(path: &Path) -> Result<LoadedConfig, ConfigError> {
@@ -546,6 +590,20 @@ mod tests {
         assert!(config.reconcile_pending_update("0.1.2"));
         assert_eq!(config.pending_update, None);
         assert_eq!(config.updated_to.as_deref(), Some("0.1.2"));
+        assert_eq!(
+            config.reconcile_pending_update_status("0.1.3"),
+            PendingUpdateStatus::None
+        );
+
+        config.pending_update = Some("v0.1.4".to_owned());
+        assert_eq!(
+            config.reconcile_pending_update_status("0.1.3"),
+            PendingUpdateStatus::Failed {
+                version: "0.1.4".to_owned()
+            }
+        );
+        assert_eq!(config.pending_update, None);
+        assert_eq!(config.updated_to.as_deref(), Some("0.1.2"));
 
         // The replacement succeeded: the new process confirms the pending tag.
         config.updated_to = Some("0.1.2".to_owned());
@@ -554,6 +612,13 @@ mod tests {
         assert_eq!(config.pending_update, None);
         assert_eq!(config.updated_to.as_deref(), Some("0.1.3"));
         assert!(!config.reconcile_pending_update("0.1.3"));
+
+        config.pending_update = Some("v0.1.5".to_owned());
+        assert_eq!(
+            config.reconcile_pending_update_status("0.1.5"),
+            PendingUpdateStatus::Confirmed
+        );
+        assert_eq!(config.updated_to.as_deref(), Some("0.1.5"));
     }
 
     #[test]
@@ -566,9 +631,17 @@ mod tests {
         }"#;
         fs::write(&path, original).expect("write newer config");
 
-        let loaded = AppConfig::load(&path).expect("newer config degrades");
+        let mut loaded = AppConfig::load(&path).expect("newer config degrades");
         assert_eq!(loaded.config, AppConfig::default());
         assert_eq!(loaded.source, ConfigSource::Unsupported { found: 99 });
+        assert!(
+            loaded
+                .source
+                .startup_notice()
+                .is_some_and(|notice| notice.contains("schema_version 99"))
+        );
+        // Startup confirmation must not rewrite a file owned by a newer build.
+        assert!(!loaded.config.reconcile_pending_update("0.1.9"));
         assert_eq!(fs::read(&path).expect("original still exists"), original);
 
         let _ = fs::remove_dir_all(dir);
@@ -773,6 +846,14 @@ mod tests {
         let loaded = AppConfig::load(&path).expect("read failure degrades");
         assert_eq!(loaded.config, AppConfig::default());
         assert!(matches!(loaded.source, ConfigSource::Unavailable { .. }));
+        assert!(
+            loaded
+                .source
+                .startup_notice()
+                .is_some_and(|notice| notice.contains("无法读取配置文件"))
+        );
+        assert!(ConfigSource::Loaded.startup_notice().is_none());
+        assert!(ConfigSource::Defaults.startup_notice().is_none());
 
         let _ = fs::remove_dir_all(dir);
     }

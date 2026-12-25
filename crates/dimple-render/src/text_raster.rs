@@ -27,6 +27,10 @@ const MAX_BITMAP_DIMENSION: i64 = 16_384;
 const MAX_BITMAP_PIXELS: i64 = 32_000_000;
 const MAX_CACHED_RASTER_PIXELS: usize = 512 * 1024;
 const MAX_CACHE_ENTRIES: usize = 64;
+/// Total pixel-buffer budget for cached text rasters; least recently used
+/// entries are evicted so idle memory stays bounded even with many distinct
+/// strings.
+const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) struct TextRaster {
     pub(crate) width: u32,
@@ -41,7 +45,72 @@ struct CacheKey {
     color: u32,
 }
 
-static RASTER_CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<TextRaster>>>> = OnceLock::new();
+struct CachedRaster {
+    raster: Arc<TextRaster>,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct RasterCache {
+    entries: HashMap<CacheKey, CachedRaster>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl RasterCache {
+    fn get(&mut self, key: &CacheKey) -> Option<Arc<TextRaster>> {
+        let next = self.tick.wrapping_add(1);
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = next;
+        self.tick = next;
+        Some(Arc::clone(&entry.raster))
+    }
+
+    fn insert(&mut self, key: CacheKey, raster: Arc<TextRaster>) {
+        let bytes = raster.pixels.len();
+        if bytes > MAX_CACHED_RASTER_PIXELS {
+            return;
+        }
+        let next = self.tick.wrapping_add(1);
+        self.tick = next;
+        if let Some(previous) = self.entries.insert(
+            key,
+            CachedRaster {
+                raster,
+                bytes,
+                last_used: next,
+            },
+        ) {
+            self.bytes = self.bytes.saturating_sub(previous.bytes);
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        while self.entries.len() > MAX_CACHE_ENTRIES || self.bytes > MAX_CACHE_BYTES {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+static RASTER_CACHE: OnceLock<Mutex<RasterCache>> = OnceLock::new();
 static LINE_HEIGHT_CACHE: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
 
 pub(crate) fn rasterize_text(
@@ -56,21 +125,16 @@ pub(crate) fn rasterize_text(
         font_px,
         color: color_argb,
     };
-    let cache = RASTER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = RASTER_CACHE.get_or_init(|| Mutex::new(RasterCache::default()));
     {
-        let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(raster) = guard.get(&key) {
-            return Ok(Arc::clone(raster));
+            return Ok(raster);
         }
     }
     let raster = Arc::new(rasterize_text_uncached(&normalized, font_px, color_argb)?);
-    if raster.pixels.len() <= MAX_CACHED_RASTER_PIXELS {
-        let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
-        if guard.len() >= MAX_CACHE_ENTRIES {
-            guard.clear();
-        }
-        guard.insert(key, Arc::clone(&raster));
-    }
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    guard.insert(key, Arc::clone(&raster));
     Ok(raster)
 }
 
@@ -654,5 +718,89 @@ mod tests {
         for pixel in translucent.pixels.chunks_exact(4) {
             assert!(pixel[2] <= pixel[3], "red channel must stay premultiplied");
         }
+    }
+
+    #[test]
+    fn oversized_text_is_rejected_before_allocation_and_not_cached() {
+        let color = 0xFF00_0000;
+        let wide = "W".repeat(2000);
+        assert!(matches!(
+            measure_text(&wide, 18),
+            Err(RenderError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            rasterize_text(&wide, 18, color),
+            Err(RenderError::InvalidDimensions { .. })
+        ));
+
+        let tall = "A\n".repeat(2000);
+        assert!(matches!(
+            measure_text(&tall, 18),
+            Err(RenderError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            rasterize_text(&tall, 18, color),
+            Err(RenderError::InvalidDimensions { .. })
+        ));
+
+        // Each side stays under 16384 but the total pixel count exceeds 32M.
+        let line = "W".repeat(280);
+        let grid = vec![line.as_str(); 350].join("\n");
+        assert!(matches!(
+            measure_text(&grid, 18),
+            Err(RenderError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            rasterize_text(&grid, 18, color),
+            Err(RenderError::InvalidDimensions { .. })
+        ));
+
+        let cache = RASTER_CACHE.get().expect("raster cache initialized");
+        let key = CacheKey {
+            text: normalize_text(&wide),
+            font_px: 18,
+            color,
+        };
+        assert!(!cache.lock().expect("cache lock").entries.contains_key(&key));
+    }
+
+    #[test]
+    fn raster_cache_evicts_least_recently_used_by_total_bytes() {
+        let key = |text: &str| CacheKey {
+            text: text.to_owned(),
+            font_px: 18,
+            color: 0xFF00_0000,
+        };
+        let raster = |bytes: usize| {
+            Arc::new(TextRaster {
+                width: 1,
+                height: 1,
+                pixels: vec![0; bytes],
+            })
+        };
+        let unit = MAX_CACHED_RASTER_PIXELS / 2;
+        let mut cache = RasterCache::default();
+        for index in 0..8 {
+            cache.insert(key(&format!("first-{index}")), raster(unit));
+        }
+        assert!(cache.get(&key("first-0")).is_some());
+        for index in 0..8 {
+            cache.insert(key(&format!("second-{index}")), raster(unit));
+        }
+        assert_eq!(cache.bytes, MAX_CACHE_BYTES);
+        cache.insert(key("overflow"), raster(unit));
+        assert!(cache.bytes <= MAX_CACHE_BYTES);
+        assert!(cache.get(&key("first-0")).is_some(), "recent entry kept");
+        assert!(
+            cache.get(&key("first-1")).is_none(),
+            "least recently used entry evicted by bytes"
+        );
+        assert!(cache.get(&key("overflow")).is_some());
+
+        cache.insert(key("oversized"), raster(MAX_CACHED_RASTER_PIXELS + 1));
+        assert!(cache.get(&key("oversized")).is_none());
+        cache.clear();
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.entries.is_empty());
     }
 }

@@ -22,6 +22,13 @@ use crate::error::{RenderError, RenderResultExt};
 /// decompression bombs before creating the scaler or allocating target pixels.
 const MAX_DECODED_SOURCE_PIXELS: u64 = 64_000_000;
 
+fn check_source_pixel_budget(width: u32, height: u32) -> Result<(), RenderError> {
+    if u64::from(width).saturating_mul(u64::from(height)) > MAX_DECODED_SOURCE_PIXELS {
+        return Err(RenderError::InvalidDimensions { width, height });
+    }
+    Ok(())
+}
+
 /// Encodes an image to PNG using WIC and an in-memory stream.
 ///
 /// The calling thread must have COM initialized. PNG stores straight alpha,
@@ -177,13 +184,7 @@ pub fn decode_png_scaled(bytes: &[u8], max_dimension: u32) -> Result<Bitmap, Ren
     // SAFETY: Both pointers are valid out-parameters for GetSize.
     unsafe { frame.GetSize(&mut source_width, &mut source_height) }
         .context("IWICBitmapFrameDecode::GetSize")?;
-    if u64::from(source_width).saturating_mul(u64::from(source_height)) > MAX_DECODED_SOURCE_PIXELS
-    {
-        return Err(RenderError::InvalidDimensions {
-            width: source_width,
-            height: source_height,
-        });
-    }
+    check_source_pixel_budget(source_width, source_height)?;
     let (target_width, target_height) = fit_dimensions(source_width, source_height, max_dimension);
     if target_width == 0 || target_height == 0 {
         return Err(RenderError::InvalidDimensions {
@@ -277,6 +278,7 @@ pub fn decode_dib(bytes: &[u8]) -> Result<Bitmap, RenderError> {
     let width = u32::try_from(header_width).map_err(|_| invalid())?;
     let top_down = raw_height < 0;
     let height = raw_height.unsigned_abs();
+    check_source_pixel_budget(width, height)?;
     if bit_count != 24 && bit_count != 32 {
         return Err(invalid());
     }
@@ -569,6 +571,28 @@ mod tests {
         dib.extend_from_slice(&[100, 50, 20, 128]);
         let image = decode_dib(&dib).expect("decode DIB");
         assert_eq!(image.data(), &[50, 25, 10, 128]);
+    }
+
+    #[test]
+    fn source_pixel_budget_rejects_decompression_bombs() {
+        assert!(check_source_pixel_budget(8000, 8000).is_ok());
+        assert!(matches!(
+            check_source_pixel_budget(10_000, 10_000),
+            Err(RenderError::InvalidDimensions { .. })
+        ));
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&20_000i32.to_le_bytes());
+        dib.extend_from_slice(&20_000i32.to_le_bytes());
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&32u16.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&[0u8; 16]);
+        assert!(matches!(
+            decode_dib(&dib),
+            Err(RenderError::InvalidDimensions { .. })
+        ));
     }
 
     #[test]

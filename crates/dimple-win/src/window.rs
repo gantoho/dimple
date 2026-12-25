@@ -1491,7 +1491,10 @@ unsafe extern "system" fn window_proc(
         }
         _ if message >= WM_APP => {
             let is_instance_command = crate::single_instance::is_command_message(message);
-            if is_instance_command && !crate::single_instance::is_valid_command_token(lparam.0) {
+            if is_instance_command
+                && (!crate::single_instance::is_valid_command(wparam.0 as u32)
+                    || !crate::single_instance::is_valid_command_token(lparam.0))
+            {
                 return LRESULT(0);
             }
             queue_event(event(WindowEventKind::AppMessage {
@@ -1579,6 +1582,66 @@ mod tests {
         }));
         assert!(!is_modal_blocked_event(&WindowEventKind::Paint));
         RUNTIME.with(|runtime| runtime.borrow_mut().events.clear());
+    }
+
+    #[test]
+    fn queue_event_filters_input_while_modal_scope_is_active() {
+        let handle = WindowHandle { raw: 0x4321 };
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.events.clear();
+            runtime.modal_depth = 0;
+        });
+        {
+            let _scope = ModalScope::enter();
+            queue_event(WindowEvent {
+                handle,
+                kind: WindowEventKind::HotKey { id: 7 },
+            });
+            queue_event(WindowEvent {
+                handle,
+                kind: WindowEventKind::KeyDown {
+                    virtual_key: 0x41,
+                    modifiers: KeyModifiers::default(),
+                },
+            });
+            queue_event(WindowEvent {
+                handle,
+                kind: WindowEventKind::MouseDown {
+                    x: 1,
+                    y: 2,
+                    modifiers: KeyModifiers::default(),
+                },
+            });
+            queue_event(WindowEvent {
+                handle,
+                kind: WindowEventKind::Close,
+            });
+            queue_event(WindowEvent {
+                handle,
+                kind: WindowEventKind::AppMessage {
+                    message: 0x800A,
+                    wparam: 0,
+                    lparam: 0,
+                },
+            });
+            queue_event(WindowEvent {
+                handle,
+                kind: WindowEventKind::Paint,
+            });
+            RUNTIME.with(|runtime| {
+                let runtime = runtime.borrow();
+                let kinds: Vec<_> = runtime.events.iter().map(|event| &event.kind).collect();
+                assert_eq!(kinds.len(), 2);
+                assert!(matches!(kinds[0], WindowEventKind::AppMessage { .. }));
+                assert!(matches!(kinds[1], WindowEventKind::Paint));
+            });
+        }
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.events.clear();
+            runtime.wake_pending = false;
+        });
     }
 
     #[test]
@@ -1698,5 +1761,59 @@ mod tests {
                 .any(|kind| matches!(kind, WindowEventKind::MouseDoubleClick { x: 0, y: 0, .. })),
             "overlay did not receive the double-click event: {events:?}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session"]
+    fn display_and_dpi_messages_are_queued_for_overlay_windows() {
+        use std::ffi::c_void;
+        use std::sync::{Arc, Mutex};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        };
+
+        for kind in [
+            WindowKind::Overlay,
+            WindowKind::Toolbar,
+            WindowKind::Pin,
+            WindowKind::Canvas,
+            WindowKind::HistoryPanel,
+        ] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&events);
+            let window = Window::create(
+                &WindowConfig {
+                    title: "Dimple display message probe",
+                    bounds: RectI::new(0, 0, 64, 64),
+                    kind,
+                    visible: false,
+                },
+                move |event| sink.lock().expect("lock events").push(event.kind),
+            )
+            .expect("create hidden probe window");
+            let hwnd = HWND(window.handle().raw_handle() as *mut c_void);
+            // SAFETY: The window is live on this thread; WM_DISPLAYCHANGE does
+            // not read its parameters and the WM_DPICHANGED handler only reads
+            // the low word of wParam.
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_DISPLAYCHANGE, Some(WPARAM(0)), Some(LPARAM(0)));
+                let dpi = WPARAM(((120usize) << 16) | 120);
+                let _ = SendMessageW(hwnd, WM_DPICHANGED, Some(dpi), Some(LPARAM(0)));
+            }
+            dispatch_pending_events();
+            let recorded = events.lock().expect("lock events");
+            assert!(
+                recorded
+                    .iter()
+                    .any(|kind| matches!(kind, WindowEventKind::DisplayChanged)),
+                "{kind:?} did not queue DisplayChanged: {recorded:?}"
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|kind| matches!(kind, WindowEventKind::DpiChanged { dpi: 120 })),
+                "{kind:?} did not queue DpiChanged(120): {recorded:?}"
+            );
+        }
     }
 }

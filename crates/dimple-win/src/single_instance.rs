@@ -70,6 +70,11 @@ pub const COMMAND_PIN_CLIPBOARD: u32 = 4;
 /// separate from closing the main window, which only hides Dimple to the tray.
 pub const COMMAND_SHUTDOWN: u32 = 5;
 
+/// Fixed command whitelist accepted by the primary instance.
+pub fn is_valid_command(command: u32) -> bool {
+    matches!(command, COMMAND_SHOW..=COMMAND_SHUTDOWN)
+}
+
 /// A live per-session single-instance mutex.
 pub struct SingleInstance {
     handle: HANDLE,
@@ -180,5 +185,106 @@ mod tests {
         let second = SingleInstance::acquire_named(&name).expect("second mutex");
         assert!(first.is_primary());
         assert!(!second.is_primary());
+    }
+
+    #[test]
+    fn validates_fixed_command_range() {
+        for command in [
+            COMMAND_SHOW,
+            COMMAND_CAPTURE,
+            COMMAND_SETTINGS,
+            COMMAND_PIN_CLIPBOARD,
+            COMMAND_SHUTDOWN,
+        ] {
+            assert!(is_valid_command(command), "{command} should be accepted");
+        }
+        assert!(!is_valid_command(0));
+        assert!(!is_valid_command(6));
+        assert!(!is_valid_command(u32::MAX));
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session"]
+    fn concurrent_forwarded_commands_are_acked_and_processed_once() {
+        use crate::window::{
+            Window, WindowConfig, WindowEventKind, WindowKind, request_quit, run_message_loop,
+        };
+        use dimple_core::RectI;
+        use std::sync::{Arc, Mutex, mpsc};
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+
+        let message = command_message().expect("instance command message");
+        let processed = Arc::new(Mutex::new(Vec::new()));
+        let handler_processed = Arc::clone(&processed);
+        let _window = Window::create(
+            &WindowConfig {
+                title: MAIN_WINDOW_TITLE,
+                bounds: RectI::from_xywh(0, 0, 64, 64),
+                kind: WindowKind::Canvas,
+                visible: false,
+            },
+            move |event| {
+                if let WindowEventKind::AppMessage {
+                    message: incoming,
+                    wparam,
+                    ..
+                } = event.kind
+                    && incoming == message
+                {
+                    let mut commands = handler_processed.lock().expect("processed lock");
+                    commands.push(wparam as u32);
+                    if commands.len() >= 2 {
+                        request_quit();
+                    }
+                }
+            },
+        )
+        .expect("create hidden primary window stand-in");
+
+        // Safety net so a lost message cannot hang the test process forever.
+        let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+        // SAFETY: GetCurrentThreadId has no preconditions and refers to this
+        // test's UI thread while it is captured here.
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let watchdog = std::thread::spawn(move || {
+            if cancel_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                // SAFETY: Posting WM_QUIT to the test's UI thread has no pointer
+                // preconditions; the thread id was captured on that thread.
+                unsafe {
+                    let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+
+        let (result_tx, result_rx) = mpsc::channel();
+        let spawn = |command: u32| {
+            let result_tx = result_tx.clone();
+            std::thread::spawn(move || {
+                let outcome = deliver_command(message, command);
+                let _ = result_tx.send((command, outcome));
+            });
+        };
+        spawn(COMMAND_SETTINGS);
+        spawn(COMMAND_CAPTURE);
+        drop(result_tx);
+
+        run_message_loop().expect("run hidden test message loop");
+        let _ = cancel_tx.send(());
+        let _ = watchdog.join();
+
+        let results: Vec<_> = result_rx.iter().collect();
+        assert_eq!(results.len(), 2, "both forwarders should report a result");
+        for (command, outcome) in &results {
+            assert!(
+                outcome.is_ok(),
+                "command {command} should be acknowledged: {outcome:?}"
+            );
+        }
+        let commands = processed.lock().expect("processed lock");
+        assert_eq!(commands.len(), 2, "each command processed exactly once");
+        assert!(commands.contains(&COMMAND_SETTINGS));
+        assert!(commands.contains(&COMMAND_CAPTURE));
     }
 }

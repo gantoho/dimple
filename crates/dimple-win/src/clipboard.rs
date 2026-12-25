@@ -636,4 +636,170 @@ mod tests {
         assert_eq!(doc_again.styled_text(), "const");
         assert_eq!(doc_again.spans[0].style.foreground, Some(0xFF56_9CD6));
     }
+
+    /// Holds the system clipboard, lets the caller start a publish with a stale
+    /// sequence, then writes new text and releases the lock.
+    #[cfg(test)]
+    fn spawn_competing_clipboard_writer(
+        text: &'static str,
+        hold: Duration,
+    ) -> (
+        std::sync::mpsc::Receiver<bool>,
+        thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        use crate::window::{Window, WindowConfig, WindowKind};
+        use dimple_core::RectI;
+        use windows::Win32::System::DataExchange::CloseClipboard;
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let joined = thread::spawn(move || {
+            // Each writer owns its own hidden window on its thread so the
+            // clipboard owner association matches the calling thread.
+            let Ok(window) = Window::create(
+                &WindowConfig {
+                    title: "Dimple clipboard competitor",
+                    bounds: RectI::from_xywh(0, 0, 32, 32),
+                    kind: WindowKind::Standard,
+                    visible: false,
+                },
+                |_| {},
+            ) else {
+                let _ = locked_tx.send(false);
+                return;
+            };
+            let mut opened = false;
+            let mut last_error = None;
+            for attempt in 0..5 {
+                // SAFETY: The owner window belongs to this thread; the lock is
+                // released below.
+                match unsafe { OpenClipboard(Some(window.handle().hwnd())) } {
+                    Ok(()) => {
+                        opened = true;
+                        break;
+                    }
+                    Err(error) => {
+                        last_error = Some(error);
+                        if attempt + 1 < 5 {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                }
+            }
+            if !opened {
+                eprintln!("holder OpenClipboard failed: {last_error:?}");
+                let _ = locked_tx.send(false);
+                return;
+            }
+            let _ = locked_tx.send(true);
+            thread::sleep(hold);
+            let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: The UTF-16 buffer is live and copied into a fresh movable
+            // global block owned by the clipboard after SetClipboardData.
+            unsafe {
+                let bytes = slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2);
+                if let Ok(global) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
+                    let pointer = GlobalLock(global);
+                    if !pointer.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            pointer.cast::<u8>(),
+                            bytes.len(),
+                        );
+                        let _ = GlobalUnlock(global);
+                        let _ = EmptyClipboard();
+                        let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(global.0)));
+                    }
+                }
+                let _ = CloseClipboard();
+            }
+            let _ = done_tx.send(());
+        });
+        (locked_rx, joined, done_rx)
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session"]
+    fn publish_image_rejects_sequence_changed_while_waiting_for_clipboard_lock() {
+        use crate::window::{Window, WindowConfig, WindowKind};
+        use dimple_core::RectI;
+
+        let window = Window::create(
+            &WindowConfig {
+                title: "Dimple clipboard race check",
+                bounds: RectI::from_xywh(0, 0, 64, 64),
+                kind: WindowKind::Standard,
+                visible: false,
+            },
+            |_| {},
+        )
+        .expect("test window");
+        let handle = window.handle();
+        let stale_sequence = sequence_number();
+        let (locked, holder, done) =
+            spawn_competing_clipboard_writer("other", Duration::from_millis(5));
+        assert!(
+            locked.recv_timeout(Duration::from_secs(2)).unwrap_or(false),
+            "competing writer could not open the clipboard"
+        );
+        let result = publish_image(handle, stale_sequence, &[1, 2, 3], &[4, 5, 6]);
+        let _ = done.recv_timeout(Duration::from_secs(2));
+        holder.join().expect("competing writer thread");
+        assert!(
+            matches!(result, Err(PublishError::Changed)),
+            "publish must reject a sequence change that landed while waiting for the lock: {result:?}"
+        );
+        let content = read_content(handle)
+            .expect("read clipboard after race")
+            .expect("clipboard keeps newer content");
+        match content {
+            ClipboardContent::Text(text) => assert_eq!(text.plain, "other"),
+            other => panic!("expected newer text content, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session"]
+    fn clipboard_race_stress_never_overwrites_newer_content() {
+        use crate::window::{Window, WindowConfig, WindowKind};
+        use dimple_core::RectI;
+
+        let window = Window::create(
+            &WindowConfig {
+                title: "Dimple clipboard stress check",
+                bounds: RectI::from_xywh(0, 0, 64, 64),
+                kind: WindowKind::Standard,
+                visible: false,
+            },
+            |_| {},
+        )
+        .expect("test window");
+        let handle = window.handle();
+
+        for iteration in 0..1000 {
+            let stale_sequence = sequence_number();
+            let (locked, holder, done) =
+                spawn_competing_clipboard_writer("other", Duration::from_millis(2));
+            assert!(
+                locked.recv_timeout(Duration::from_secs(2)).unwrap_or(false),
+                "iteration {iteration}: competing writer could not open the clipboard"
+            );
+            let result = publish_image(handle, stale_sequence, &[1, 2, 3], &[4, 5, 6]);
+            let _ = done.recv_timeout(Duration::from_secs(2));
+            holder.join().expect("competing writer thread");
+            assert!(
+                matches!(result, Err(PublishError::Changed)),
+                "iteration {iteration}: publish overwrote a newer clipboard write: {result:?}"
+            );
+            let content = read_content(handle)
+                .expect("read clipboard after race")
+                .expect("clipboard keeps newer content");
+            match content {
+                ClipboardContent::Text(text) => {
+                    assert_eq!(text.plain, "other", "iteration {iteration}");
+                }
+                other => panic!("iteration {iteration}: expected text, got {other:?}"),
+            }
+        }
+    }
 }

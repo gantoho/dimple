@@ -42,9 +42,20 @@ impl GpuContext {
     /// Creates a hardware device, falling back to the Windows Advanced
     /// Rasterization Platform (WARP) when hardware device creation fails.
     pub fn new() -> Result<Self, RenderError> {
-        match Self::create_with_driver(D3D_DRIVER_TYPE_HARDWARE) {
+        Self::create_with_fallback(
+            || Self::create_with_driver(D3D_DRIVER_TYPE_HARDWARE),
+            || Self::create_with_driver(D3D_DRIVER_TYPE_WARP),
+        )
+    }
+
+    fn create_with_fallback<H, W>(hardware: H, warp: W) -> Result<Self, RenderError>
+    where
+        H: FnOnce() -> Result<Self, RenderError>,
+        W: FnOnce() -> Result<Self, RenderError>,
+    {
+        match hardware() {
             Ok(context) => Ok(context),
-            Err(hardware_error) => match Self::create_with_driver(D3D_DRIVER_TYPE_WARP) {
+            Err(hardware_error) => match warp() {
                 Ok(context) => Ok(context),
                 Err(warp_error) => Err(RenderError::DeviceUnavailable {
                     hardware: hardware_error.to_string(),
@@ -165,5 +176,47 @@ mod tests {
         let context = GpuContext::create_with_driver(D3D_DRIVER_TYPE_WARP)
             .expect("WARP graphics device should be available");
         assert!(context.is_software());
+    }
+
+    #[test]
+    fn falls_back_to_warp_when_hardware_creation_fails() {
+        let context = GpuContext::create_with_fallback(
+            || {
+                Err(RenderError::api(
+                    "synthetic hardware",
+                    Error::new(E_FAIL, "hardware device missing"),
+                ))
+            },
+            || GpuContext::create_with_driver(D3D_DRIVER_TYPE_WARP),
+        )
+        .expect("failed hardware creation should fall back to WARP");
+        assert!(context.is_software());
+    }
+
+    #[test]
+    fn reports_both_driver_errors_when_warp_fails_too() {
+        let error = GpuContext::create_with_fallback(
+            || {
+                Err(RenderError::api(
+                    "synthetic hardware",
+                    Error::new(E_FAIL, "hardware device missing"),
+                ))
+            },
+            || {
+                Err(RenderError::api(
+                    "synthetic warp",
+                    Error::new(E_FAIL, "warp device missing"),
+                ))
+            },
+        )
+        .err()
+        .expect("both drivers failing must return an error");
+        match error {
+            RenderError::DeviceUnavailable { hardware, warp } => {
+                assert!(hardware.contains("hardware device missing"), "{hardware}");
+                assert!(warp.contains("warp device missing"), "{warp}");
+            }
+            other => panic!("expected DeviceUnavailable, got {other:?}"),
+        }
     }
 }

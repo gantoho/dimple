@@ -34,7 +34,70 @@ jobs:
               throw "stale documentation phrase in $($check.Path): $($check.Pattern)"
             }
           }
-          Write-Output 'documentation scope markers are current'
+
+          # Drift guards for values that also exist as code constants/defaults.
+          $livingDocs = @(
+            'README.md',
+            'docs/ARCHITECTURE.md',
+            'docs/INTERACTION_SPEC.md',
+            'docs/VISUAL_SPEC.md',
+            'docs/IMPLEMENTATION_PLAN.md'
+          )
+          foreach ($doc in $livingDocs) {
+            foreach ($pattern in @('Alt+H', 'Alt+P', '10%–800%', '10%-800%', '400 × 480', '400×480', '主窗口高 480 DIP')) {
+              if (Select-String -Path $doc -Pattern $pattern -SimpleMatch -Quiet) {
+                throw "stale documentation value in ${doc}: $pattern"
+              }
+            }
+          }
+
+          $ui = Get-Content -LiteralPath 'crates/dimple-win/src/app_ui.rs' -Raw -Encoding UTF8
+          if ($ui -notmatch 'MAIN_CLIENT_WIDTH_DIP:\s*i32\s*=\s*(\d+)') { throw 'MAIN_CLIENT_WIDTH_DIP not found' }
+          $width = $Matches[1]
+          if ($ui -notmatch 'MAIN_CLIENT_HEIGHT_DIP:\s*i32\s*=\s*(\d+)') { throw 'MAIN_CLIENT_HEIGHT_DIP not found' }
+          $height = $Matches[1]
+          $sizeMarker = "$width × $height"
+          foreach ($doc in @('README.md', 'docs/ARCHITECTURE.md', 'docs/INTERACTION_SPEC.md', 'docs/VISUAL_SPEC.md')) {
+            $text = Get-Content -LiteralPath $doc -Raw -Encoding UTF8
+            if ($text -notmatch [regex]::Escape($sizeMarker)) {
+              throw "$doc must mention current main window client size '$sizeMarker'"
+            }
+          }
+
+          foreach ($doc in @('README.md', 'docs/INTERACTION_SPEC.md', 'docs/ARCHITECTURE.md')) {
+            $text = Get-Content -LiteralPath $doc -Raw -Encoding UTF8
+            foreach ($hotkey in @('Alt+Q', 'Alt+W', 'Alt+E', 'Alt+V', 'Alt+D', 'Alt+S')) {
+              if ($text -notmatch [regex]::Escape($hotkey)) {
+                throw "$doc must mention current default hotkey $hotkey"
+              }
+            }
+          }
+
+          $configSource = Get-Content -LiteralPath 'crates/dimple-app/src/config.rs' -Raw -Encoding UTF8
+          if ($configSource -notmatch 'CONFIG_SCHEMA_VERSION:\s*u32\s*=\s*(\d+)') { throw 'CONFIG_SCHEMA_VERSION not found' }
+          $schema = $Matches[1]
+          $architecture = Get-Content -LiteralPath 'docs/ARCHITECTURE.md' -Raw -Encoding UTF8
+          if ($architecture -notmatch [regex]::Escape("CONFIG_SCHEMA_VERSION = $schema")) {
+            throw "docs/ARCHITECTURE.md must record CONFIG_SCHEMA_VERSION = $schema"
+          }
+
+          foreach ($doc in @('README.md', 'docs/ARCHITECTURE.md', 'docs/INTERACTION_SPEC.md')) {
+            $text = Get-Content -LiteralPath $doc -Raw -Encoding UTF8
+            if ($text -notmatch [regex]::Escape('25%–800%')) {
+              throw "$doc must mention current pin zoom range 25%–800%"
+            }
+          }
+
+          $plan = Get-Content -LiteralPath 'docs/IMPLEMENTATION_PLAN.md' -Raw -Encoding UTF8
+          $milestones = [regex]::Matches($plan, '(?m)^### M(\d+)：') | ForEach-Object { [int]$_.Groups[1].Value }
+          if ($milestones.Count -eq 0) { throw 'no milestone headings found in docs/IMPLEMENTATION_PLAN.md' }
+          $latestMilestone = ($milestones | Measure-Object -Maximum).Maximum
+          $readme = Get-Content -LiteralPath 'README.md' -Raw -Encoding UTF8
+          if ($readme -notmatch "M0–M$latestMilestone") {
+            throw "README.md must reference current milestone range M0–M$latestMilestone"
+          }
+
+          Write-Output "documentation scope markers are current (client ${width}x${height}, schema $schema, latest M$latestMilestone)"
 
       - name: Verify versioned release notes
         shell: pwsh

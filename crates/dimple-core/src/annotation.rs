@@ -419,6 +419,27 @@ impl Annotation {
         self.shape.bounds()
     }
 
+    /// Estimated heap + inline storage for one primitive. Used by the undo
+    /// history budget so strokes and long text cannot grow memory without
+    /// bound.
+    pub fn storage_bytes(&self) -> usize {
+        let inline = std::mem::size_of::<Self>();
+        let extra = match &self.shape {
+            AnnotationShape::Pen { points } | AnnotationShape::Highlight { points } => {
+                points.len().saturating_mul(std::mem::size_of::<PointI>())
+            }
+            AnnotationShape::Mosaic { blocks, .. } => {
+                blocks.len().saturating_mul(std::mem::size_of::<u32>())
+            }
+            AnnotationShape::Text { text, .. } => text.len(),
+            AnnotationShape::Rectangle { .. }
+            | AnnotationShape::Ellipse { .. }
+            | AnnotationShape::Line { .. }
+            | AnnotationShape::Arrow { .. } => 0,
+        };
+        inline.saturating_add(extra)
+    }
+
     /// Returns whether `point` hits this annotation's interactive body.
     pub fn hit_test(&self, point: PointI, tolerance: i32) -> bool {
         self.shape.hit_test(point, tolerance)

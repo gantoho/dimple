@@ -232,6 +232,23 @@ impl App {
     /// persisted instead of `updated_to`; only the restarted binary confirms it
     /// at startup, so any failure keeps the release offerable.
     pub(in crate::app) fn install_prepared_update(&mut self, prepared: PreparedUpdate) {
+        self.install_prepared_update_with(prepared, |pid, zip, sha, exe| {
+            update::spawn_updater(pid, zip, sha, exe).map_err(|error| error.to_string())
+        });
+    }
+
+    /// Same install transaction with an injectable launcher so failure-path
+    /// tests can roll back the pending marker without starting PowerShell.
+    pub(in crate::app) fn install_prepared_update_with(
+        &mut self,
+        prepared: PreparedUpdate,
+        spawn_updater: impl FnOnce(
+            u32,
+            &std::path::Path,
+            &std::path::Path,
+            &std::path::Path,
+        ) -> Result<(), String>,
+    ) {
         if self.phase != Phase::Idle {
             self.prepared_update = Some(prepared);
             self.queue_alert("Dimple 更新", "请先结束当前截图，再安装已下载的更新。");
@@ -257,7 +274,7 @@ impl App {
             return;
         }
         self.context.config = with_pending;
-        if let Err(error) = update::spawn_updater(
+        if let Err(error) = spawn_updater(
             std::process::id(),
             &prepared.zip,
             &prepared.sha256_file,

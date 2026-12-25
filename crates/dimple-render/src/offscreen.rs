@@ -326,4 +326,103 @@ mod tests {
         assert!(pixel[0] <= 4, "blue = {}", pixel[0]);
         assert!(pixel[1] <= 4, "green = {}", pixel[1]);
     }
+
+    #[test]
+    fn failed_annotation_draw_keeps_the_gpu_context_usable() {
+        let gpu = GpuContext::new().expect("GPU context");
+        let base = Bitmap::from_bgra8(32, 32, [200u8, 200, 200, 255].repeat(1024)).expect("base");
+        let broken = Annotation::text(
+            PointI::new(0, 0),
+            "W".repeat(2000),
+            18,
+            dimple_core::TextExtent::new(10, 10),
+            AnnotationStyle::new(0xFF00_0000, 1),
+        );
+        let failure = rasterize_annotations(&gpu, &base, std::slice::from_ref(&broken))
+            .expect_err("oversized text must fail inside the draw scope");
+        assert!(matches!(failure, RenderError::InvalidDimensions { .. }));
+
+        let rectangle = Annotation::rectangle(
+            RectI::new(4, 4, 28, 28),
+            AnnotationStyle::new(0xFFFF_0000, 4),
+        );
+        let result = rasterize_annotations(&gpu, &base, &[rectangle])
+            .expect("a failed draw must still close its DrawScope cleanly");
+        assert_eq!(result.rgb(16, 4), Some([255, 0, 0]));
+    }
+
+    #[test]
+    fn mosaic_sampled_from_lower_layers_does_not_bake_upper_highlight() {
+        use dimple_core::sample_mosaic_blocks;
+
+        let gpu = GpuContext::new().expect("GPU context");
+        let base = Bitmap::from_bgra8(16, 16, [255u8; 4].repeat(256)).expect("base");
+        let bounds = RectI::new(0, 0, 16, 16);
+        let blocks = sample_mosaic_blocks(&base, bounds, 8);
+        assert_eq!(blocks, vec![0xFFFF_FFFF; 4]);
+        let mosaic = Annotation::mosaic(bounds, 8, blocks);
+        let highlight = Annotation::highlight(
+            vec![PointI::new(0, 4), PointI::new(16, 4)],
+            AnnotationStyle::new(0x8000_FF00, 8),
+        );
+        let reference =
+            rasterize_annotations(&gpu, &base, std::slice::from_ref(&highlight)).expect("ref");
+        let composed =
+            rasterize_annotations(&gpu, &base, &[mosaic.clone(), highlight]).expect("composed");
+        assert_eq!(
+            composed.rgb(8, 4),
+            reference.rgb(8, 4),
+            "mosaic must not bake the upper highlight before it is drawn once"
+        );
+
+        // Deleting/undoing the upper highlight must leave no ghost color behind.
+        let without_upper =
+            rasterize_annotations(&gpu, &base, std::slice::from_ref(&mosaic)).expect("mosaic only");
+        assert_eq!(without_upper.rgb(8, 4), Some([255, 255, 255]));
+    }
+
+    #[test]
+    fn mosaic_blocks_refresh_when_lower_layer_colors_change() {
+        use dimple_core::sample_mosaic_blocks;
+
+        let gpu = GpuContext::new().expect("GPU context");
+        let base = Bitmap::from_bgra8(16, 16, [255u8; 4].repeat(256)).expect("base");
+        let bounds = RectI::new(0, 0, 16, 16);
+        let red = Annotation::highlight(
+            vec![PointI::new(0, 4), PointI::new(16, 4)],
+            AnnotationStyle::new(0x80FF_0000, 8),
+        );
+        let red_blocks = sample_mosaic_blocks(
+            &rasterize_annotations(&gpu, &base, std::slice::from_ref(&red)).expect("lower red"),
+            bounds,
+            8,
+        );
+        let red_mosaic = Annotation::mosaic(bounds, 8, red_blocks);
+        let red_final =
+            rasterize_annotations(&gpu, &base, &[red.clone(), red_mosaic]).expect("red final");
+        let red_reference =
+            rasterize_annotations(&gpu, &base, std::slice::from_ref(&red)).expect("red ref");
+        assert_eq!(red_final.rgb(8, 4), red_reference.rgb(8, 4));
+
+        let green = Annotation::highlight(
+            vec![PointI::new(0, 4), PointI::new(16, 4)],
+            AnnotationStyle::new(0x8000_FF00, 8),
+        );
+        let green_blocks = sample_mosaic_blocks(
+            &rasterize_annotations(&gpu, &base, std::slice::from_ref(&green)).expect("lower green"),
+            bounds,
+            8,
+        );
+        let green_mosaic = Annotation::mosaic(bounds, 8, green_blocks);
+        let green_final = rasterize_annotations(&gpu, &base, &[green.clone(), green_mosaic])
+            .expect("green final");
+        let green_reference =
+            rasterize_annotations(&gpu, &base, std::slice::from_ref(&green)).expect("green ref");
+        assert_eq!(green_final.rgb(8, 4), green_reference.rgb(8, 4));
+        assert_ne!(
+            red_final.rgb(8, 4),
+            green_final.rgb(8, 4),
+            "changing the lower layer must produce a different resampled mosaic"
+        );
+    }
 }

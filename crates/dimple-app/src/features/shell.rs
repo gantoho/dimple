@@ -450,6 +450,7 @@ impl App {
         if let Some(error) = &self.context.logging_error {
             setup_errors.push(format!("文件日志不可用：{error}"));
         }
+        setup_errors.extend(startup_notices(&self.context));
 
         if !show_main && self.tray.is_none() {
             handle.show();
@@ -1364,6 +1365,10 @@ impl App {
                     log::warn!("failed to restore tray icon after Explorer restart: {error}");
                 }
             }
+            return;
+        }
+        if message >= crate::app::APP_MESSAGE_BASE {
+            log::warn!("ignored unknown application message {message:#x} with wparam={wparam:#x}");
         }
     }
 
@@ -1938,6 +1943,19 @@ pub(in crate::app) fn tray_tooltip(hotkey: &str, pin_hotkey: Option<&str>) -> St
         Some(pin) => format!("Dimple ·{hotkey} 截图，{pin} 贴图"),
         None => format!("Dimple ·{hotkey} 截图"),
     }
+}
+
+/// Startup notices that must be visible without a console: degraded config
+/// loading and an incomplete update from the previous launch.
+pub(in crate::app) fn startup_notices(context: &crate::AppContext) -> Vec<String> {
+    let mut notices = Vec::new();
+    if let Some(notice) = context.config_source.startup_notice() {
+        notices.push(notice);
+    }
+    if let Some(notice) = &context.update_failure {
+        notices.push(notice.clone());
+    }
+    notices
 }
 
 pub(in crate::app) fn canvas_window_bounds(client_width_dip: i32, client_height_dip: i32) -> RectI {

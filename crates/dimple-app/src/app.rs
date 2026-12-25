@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -192,6 +193,7 @@ type CopyResult = Result<CopyPayload, String>;
 
 /// Failure while building a frame. Render errors stay typed so the caller can
 /// distinguish a lost graphics device from an ordinary composition error.
+#[derive(Debug)]
 enum GraphicsFailure {
     Render(RenderError),
     Message(String),
@@ -450,15 +452,33 @@ impl App {
     }
 }
 
+const PENDING_SAVE_DIR: &str = "pending-saves";
+static TEMP_SAVE_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+fn test_pending_save_root() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("target")
+                .join("test-tmp")
+        })
+}
+
 #[cfg(test)]
 fn save_image_to_temp(image: &Bitmap, destination: &Path) -> SaveResult {
-    save_image_to_temp_with_cancel(image, destination, None)
+    let root = test_pending_save_root();
+    save_image_to_temp_with_cancel(image, destination, None, Some(&root))
 }
 
 fn save_image_to_temp_with_cancel(
     image: &Bitmap,
     destination: &Path,
     cancel: Option<&JobToken>,
+    pending_root: Option<&Path>,
 ) -> SaveResult {
     if cancel.is_some_and(JobToken::is_cancelled) {
         return Err(SaveFailure::new(
@@ -481,8 +501,14 @@ fn save_image_to_temp_with_cancel(
         ));
     }
     let temporary = temp_save_path(destination);
+    if let Some(root) = pending_root {
+        register_pending_save(root, &temporary);
+    }
     if let Err(error) = fs::write(&temporary, &png) {
         let _ = fs::remove_file(&temporary);
+        if let Some(root) = pending_root {
+            clear_pending_save_marker(root, &temporary);
+        }
         return Err(SaveFailure::new(
             io_error_summary(&error),
             format!("failed to write {}: {error}", path_label(&temporary)),
@@ -493,8 +519,86 @@ fn save_image_to_temp_with_cancel(
 
 fn temp_save_path(destination: &Path) -> PathBuf {
     let mut name = destination.as_os_str().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
+    let serial = TEMP_SAVE_SERIAL.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}.{}.tmp", std::process::id(), serial));
     PathBuf::from(name)
+}
+
+fn pending_save_marker_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(PENDING_SAVE_DIR)
+}
+
+fn pending_save_marker_path(data_dir: &Path, temporary: &Path) -> PathBuf {
+    let hash = fnv1a64(temporary.to_string_lossy().as_bytes());
+    pending_save_marker_dir(data_dir).join(format!("{hash:016x}.marker"))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn register_pending_save(data_dir: &Path, temporary: &Path) -> Option<PathBuf> {
+    let dir = pending_save_marker_dir(data_dir);
+    fs::create_dir_all(&dir).ok()?;
+    let marker = pending_save_marker_path(data_dir, temporary);
+    fs::write(&marker, temporary.to_string_lossy().as_bytes()).ok()?;
+    Some(marker)
+}
+
+/// Removes the crash-recovery marker once a save's temporary file was renamed
+/// or removed by the UI thread.
+pub(in crate::app) fn clear_pending_save_marker(data_dir: &Path, temporary: &Path) {
+    let _ = fs::remove_file(pending_save_marker_path(data_dir, temporary));
+}
+
+fn is_managed_temp_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let mut parts = stem.rsplitn(3, '.');
+    let (Some(serial), Some(pid), Some(base)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !base.is_empty()
+        && !pid.is_empty()
+        && !serial.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && serial.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Removes temporary PNG files left behind by a previous process that exited
+/// without consuming its save (for example a forced termination). Only paths
+/// recorded in our marker directory and matching the managed temp-name pattern
+/// are deleted; unrelated files are never touched.
+pub(in crate::app) fn cleanup_stale_pending_saves(data_dir: &Path) -> usize {
+    let dir = pending_save_marker_dir(data_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut cleaned = 0;
+    for entry in entries.flatten() {
+        let marker = entry.path();
+        if marker.extension().and_then(|extension| extension.to_str()) != Some("marker") {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&marker) {
+            let temporary = PathBuf::from(content.trim());
+            if is_managed_temp_path(&temporary) && fs::remove_file(&temporary).is_ok() {
+                cleaned += 1;
+            }
+        }
+        let _ = fs::remove_file(&marker);
+    }
+    let _ = fs::remove_dir(&dir);
+    cleaned
 }
 
 fn io_error_summary(error: &std::io::Error) -> &'static str {
@@ -567,6 +671,10 @@ pub(crate) fn run() -> Result<(), StartupError> {
     }
 
     let context = initialize()?;
+    let cleaned_saves = cleanup_stale_pending_saves(&context.paths.data_dir);
+    if cleaned_saves > 0 {
+        log::info!("removed {cleaned_saves} stale temporary save file(s)");
+    }
     if let Err(error) = single_instance::create_command_token() {
         log::warn!("single-instance command token unavailable: {error}");
     }
