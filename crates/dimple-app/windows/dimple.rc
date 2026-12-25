@@ -2,8 +2,8 @@
 1 ICON "dimple.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,1,8,0
-PRODUCTVERSION 0,1,8,0
+FILEVERSION 0,1,9,0
+PRODUCTVERSION 0,1,9,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -13,11 +13,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Dimple"
       VALUE "FileDescription", "Dimple screenshot and pin tool"
-      VALUE "FileVersion", "0.1.8"
+      VALUE "FileVersion", "0.1.9"
       VALUE "InternalName", "dimple"
       VALUE "OriginalFilename", "dimple.exe"
       VALUE "ProductName", "Dimple"
-      VALUE "ProductVersion", "0.1.8"
+      VALUE "ProductVersion", "0.1.9"
     END
   END
   BLOCK "VarFileInfo"

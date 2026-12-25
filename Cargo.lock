@@ -20,7 +20,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "dimple-app"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "dimple-core",
  "dimple-render",
@@ -34,14 +34,14 @@ dependencies = [
 
 [[package]]
 name = "dimple-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "dimple-render"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "dimple-core",
  "thiserror",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "dimple-win"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "dimple-core",
  "serde",
