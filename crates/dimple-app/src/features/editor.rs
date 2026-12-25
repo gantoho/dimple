@@ -417,31 +417,61 @@ impl App {
                         AdjustKind::Move => CursorShape::Move,
                         AdjustKind::Resize(handle) => selection_cursor_shape(handle),
                     }
-                } else if self.annotation_tool.is_none()
-                    && self.text_edit.is_none()
-                    && self.editing_pin_id.is_none()
-                {
-                    match capture.selection {
-                        Some(selection) => {
-                            let handle_size = capture
-                                .active_monitor
-                                .and_then(|index| capture.slots.get(index))
-                                .map(|slot| selection_handle_size(slot.dpi))
-                                .unwrap_or_else(|| selection_handle_size(96));
-                            if let Some(handle) =
-                                hit_test_selection_handle(selection, point, handle_size)
-                            {
-                                selection_cursor_shape(handle)
-                            } else if selection.contains_point(point) {
-                                CursorShape::Move
-                            } else {
-                                CursorShape::Default
-                            }
+                } else if let Some(adjust) = capture.annotation_adjust.as_ref() {
+                    match adjust.kind {
+                        AnnotationAdjustKind::Move => CursorShape::Move,
+                        AnnotationAdjustKind::Resize(handle) => {
+                            annotation_handle_cursor_shape(handle)
                         }
-                        None => CursorShape::Default,
                     }
-                } else {
+                } else if self.text_edit.is_some() {
                     CursorShape::Default
+                } else {
+                    let dpi = capture
+                        .active_monitor
+                        .and_then(|index| capture.slots.get(index))
+                        .map(|slot| slot.dpi)
+                        .unwrap_or(96);
+                    let handle_size = selection_handle_size(dpi);
+                    let selected_annotation = capture
+                        .selected_annotation
+                        .and_then(|index| capture.document.items.get(index));
+                    let selection_cursor = |selection: RectI| {
+                        if let Some(handle) =
+                            hit_test_selection_handle(selection, point, handle_size)
+                        {
+                            selection_cursor_shape(handle)
+                        } else if selection.contains_point(point) {
+                            CursorShape::Move
+                        } else {
+                            CursorShape::Default
+                        }
+                    };
+                    if let (Some(annotation), Some(selection)) =
+                        (selected_annotation, capture.selection)
+                    {
+                        let local = point.offset(-selection.left, -selection.top);
+                        if let Some(handle) =
+                            hit_test_annotation_handle(annotation, local, handle_size)
+                        {
+                            annotation_handle_cursor_shape(handle)
+                        } else if annotation
+                            .hit_test(local, annotation_hit_tolerance(&annotation.style, dpi))
+                        {
+                            CursorShape::Move
+                        } else if self.annotation_tool.is_none() && self.editing_pin_id.is_none() {
+                            selection_cursor(selection)
+                        } else {
+                            CursorShape::Default
+                        }
+                    } else if self.annotation_tool.is_none() && self.editing_pin_id.is_none() {
+                        match capture.selection {
+                            Some(selection) => selection_cursor(selection),
+                            None => CursorShape::Default,
+                        }
+                    } else {
+                        CursorShape::Default
+                    }
                 }
             }
             None => CursorShape::Default,
@@ -532,6 +562,28 @@ impl App {
         let local = point.offset(-selection.left, -selection.top);
         if !local_bounds.contains_point(local) {
             return;
+        }
+        // A selected annotation stays immediately adjustable while the
+        // drawing tool remains active after a commit (ADR-0059).
+        if tool.is_some() {
+            if let Some(selected_index) = selected {
+                let action = self
+                    .capture
+                    .as_ref()
+                    .and_then(|capture| capture.document.items.get(selected_index))
+                    .and_then(|annotation| {
+                        selected_annotation_pointer_action(
+                            annotation,
+                            local,
+                            dpi,
+                            selection_handle_size(dpi),
+                        )
+                    });
+                if let Some(kind) = action {
+                    self.begin_annotation_adjust(selected_index, kind, local, local_bounds);
+                    return;
+                }
+            }
         }
         if tool.is_none() {
             if let Some(selected_index) = selected {
@@ -887,6 +939,7 @@ impl App {
         }
         let mut committed = false;
         let mut adjusted = false;
+        let mut committed_index = None;
         {
             let Some(capture) = self.capture.as_mut() else {
                 return;
@@ -966,7 +1019,9 @@ impl App {
                 capture.mosaic_source = None;
                 if drag_threshold_crossed(anchor, local, capture.drag_threshold) {
                     if let Some(draft) = capture.draft.take() {
+                        let new_index = capture.document.items.len();
                         capture.document.commit(draft);
+                        committed_index = Some(new_index);
                         committed = true;
                     }
                 } else {
@@ -975,6 +1030,9 @@ impl App {
             }
         }
         self.invalidate_capture_monitor(index);
+        if let Some(selected) = committed_index {
+            self.set_selected_annotation(Some(selected));
+        }
         if adjusted || committed {
             self.show_toolbar();
         }
@@ -1992,6 +2050,7 @@ impl App {
         }
         let extent = extent.unwrap_or_else(|| TextExtent::new(0, 0));
         let after = Annotation::text(info.anchor, text, info.size, extent, info.style);
+        let mut selected_index = None;
         if let Some(capture) = self.capture.as_mut() {
             match info.edit_index {
                 Some(edit_index) => {
@@ -2005,14 +2064,20 @@ impl App {
                             });
                     if is_text {
                         capture.document.replace(edit_index, after);
+                        selected_index = Some(edit_index);
                     }
                 }
                 None => {
+                    let new_index = capture.document.items.len();
                     capture.document.commit(after);
+                    selected_index = Some(new_index);
                 }
             }
         }
         self.invalidate_overlays();
+        if let Some(selected) = selected_index {
+            self.set_selected_annotation(Some(selected));
+        }
         self.show_toolbar();
     }
 
@@ -2284,6 +2349,29 @@ pub(in crate::app) fn annotation_handle_rects(annotation: &Annotation, size: i32
                     .collect()
             })
             .unwrap_or_default(),
+    }
+}
+
+/// Pointer action on the currently selected annotation: handles win over moving
+/// the body, matching the selection-mode priority (ADR-0007、ADR-0059).
+pub(in crate::app) fn selected_annotation_pointer_action(
+    annotation: &Annotation,
+    point: PointI,
+    dpi: u32,
+    handle_size: i32,
+) -> Option<AnnotationAdjustKind> {
+    if let Some(handle) = hit_test_annotation_handle(annotation, point, handle_size) {
+        return Some(AnnotationAdjustKind::Resize(handle));
+    }
+    annotation
+        .hit_test(point, annotation_hit_tolerance(&annotation.style, dpi))
+        .then_some(AnnotationAdjustKind::Move)
+}
+
+pub(in crate::app) fn annotation_handle_cursor_shape(handle: AnnotationHandle) -> CursorShape {
+    match handle {
+        AnnotationHandle::Box(handle) => selection_cursor_shape(handle),
+        AnnotationHandle::LineStart | AnnotationHandle::LineEnd => CursorShape::Move,
     }
 }
 

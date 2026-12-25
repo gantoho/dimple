@@ -1753,6 +1753,52 @@ fn save_worker_failure_leaves_no_temporary_file() {
 }
 
 #[test]
+fn selected_annotation_pointer_action_prefers_handles_then_body() {
+    let style = annotation_style(AnnotationTool::Rectangle, DEFAULT_ANNOTATION_COLOR, 3, 96);
+    let rect = Annotation::rectangle(RectI::new(10, 10, 60, 60), style);
+    let handle_size = 8;
+    assert_eq!(
+        selected_annotation_pointer_action(&rect, PointI::new(10, 10), 96, handle_size),
+        Some(AnnotationAdjustKind::Resize(AnnotationHandle::Box(
+            SelectionHandle::TopLeft
+        )))
+    );
+    assert_eq!(
+        selected_annotation_pointer_action(&rect, PointI::new(59, 34), 96, handle_size),
+        Some(AnnotationAdjustKind::Resize(AnnotationHandle::Box(
+            SelectionHandle::Right
+        )))
+    );
+    // Hollow rectangle interior stays drawable; its stroke moves it.
+    assert_eq!(
+        selected_annotation_pointer_action(&rect, PointI::new(35, 35), 96, handle_size),
+        None
+    );
+    assert_eq!(
+        selected_annotation_pointer_action(&rect, PointI::new(22, 10), 96, handle_size),
+        Some(AnnotationAdjustKind::Move)
+    );
+    let line_style = annotation_style(AnnotationTool::Line, DEFAULT_ANNOTATION_COLOR, 3, 96);
+    let line = Annotation::line(PointI::new(5, 5), PointI::new(40, 25), line_style);
+    assert_eq!(
+        selected_annotation_pointer_action(&line, PointI::new(40, 25), 96, handle_size),
+        Some(AnnotationAdjustKind::Resize(AnnotationHandle::LineEnd))
+    );
+    assert_eq!(
+        selected_annotation_pointer_action(&line, PointI::new(22, 15), 96, handle_size),
+        Some(AnnotationAdjustKind::Move)
+    );
+    assert_eq!(
+        annotation_handle_cursor_shape(AnnotationHandle::Box(SelectionHandle::Right)),
+        dimple_win::window::CursorShape::SizeWe
+    );
+    assert_eq!(
+        annotation_handle_cursor_shape(AnnotationHandle::LineEnd),
+        dimple_win::window::CursorShape::Move
+    );
+}
+
+#[test]
 fn annotation_handles_and_hit_testing_follow_z_order_and_line_endpoints() {
     let style = annotation_style(AnnotationTool::Rectangle, DEFAULT_ANNOTATION_COLOR, 3, 96);
     let rect = Annotation::rectangle(RectI::new(10, 10, 30, 30), style);

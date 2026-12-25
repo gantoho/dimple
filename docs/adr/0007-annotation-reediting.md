@@ -1,6 +1,6 @@
 # ADR-0007：已提交标注支持选中再编辑
 
-- **状态**：已接受
+- **状态**：已接受（第 1 条中“仅未选择标注工具时允许选中图元”的限定已由 [ADR-0059](0059-annotation-immediate-adjust-after-draw.md) 修订）
 - **日期**：2026-12-19
 - **决策者**：项目所有者提出，编码代理实施
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[Windows 兼容性](../WINDOWS_COMPATIBILITY.md)、[ADR-0002](0002-selection-adjust-without-default-tool.md)

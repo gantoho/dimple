@@ -18,6 +18,9 @@ const SHADOW_MAX_ALPHA: f32 = 0.42;
 /// Crisp dark edge outline drawn in the padding ring around the image so the
 /// sticker keeps a clear boundary even on light or busy backgrounds.
 const SHADOW_EDGE_ALPHA: f32 = 0.55;
+/// Crisp light edge outline just outside the dark rim so the sticker boundary
+/// stays visible on black or dark backgrounds (ADR-0060).
+const SHADOW_LIGHT_EDGE_ALPHA: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinMenuChoice {
@@ -137,10 +140,11 @@ pub fn show_pin_menu(
 
 /// Renders a premultiplied BGRA frame containing the scaled image at
 /// `(shadow_px, shadow_px)` surrounded by a soft black drop shadow shifted
-/// slightly downward and a 1-pixel dark edge outline.
+/// slightly downward and a dual-contrast outline: a 1-pixel dark rim next to
+/// the image plus a 1-pixel light rim just outside it (ADR-0052、ADR-0060).
 ///
 /// The image pixels are copied unchanged; only the padding pixels of the
-/// returned bitmap carry shadow alpha.
+/// returned bitmap carry shadow alpha or outline colors.
 pub fn render_pin_frame(scaled: &Bitmap, shadow_px: i32) -> Result<(Bitmap, i32), WinError> {
     if scaled.is_empty() {
         return Err(WinError::invalid("pin frame image"));
@@ -215,15 +219,22 @@ pub fn render_pin_frame(scaled: &Bitmap, shadow_px: i32) -> Result<(Bitmap, i32)
             };
             let distance = ((dx * dx + dy * dy) as f32).sqrt();
             let falloff = (1.0 - distance / shadow_radius).clamp(0.0, 1.0);
-            let mut alpha = SHADOW_MAX_ALPHA * falloff * falloff * 255.0;
-            if edge_dx <= 1 && edge_dy <= 1 {
-                alpha = alpha.max(SHADOW_EDGE_ALPHA * 255.0);
+            let shadow_alpha = SHADOW_MAX_ALPHA * falloff * falloff * 255.0;
+            let edge_distance = edge_dx.max(edge_dy);
+            if edge_distance == 1 {
+                let alpha = shadow_alpha.max(SHADOW_EDGE_ALPHA * 255.0);
+                let alpha = (alpha + 0.5).clamp(0.0, 255.0) as u8;
+                data[target..target + 4].copy_from_slice(&[0, 0, 0, alpha]);
+            } else if edge_distance == 2 {
+                // Premultiplied white keyline outside the dark rim: on dark
+                // backgrounds where the black edge and shadow disappear this
+                // light outline keeps the pin boundary visible (ADR-0060).
+                let alpha = (SHADOW_LIGHT_EDGE_ALPHA * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                data[target..target + 4].copy_from_slice(&[alpha, alpha, alpha, alpha]);
+            } else {
+                let alpha = (shadow_alpha + 0.5).clamp(0.0, 255.0) as u8;
+                data[target..target + 4].copy_from_slice(&[0, 0, 0, alpha]);
             }
-            let alpha = (alpha + 0.5).clamp(0.0, 255.0) as u8;
-            data[target] = 0;
-            data[target + 1] = 0;
-            data[target + 2] = 0;
-            data[target + 3] = alpha;
         }
     }
     Ok((frame, padding))
@@ -261,10 +272,26 @@ mod tests {
         assert_eq!(padding, 12);
         let alpha_at =
             |x: i32, y: i32| frame.data()[(y as usize * frame.stride() + x as usize * 4) + 3];
-        // 1px crisp rim directly outside every side of the image.
+        // 1px crisp dark rim directly outside every side of the image.
         assert_eq!(alpha_at(11, 12), 140);
         assert_eq!(alpha_at(16, 11), 140);
         assert_eq!(alpha_at(16, 16), 140);
+        let pixel_at = |x: i32, y: i32| {
+            let start = y as usize * frame.stride() + x as usize * 4;
+            [
+                frame.data()[start],
+                frame.data()[start + 1],
+                frame.data()[start + 2],
+                frame.data()[start + 3],
+            ]
+        };
+        assert_eq!(pixel_at(11, 12), [0, 0, 0, 140]);
+        // 1px premultiplied white rim right outside the dark rim.
+        assert_eq!(pixel_at(10, 12), [140, 140, 140, 140]);
+        assert_eq!(pixel_at(17, 16), [140, 140, 140, 140]);
+        assert_eq!(pixel_at(16, 10), [140, 140, 140, 140]);
+        assert_eq!(pixel_at(16, 17), [140, 140, 140, 140]);
+        assert_eq!(pixel_at(10, 10), [140, 140, 140, 140]);
         // Shadow falls downward: below the image is stronger than above it.
         assert!(alpha_at(16, 16 + 4) > alpha_at(16, 12 - 4));
         // Outer frame corners remain fully transparent.
@@ -275,6 +302,48 @@ mod tests {
             .crop(dimple_core::RectI::new(12, 12, 16, 16))
             .expect("inner crop");
         assert_eq!(inner.data(), image.data());
+    }
+
+    #[test]
+    fn pin_frame_light_rim_survives_black_background() {
+        let image = Bitmap::from_bgra8(4, 4, vec![0; 4 * 4 * 4]).expect("image");
+        let (frame, padding) = render_pin_frame(&image, 12).expect("frame");
+        assert_eq!(padding, 12);
+        let pixel_at = |x: i32, y: i32| {
+            let start = y as usize * frame.stride() + x as usize * 4;
+            [
+                frame.data()[start],
+                frame.data()[start + 1],
+                frame.data()[start + 2],
+                frame.data()[start + 3],
+            ]
+        };
+        // The dark rim blends into black, but the adjacent light rim remains
+        // a visible premultiplied white outline on every side.
+        assert_eq!(pixel_at(11, 12), [0, 0, 0, 140]);
+        for (x, y) in [(10, 12), (17, 12), (16, 10), (16, 17)] {
+            assert_eq!(pixel_at(x, y), [140, 140, 140, 140]);
+        }
+    }
+
+    #[test]
+    fn pin_frame_padding_of_two_still_carries_dual_rims() {
+        let image = Bitmap::from_bgra8(1, 1, vec![0, 0, 0, 255]).expect("image");
+        let (frame, padding) = render_pin_frame(&image, 2).expect("frame");
+        assert_eq!(padding, 2);
+        assert_eq!((frame.width(), frame.height()), (5, 5));
+        let pixel_at = |x: i32, y: i32| {
+            let start = y as usize * frame.stride() + x as usize * 4;
+            [
+                frame.data()[start],
+                frame.data()[start + 1],
+                frame.data()[start + 2],
+                frame.data()[start + 3],
+            ]
+        };
+        assert_eq!(pixel_at(1, 2), [0, 0, 0, 140]);
+        assert_eq!(pixel_at(0, 2), [140, 140, 140, 140]);
+        assert_eq!(pixel_at(4, 2), [140, 140, 140, 140]);
     }
 
     #[test]

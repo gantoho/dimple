@@ -1,6 +1,6 @@
 # ADR-0052：高对比选区边框与贴图阴影优化
 
-- **状态**：已接受
+- **状态**：已接受（第 4 条贴图帧的单层深色边缘已由 [ADR-0060](0060-pin-dual-contrast-outline.md) 扩展为深色内缘 + 浅色外缘双色轮廓）
 - **日期**：2026-12-24
 - **决策者**：用户反馈驱动（白色选区边框在白色背景上不可辨认；贴图阴影与贴图重新编辑边框需要优化）
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[Windows 兼容性规范](../WINDOWS_COMPATIBILITY.md)、[ADR-0019](0019-pin-desktop-sticker.md)、[ADR-0020](0020-loupe-and-pixel-nudge.md)、[ADR-0028](0028-reedit-pinned-image.md)
