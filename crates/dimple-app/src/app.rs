@@ -63,6 +63,7 @@ const VK_A: u32 = 0x41;
 const VK_C: u32 = 0x43;
 const VK_D: u32 = 0x44;
 const VK_E: u32 = 0x45;
+const VK_F: u32 = 0x46;
 const VK_I: u32 = 0x49;
 const VK_S: u32 = 0x53;
 const VK_T: u32 = 0x54;

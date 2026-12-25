@@ -619,8 +619,8 @@ pub enum WindowEventKind {
         virtual_key: u32,
         modifiers: KeyModifiers,
     },
-    /// A key was released; the capture session uses this to re-close the IME
-    /// keyboard after user toggles such as a bare Shift tap (ADR-0021).
+    /// A key was released; the capture session uses this to refresh Shift
+    /// selection constraints and re-close the IME keyboard (ADR-0021).
     KeyUp {
         virtual_key: u32,
         modifiers: KeyModifiers,

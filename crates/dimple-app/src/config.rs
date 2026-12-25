@@ -171,6 +171,25 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// Resets every settings-page value to its default while preserving
+    /// hotkeys, updater state and recent picked colors (ADR-0063).
+    pub fn reset_settings_defaults(&mut self) {
+        let defaults = Self::default();
+        self.autostart = defaults.autostart;
+        self.hide_ui_on_capture = defaults.hide_ui_on_capture;
+        self.check_updates_on_start = defaults.check_updates_on_start;
+        self.disable_notifications = defaults.disable_notifications;
+        self.loupe_zoom = defaults.loupe_zoom;
+        self.exit_button_hides_to_tray = defaults.exit_button_hides_to_tray;
+        self.annotation_color = defaults.annotation_color;
+        self.annotation_width = defaults.annotation_width;
+        self.pin_opacity = defaults.pin_opacity;
+        self.record_copy_history = defaults.record_copy_history;
+        self.clipboard_only_mode = defaults.clipboard_only_mode;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeyConfig {
@@ -553,6 +572,60 @@ mod tests {
         assert_eq!(fs::read(&path).expect("original still exists"), original);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reset_settings_defaults_preserves_hotkeys_and_runtime_state() {
+        let custom_hotkeys = HotkeyConfig {
+            capture: "Ctrl+Alt+S".to_owned(),
+            pin_clipboard: None,
+            history: Some("Ctrl+Alt+H".to_owned()),
+            toggle_main: Some("Ctrl+Alt+W".to_owned()),
+            close_pins: Some("Ctrl+Alt+X".to_owned()),
+            open_settings: Some("Ctrl+Alt+O".to_owned()),
+        };
+        let mut config = AppConfig {
+            hotkeys: custom_hotkeys.clone(),
+            autostart: true,
+            hide_ui_on_capture: false,
+            check_updates_on_start: true,
+            updated_to: Some("0.2.0".to_owned()),
+            pending_update: Some("v0.2.1".to_owned()),
+            disable_notifications: true,
+            loupe_zoom: 16,
+            exit_button_hides_to_tray: true,
+            annotation_color: ANNOTATION_COLOR_PRESETS[1],
+            annotation_width: 12,
+            pin_opacity: 40,
+            record_copy_history: false,
+            clipboard_only_mode: true,
+            recent_picked_colors: vec![0xFF12_3456],
+            ..AppConfig::default()
+        };
+        config.reset_settings_defaults();
+
+        let defaults = AppConfig::default();
+        assert_eq!(config.hotkeys, custom_hotkeys);
+        assert_eq!(config.autostart, defaults.autostart);
+        assert_eq!(config.hide_ui_on_capture, defaults.hide_ui_on_capture);
+        assert_eq!(
+            config.check_updates_on_start,
+            defaults.check_updates_on_start
+        );
+        assert_eq!(config.disable_notifications, defaults.disable_notifications);
+        assert_eq!(config.loupe_zoom, defaults.loupe_zoom);
+        assert_eq!(
+            config.exit_button_hides_to_tray,
+            defaults.exit_button_hides_to_tray
+        );
+        assert_eq!(config.annotation_color, defaults.annotation_color);
+        assert_eq!(config.annotation_width, defaults.annotation_width);
+        assert_eq!(config.pin_opacity, defaults.pin_opacity);
+        assert_eq!(config.record_copy_history, defaults.record_copy_history);
+        assert_eq!(config.clipboard_only_mode, defaults.clipboard_only_mode);
+        assert_eq!(config.updated_to.as_deref(), Some("0.2.0"));
+        assert_eq!(config.pending_update.as_deref(), Some("v0.2.1"));
+        assert_eq!(config.recent_picked_colors, vec![0xFF12_3456]);
     }
 
     #[test]

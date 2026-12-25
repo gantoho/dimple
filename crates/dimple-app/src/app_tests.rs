@@ -262,6 +262,15 @@ fn selection_hint_shows_dimensions_and_save_action() {
 }
 
 #[test]
+fn framing_hint_shows_live_dimensions_while_dragging() {
+    assert_eq!(framing_hint(None), DEFAULT_OVERLAY_HINT);
+    assert_eq!(
+        framing_hint(Some(RectI::new(10, 20, 110, 70))),
+        "100×50 · 松开完成选区 · Esc 取消"
+    );
+}
+
+#[test]
 fn selection_handles_are_hit_by_the_nearest_center() {
     let selection = RectI::new(10, 10, 50, 40);
 

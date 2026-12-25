@@ -1132,7 +1132,7 @@ impl App {
             } => self.handle_session_key(virtual_key, modifiers),
             WindowEventKind::KeyUp { virtual_key, .. } => {
                 if virtual_key == VK_SHIFT {
-                    self.on_shift_key_up();
+                    self.refresh_selection_constraint(false);
                 }
                 self.reassert_session_ime();
             }

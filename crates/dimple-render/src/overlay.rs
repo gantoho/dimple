@@ -104,6 +104,9 @@ const LOUPE_OUTLINE_WIDTH: i32 = 1;
 const LOUPE_BORDER_WIDTH: i32 = 2;
 const LOUPE_FRAME_WIDTH: i32 = LOUPE_OUTLINE_WIDTH + LOUPE_BORDER_WIDTH;
 const LOUPE_INFO_HEIGHT: i32 = 44;
+const LOUPE_INFO_TEXT_MARGIN: i32 = 12;
+const LOUPE_SWATCH_SIZE: i32 = 16;
+const LOUPE_SWATCH_GAP: i32 = 8;
 
 /// Normalizes a configured zoom to the nearest selectable preset level.
 pub fn normalize_loupe_zoom(zoom: i32) -> i32 {
@@ -201,6 +204,7 @@ pub enum LoupeColorFormat {
     Rgb,
     Hex,
     Hsl,
+    Hsv,
 }
 
 impl LoupeColorFormat {
@@ -208,7 +212,8 @@ impl LoupeColorFormat {
         match self {
             Self::Rgb => Self::Hex,
             Self::Hex => Self::Hsl,
-            Self::Hsl => Self::Rgb,
+            Self::Hsl => Self::Hsv,
+            Self::Hsv => Self::Rgb,
         }
     }
 
@@ -220,8 +225,26 @@ impl LoupeColorFormat {
                 let (hue, saturation, lightness) = rgb_to_hsl(rgb);
                 format!("hsl({hue}, {saturation}%, {lightness}%)")
             }
+            Self::Hsv => {
+                let (hue, saturation, value) = rgb_to_hsv(rgb);
+                format!("hsv({hue}, {saturation}%, {value}%)")
+            }
         }
     }
+}
+
+fn rgb_to_hue(r: f64, g: f64, b: f64, max: f64, delta: f64) -> u16 {
+    if delta <= f64::EPSILON {
+        return 0;
+    }
+    let hue = if max == r {
+        ((g - b) / delta) % 6.0
+    } else if max == g {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    } * 60.0;
+    hue.rem_euclid(360.0).round() as u16 % 360
 }
 
 fn rgb_to_hsl(rgb: [u8; 3]) -> (u16, u8, u8) {
@@ -232,6 +255,7 @@ fn rgb_to_hsl(rgb: [u8; 3]) -> (u16, u8, u8) {
     let min = r.min(g).min(b);
     let lightness = (max + min) / 2.0;
     let delta = max - min;
+    let hue = rgb_to_hue(r, g, b, max, delta);
     if delta <= f64::EPSILON {
         return (0, 0, (lightness * 100.0).round().clamp(0.0, 100.0) as u8);
     }
@@ -240,18 +264,30 @@ fn rgb_to_hsl(rgb: [u8; 3]) -> (u16, u8, u8) {
     } else {
         delta / (max + min)
     };
-    let hue = if max == r {
-        ((g - b) / delta) % 6.0
-    } else if max == g {
-        (b - r) / delta + 2.0
-    } else {
-        (r - g) / delta + 4.0
-    } * 60.0;
-    let hue = hue.rem_euclid(360.0).round() as u16 % 360;
     (
         hue,
         (saturation * 100.0).round().clamp(0.0, 100.0) as u8,
         (lightness * 100.0).round().clamp(0.0, 100.0) as u8,
+    )
+}
+
+fn rgb_to_hsv(rgb: [u8; 3]) -> (u16, u8, u8) {
+    let r = f64::from(rgb[0]) / 255.0;
+    let g = f64::from(rgb[1]) / 255.0;
+    let b = f64::from(rgb[2]) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let hue = rgb_to_hue(r, g, b, max, delta);
+    let saturation = if max <= f64::EPSILON {
+        0.0
+    } else {
+        delta / max
+    };
+    (
+        hue,
+        (saturation * 100.0).round().clamp(0.0, 100.0) as u8,
+        (max * 100.0).round().clamp(0.0, 100.0) as u8,
     )
 }
 
@@ -319,7 +355,6 @@ pub struct OverlayRenderer {
     text_bitmaps: RefCell<TextBitmapCache>,
     d2d_factory: ID2D1Factory1,
     hint_format: IDWriteTextFormat,
-    loupe_center_format: IDWriteTextFormat,
     loupe_left_format: IDWriteTextFormat,
     hint: String,
     hint_text: Vec<u16>,
@@ -398,7 +433,6 @@ impl OverlayRenderer {
         let loupe_swatch_brush = unsafe { context.CreateSolidColorBrush(&BORDER_COLOR, None) }
             .context("CreateSolidColorBrush(loupe swatch)")?;
         let hint_format = create_text_format(gpu, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        let loupe_center_format = create_text_format(gpu, 14.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
         let loupe_left_format = create_text_format(gpu, 14.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let annotation_brush = create_annotation_brush(&context)?;
         let annotation_stroke = create_annotation_stroke(gpu.d2d_factory())?;
@@ -425,7 +459,6 @@ impl OverlayRenderer {
             text_bitmaps: RefCell::new(TextBitmapCache::new()),
             d2d_factory: gpu.d2d_factory().clone(),
             hint_format,
-            loupe_center_format,
             loupe_left_format,
             hint: HINT_TEXT.to_owned(),
             hint_text: HINT_TEXT.encode_utf16().collect(),
@@ -1028,6 +1061,35 @@ struct LoupeRects {
     info: RectI,
 }
 
+/// Left-aligned readout geometry inside the loupe info bar: both rows share
+/// the same left margin so the coordinate row and the swatch/color row line
+/// up instead of one being centered and the other left-biased (ADR-0062).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoupeReadoutRects {
+    swatch: RectI,
+    coord: RectI,
+    color: RectI,
+}
+
+fn loupe_readout_rects(info: RectI) -> LoupeReadoutRects {
+    let half = LOUPE_INFO_HEIGHT / 2;
+    let left = info.left + LOUPE_INFO_TEXT_MARGIN;
+    let right = (info.right - LOUPE_INFO_TEXT_MARGIN).max(left);
+    let swatch_top = info.top + half + (half - LOUPE_SWATCH_SIZE).max(0) / 2;
+    let swatch = RectI::new(
+        left,
+        swatch_top,
+        left + LOUPE_SWATCH_SIZE,
+        swatch_top + LOUPE_SWATCH_SIZE,
+    );
+    let color_left = (swatch.right + LOUPE_SWATCH_GAP).min(right);
+    LoupeReadoutRects {
+        swatch,
+        coord: RectI::new(left, info.top, right, info.top + half),
+        color: RectI::new(color_left, info.top + half, right, info.bottom),
+    }
+}
+
 fn loupe_rects(box_rect: RectI) -> LoupeRects {
     let content = RectI::new(
         box_rect.left + LOUPE_FRAME_WIDTH,
@@ -1379,13 +1441,13 @@ impl OverlayRenderer {
         let color = assist.color;
         let color_value = assist.color_format.format(color);
         let color_units: Vec<u16> = color_value.encode_utf16().collect();
-        let swatch_rect = RectI::new(info.left + 26, info.top + 25, info.left + 42, info.top + 41);
-        let swatch = selection_to_d2d(swatch_rect);
+        let readout = loupe_readout_rects(info);
+        let swatch = selection_to_d2d(readout.swatch);
         let swatch_inner_rect = RectI::new(
-            swatch_rect.left + 1,
-            swatch_rect.top + 1,
-            swatch_rect.right - 1,
-            swatch_rect.bottom - 1,
+            readout.swatch.left + 1,
+            readout.swatch.top + 1,
+            readout.swatch.right - 1,
+            readout.swatch.bottom - 1,
         );
         let swatch_inner = selection_to_d2d(swatch_inner_rect);
         let swatch_color = D2D1_COLOR_F {
@@ -1401,26 +1463,14 @@ impl OverlayRenderer {
             self.context
                 .FillRectangle(&swatch_inner, &self.loupe_swatch_brush);
         }
-        let half_height = LOUPE_INFO_HEIGHT as f32 / 2.0;
-        let info_top = info.top as f32;
-        let coord_rect = D2D_RECT_F {
-            left: info.left as f32 + 4.0,
-            top: info_top,
-            right: info.right as f32 - 4.0,
-            bottom: info_top + half_height,
-        };
-        let color_rect = D2D_RECT_F {
-            left: swatch_inner_rect.right as f32 + 8.0,
-            top: info_top + half_height,
-            right: info.right as f32 - 4.0,
-            bottom: info.bottom as f32,
-        };
+        let coord_rect = selection_to_d2d(readout.coord);
+        let color_rect = selection_to_d2d(readout.color);
         // SAFETY: The text buffers are alive for the call; formats and brushes
         // belong to this renderer.
         unsafe {
             self.context.DrawText(
                 &coord_units,
-                &self.loupe_center_format,
+                &self.loupe_left_format,
                 &coord_rect,
                 &self.border_brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -1982,14 +2032,16 @@ mod tests {
     }
 
     #[test]
-    fn loupe_color_format_toggles_between_rgb_and_hex() {
+    fn loupe_color_format_cycles_rgb_hex_hsl_hsv() {
         let rgb = [234, 198, 72];
         assert_eq!(LoupeColorFormat::Rgb.format(rgb), "234, 198, 72");
         assert_eq!(LoupeColorFormat::Hex.format(rgb), "#EAC648");
         assert_eq!(LoupeColorFormat::Hsl.format(rgb), "hsl(47, 79%, 60%)");
+        assert_eq!(LoupeColorFormat::Hsv.format(rgb), "hsv(47, 69%, 92%)");
         assert_eq!(LoupeColorFormat::Rgb.toggled(), LoupeColorFormat::Hex);
         assert_eq!(LoupeColorFormat::Hex.toggled(), LoupeColorFormat::Hsl);
-        assert_eq!(LoupeColorFormat::Hsl.toggled(), LoupeColorFormat::Rgb);
+        assert_eq!(LoupeColorFormat::Hsl.toggled(), LoupeColorFormat::Hsv);
+        assert_eq!(LoupeColorFormat::Hsv.toggled(), LoupeColorFormat::Rgb);
         assert_eq!(
             LoupeColorFormat::Hsl.format([255, 0, 0]),
             "hsl(0, 100%, 50%)"
@@ -2011,5 +2063,41 @@ mod tests {
             LoupeColorFormat::Hsl.format([255, 255, 255]),
             "hsl(0, 0%, 100%)"
         );
+        assert_eq!(
+            LoupeColorFormat::Hsv.format([255, 0, 0]),
+            "hsv(0, 100%, 100%)"
+        );
+        assert_eq!(
+            LoupeColorFormat::Hsv.format([0, 255, 0]),
+            "hsv(120, 100%, 100%)"
+        );
+        assert_eq!(
+            LoupeColorFormat::Hsv.format([0, 0, 255]),
+            "hsv(240, 100%, 100%)"
+        );
+        assert_eq!(
+            LoupeColorFormat::Hsv.format([128, 128, 128]),
+            "hsv(0, 0%, 50%)"
+        );
+        assert_eq!(LoupeColorFormat::Hsv.format([0, 0, 0]), "hsv(0, 0%, 0%)");
+        assert_eq!(
+            LoupeColorFormat::Hsv.format([255, 255, 255]),
+            "hsv(0, 0%, 100%)"
+        );
+    }
+
+    #[test]
+    fn loupe_readout_rows_share_the_same_left_margin() {
+        let info = RectI::new(100, 200, 304, 244);
+        let readout = loupe_readout_rects(info);
+        assert_eq!(readout.coord.left, info.left + LOUPE_INFO_TEXT_MARGIN);
+        assert_eq!(readout.swatch.left, readout.coord.left);
+        assert_eq!(readout.color.left, readout.swatch.right + LOUPE_SWATCH_GAP);
+        assert_eq!(readout.coord.top, info.top);
+        assert_eq!(readout.swatch.top, info.top + 25);
+        assert_eq!(readout.swatch.bottom, info.top + 41);
+        assert_eq!(readout.color.top, info.top + 22);
+        assert_eq!(readout.color.bottom, info.bottom);
+        assert!(readout.color.right <= info.right);
     }
 }

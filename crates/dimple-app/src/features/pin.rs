@@ -1422,8 +1422,6 @@ impl App {
             cursor: None,
             cursor_monitor: None,
             loupe_color_format: LoupeColorFormat::Rgb,
-            loupe_shift_down: false,
-            loupe_shift_used: false,
             loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom) as f32,
             loupe_offset: PointI::new(0, 0),
             hint: selection_hint(Some(selection)),

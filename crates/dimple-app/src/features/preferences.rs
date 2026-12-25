@@ -421,7 +421,64 @@ impl App {
                     config.clipboard_only_mode = target
                 });
             }
+            SettingsControl::RestoreDefaults => self.restore_default_settings(),
         }
+    }
+
+    /// Restores every settings-page option to its default while leaving
+    /// hotkeys, updater state and recent picked colors untouched (ADR-0063).
+    fn restore_default_settings(&mut self) {
+        let previous = self.context.config.clone();
+        let mut target = previous.clone();
+        target.reset_settings_defaults();
+        if target == previous {
+            log::info!("settings already at defaults");
+            return;
+        }
+        let autostart_changed = target.autostart != previous.autostart;
+        let mut exe = None;
+        if autostart_changed {
+            match std::env::current_exe() {
+                Ok(path) => exe = Some(path),
+                Err(error) => {
+                    self.queue_alert(
+                        "Dimple 设置",
+                        &format!("无法读取程序路径：{error}。恢复默认已取消。"),
+                    );
+                    return;
+                }
+            }
+            if let Some(exe) = exe.as_ref()
+                && let Err(error) = autostart::set_enabled(target.autostart, exe)
+            {
+                self.queue_alert(
+                    "Dimple 设置",
+                    &format!("无法修改开机自动启动：{error}。恢复默认已取消。"),
+                );
+                return;
+            }
+        }
+        self.context.config = target;
+        if let Err(error) = self.context.config.save(&self.context.paths.settings_file) {
+            self.context.config = previous.clone();
+            let rollback = if autostart_changed {
+                exe.as_ref()
+                    .and_then(|exe| autostart::set_enabled(previous.autostart, exe).err())
+            } else {
+                None
+            };
+            let message = match rollback {
+                Some(rollback) => {
+                    format!("无法保存默认设置：{error}；且无法回滚开机自启：{rollback}。")
+                }
+                None => format!("无法保存默认设置：{error}。已恢复原值。"),
+            };
+            self.queue_alert("Dimple 设置", &message);
+        } else {
+            self.sync_annotation_style();
+            log::info!("settings restored to defaults");
+        }
+        self.invalidate_main();
     }
 
     /// Keeps the in-memory annotation style in sync with the persisted defaults

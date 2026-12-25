@@ -210,8 +210,8 @@ fn hotkey_layout_hit_tests_every_control() {
 
 #[test]
 fn settings_layout_hit_tests_every_control() {
-    assert_eq!(settings_max_scroll_px(96), 248);
-    assert_eq!(settings_max_scroll_px(144), 372);
+    assert_eq!(settings_max_scroll_px(96), 306);
+    assert_eq!(settings_max_scroll_px(144), 459);
     let layout = settings_layout(
         SETTINGS_CLIENT_WIDTH_DIP as u32,
         SETTINGS_CLIENT_HEIGHT_DIP as u32,
@@ -304,14 +304,26 @@ fn settings_layout_hit_tests_every_control() {
     assert_eq!(layout.annotation_width_increase.right, 370);
     assert_eq!(layout.pin_opacity_decrease.left, 268);
     assert_eq!(layout.pin_opacity_increase.right, 370);
-    // The content scrolls below the 102 DIP header inside the fixed 480 DIP
-    // window (ADR-0053).
+    // The content scrolls below the 102 DIP header and above the fixed footer
+    // inside the 480 DIP window (ADR-0053, ADR-0063).
     assert_eq!(MAIN_CLIENT_HEIGHT_DIP, 480);
     assert_eq!(layout.viewport.top, 102);
-    assert_eq!(layout.viewport.bottom, 480);
+    assert_eq!(layout.viewport.bottom, 422);
     assert_eq!(layout.scroll_px, 0);
-    let mut seen = [false; 17];
-    for scroll in [0, 248] {
+    assert_eq!(layout.restore_defaults.left, 288);
+    assert_eq!(layout.restore_defaults.right, 384);
+    assert_eq!(layout.restore_defaults.top, 434);
+    assert_eq!(layout.restore_defaults.bottom, 470);
+    let restore_center = PointI::new(
+        layout.restore_defaults.left + layout.restore_defaults.width() / 2,
+        layout.restore_defaults.top + layout.restore_defaults.height() / 2,
+    );
+    assert_eq!(
+        layout.hit_test(restore_center),
+        Some(SettingsControl::RestoreDefaults)
+    );
+    let mut seen = [false; 18];
+    for scroll in [0, 306] {
         let scrolled = settings_layout(
             SETTINGS_CLIENT_WIDTH_DIP as u32,
             SETTINGS_CLIENT_HEIGHT_DIP as u32,
@@ -323,7 +335,11 @@ fn settings_layout_hit_tests_every_control() {
             let rect = scrolled.rect(control);
             assert!(rect.width() > 0 && rect.height() > 0);
             let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
-            if scrolled.viewport.contains_point(center) {
+            if control == SettingsControl::RestoreDefaults {
+                // The fixed footer button stays hit-testable at any scroll.
+                assert_eq!(scrolled.hit_test(center), Some(control));
+                seen[index] = true;
+            } else if scrolled.viewport.contains_point(center) {
                 assert_eq!(scrolled.hit_test(center), Some(control));
                 seen[index] = true;
             }
@@ -350,8 +366,8 @@ fn settings_layout_hit_tests_every_control() {
         96,
         9999,
     );
-    assert_eq!(clamped.scroll_px, 248);
-    assert_eq!(clamped.autostart.bottom, layout.autostart.bottom - 248);
+    assert_eq!(clamped.scroll_px, 306);
+    assert_eq!(clamped.autostart.bottom, layout.autostart.bottom - 306);
     let scaled = settings_layout(780, 450, 144, 0);
     assert_eq!(scaled.autostart.left, 24);
     assert_eq!(scaled.autostart.right, 780 - 24);
@@ -425,7 +441,7 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         SettingsControl::Autostart.next(true),
-        SettingsControl::Update
+        SettingsControl::RestoreDefaults
     );
     assert_eq!(
         SettingsControl::DisableNotifications.next(false),
@@ -441,7 +457,15 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         SettingsControl::Update.next(false),
+        SettingsControl::RestoreDefaults
+    );
+    assert_eq!(
+        SettingsControl::RestoreDefaults.next(false),
         SettingsControl::Autostart
+    );
+    assert_eq!(
+        SettingsControl::RestoreDefaults.next(true),
+        SettingsControl::Update
     );
 
     assert_eq!(
@@ -502,7 +526,7 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         MainControl::last_for_tab(MainTab::Settings),
-        MainControl::Setting(SettingsControl::Update)
+        MainControl::Setting(SettingsControl::RestoreDefaults)
     );
     assert_eq!(
         MainControl::Tab(MainTab::Settings).next_in_tab(MainTab::Hotkey, true),
@@ -710,13 +734,24 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         96,
         0,
     );
-    // At scroll 0 the bottom of the window still shows the pin/history card
-    // (clipped by the viewport), not the page background.
-    let bottom_pixel = &settings.data()[(470 * settings.width() as usize + 200) * 4..][..3];
-    let margin_pixel = &settings.data()[(470 * settings.width() as usize + 8) * 4..][..3];
+    // At scroll 0 the viewport bottom still shows the pin/history card
+    // clipped above the footer gap, not the page background.
+    let bottom_pixel = &settings.data()[(418 * settings.width() as usize + 200) * 4..][..3];
+    let margin_pixel = &settings.data()[(418 * settings.width() as usize + 8) * 4..][..3];
     assert_ne!(bottom_pixel, margin_pixel);
+    // A visible gap separates the clipped viewport from the footer button.
+    let gap_pixel = &settings.data()[(428 * settings.width() as usize + 200) * 4..][..3];
+    let gap_margin_pixel = &settings.data()[(428 * settings.width() as usize + 8) * 4..][..3];
+    assert_eq!(gap_pixel, gap_margin_pixel);
+    // The fixed footer carries the secondary "恢复默认" button on the right.
+    let restore_pixel = (settings_geometry.restore_defaults.left as usize + 12) * 4;
+    let restore_row =
+        (settings_geometry.restore_defaults.top as usize + 18) * settings.width() as usize * 4;
+    let footer_button_pixel = &settings.data()[restore_row + restore_pixel..][..3];
+    let footer_page_pixel = &settings.data()[restore_row + 8 * 4..][..3];
+    assert_ne!(footer_button_pixel, footer_page_pixel);
     // Scrolled to the bottom, the exit options and update group are visible
-    // and the 18 DIP bottom margin shows the page background again.
+    // with the 18 DIP bottom margin above the footer showing page background.
     settings_surface.scroll_px = settings_max_scroll_px(96);
     let scrolled = render_settings_window(&settings_surface).expect("render scrolled settings");
     assert_active_tab_pill(&scrolled, tabs.settings);
@@ -727,8 +762,8 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         settings_max_scroll_px(96),
     );
     assert_accent_at(&scrolled, scrolled_geometry.exit_program);
-    let bottom_pixel = &scrolled.data()[(470 * scrolled.width() as usize + 200) * 4..][..3];
-    let margin_pixel = &scrolled.data()[(470 * scrolled.width() as usize + 8) * 4..][..3];
+    let bottom_pixel = &scrolled.data()[(424 * scrolled.width() as usize + 200) * 4..][..3];
+    let margin_pixel = &scrolled.data()[(424 * scrolled.width() as usize + 8) * 4..][..3];
     assert_eq!(bottom_pixel, margin_pixel);
     // The scrollbar track/thumb is drawn in the right margin.
     let bar_index = (300 * scrolled.width() as usize + 392) * 4;

@@ -714,6 +714,9 @@ impl App {
         let MainControl::Setting(control) = control else {
             return;
         };
+        if control == SettingsControl::RestoreDefaults {
+            return;
+        }
         let Some(handle) = self.main_handle else {
             return;
         };

@@ -39,7 +39,7 @@ pub const MAIN_CLIENT_WIDTH_DIP: i32 = 400;
 /// Shared height (ADR-0048): header (102) + four grouped settings sections
 /// (102–462) + 18 DIP bottom margin. The shortcut reference and reminders use
 /// native system dialogs instead of inline strips.
-pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 480;
+pub const MAIN_CLIENT_HEIGHT_DIP: i32 = 580;
 pub const SETTINGS_CLIENT_WIDTH_DIP: i32 = MAIN_CLIENT_WIDTH_DIP;
 pub const SETTINGS_CLIENT_HEIGHT_DIP: i32 = MAIN_CLIENT_HEIGHT_DIP;
 /// Inner padding of a list row (tile start offset).
@@ -67,6 +67,8 @@ const SETTINGS_ROW_COUNT: usize = 12;
 const SETTINGS_GROUP_COUNT: usize = 5;
 /// Bottom margin below the last settings card when fully scrolled.
 const SETTINGS_BOTTOM_MARGIN_DIP: i32 = 18;
+/// Visible gap between the settings scroll viewport and the fixed footer.
+const SETTINGS_FOOTER_GAP_DIP: i32 = 12;
 /// Row ranges of the five settings section cards (index ranges into the
 /// twelve settings rows, ordered by category): startup (0–2), screenshot and
 /// annotation (2–6), pin and history (6–9), window/notifications (9–11),
@@ -472,10 +474,12 @@ pub enum SettingsControl {
     ClipboardOnlyMode,
     Update,
     AutoUpdate,
+    /// Resets all settings-page values to defaults without changing hotkeys (ADR-0063).
+    RestoreDefaults,
 }
 
 impl SettingsControl {
-    pub const TAB_ORDER: [SettingsControl; 17] = [
+    pub const TAB_ORDER: [SettingsControl; 18] = [
         SettingsControl::Autostart,
         SettingsControl::AutoUpdate,
         SettingsControl::HideUi,
@@ -493,6 +497,7 @@ impl SettingsControl {
         SettingsControl::ExitProgram,
         SettingsControl::ExitToTray,
         SettingsControl::Update,
+        SettingsControl::RestoreDefaults,
     ];
 
     pub fn next(self, backwards: bool) -> Self {
@@ -544,8 +549,10 @@ pub struct SettingsLayout {
     pub clipboard_only_mode: RectI,
     pub update: RectI,
     pub auto_update: RectI,
+    pub restore_defaults: RectI,
     pub groups: [RectI; SETTINGS_GROUP_COUNT],
-    /// Visible region below the header; rows scrolled outside are not hit.
+    /// Visible region below the header and above the fixed footer; rows
+    /// scrolled outside are not hit.
     pub viewport: RectI,
     pub scroll_px: i32,
 }
@@ -570,15 +577,20 @@ impl SettingsLayout {
             SettingsControl::ClipboardOnlyMode => self.clipboard_only_mode,
             SettingsControl::Update => self.update,
             SettingsControl::AutoUpdate => self.auto_update,
+            SettingsControl::RestoreDefaults => self.restore_defaults,
         }
     }
 
     pub fn hit_test(&self, point: PointI) -> Option<SettingsControl> {
+        if self.restore_defaults.contains_point(point) {
+            return Some(SettingsControl::RestoreDefaults);
+        }
         if !self.viewport.contains_point(point) {
             return None;
         }
         SettingsControl::TAB_ORDER
             .into_iter()
+            .filter(|control| *control != SettingsControl::RestoreDefaults)
             .find(|control| self.rect(*control).contains_point(point))
     }
 }
@@ -659,7 +671,7 @@ const HOTKEY_ORDER: [MainControl; 12] = [
     MainControl::Hotkey(HotkeyControl::RestoreDefaults),
 ];
 
-const SETTINGS_ORDER: [MainControl; 22] = [
+const SETTINGS_ORDER: [MainControl; 23] = [
     MainControl::Tab(MainTab::Home),
     MainControl::Tab(MainTab::Hotkey),
     MainControl::Tab(MainTab::Settings),
@@ -682,6 +694,7 @@ const SETTINGS_ORDER: [MainControl; 22] = [
     MainControl::Setting(SettingsControl::ExitProgram),
     MainControl::Setting(SettingsControl::ExitToTray),
     MainControl::Setting(SettingsControl::Update),
+    MainControl::Setting(SettingsControl::RestoreDefaults),
 ];
 
 impl MainControl {
@@ -855,20 +868,25 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
     }
 }
 
-/// Maximum vertical scroll offset of the settings content at `dpi` (ADR-0053).
+/// Maximum vertical scroll offset of the settings content at `dpi` (ADR-0053,
+/// ADR-0063). The scrollable viewport stops above the fixed footer so the
+/// restore-defaults button stays visible.
 pub fn settings_max_scroll_px(dpi: u32) -> i32 {
     let dpi = dpi.max(96);
     let content_height = CONTENT_TOP_DIP
         + SETTINGS_ROW_COUNT as i32 * SETTINGS_ROW_HEIGHT_DIP
         + (SETTINGS_GROUP_COUNT as i32 - 1) * SETTINGS_GROUP_GAP_DIP
         + SETTINGS_BOTTOM_MARGIN_DIP;
-    (dip_px(content_height, dpi) - dip_px(MAIN_CLIENT_HEIGHT_DIP, dpi)).max(0)
+    let viewport_bottom_height = MAIN_CLIENT_HEIGHT_DIP
+        - FOOTER_BOTTOM_DIP
+        - FOOTER_BUTTON_HEIGHT_DIP
+        - SETTINGS_FOOTER_GAP_DIP;
+    (dip_px(content_height, dpi) - dip_px(viewport_bottom_height, dpi)).max(0)
 }
 
 pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> SettingsLayout {
     let dpi = dpi.max(96);
     let width_i = i32::try_from(width).unwrap_or(0).max(0);
-    let height_i = i32::try_from(height).unwrap_or(0).max(0);
     let scroll_px = scroll_px.clamp(0, settings_max_scroll_px(dpi));
     let margin = dip_px(CONTENT_MARGIN_DIP, dpi);
     let left = margin;
@@ -963,6 +981,17 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
         stepper(annotation_width);
     let (pin_opacity_decrease, pin_opacity_value, pin_opacity_increase) = stepper(pin_opacity);
 
+    let footer_button_top = footer_top(height, dpi);
+    let footer_button_height = dip_px(FOOTER_BUTTON_HEIGHT_DIP, dpi);
+    let restore_defaults = RectI::new(
+        (right - dip_px(FOOTER_RESTORE_DEFAULTS_WIDTH_DIP, dpi)).max(left),
+        footer_button_top,
+        right,
+        footer_button_top + footer_button_height,
+    );
+    let viewport_bottom =
+        (footer_button_top - dip_px(SETTINGS_FOOTER_GAP_DIP, dpi)).max(viewport_top);
+
     SettingsLayout {
         autostart,
         hide_ui,
@@ -990,8 +1019,9 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
         clipboard_only_mode,
         update,
         auto_update,
+        restore_defaults,
         groups,
-        viewport: RectI::new(0, viewport_top, width_i, height_i),
+        viewport: RectI::new(0, viewport_top, width_i, viewport_bottom),
         scroll_px,
     }
 }
@@ -2520,6 +2550,19 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
             let _ = RestoreDC(dc, saved_dc);
         }
     }
+    let restore_hovered = surface.hovered == Some(SettingsControl::RestoreDefaults);
+    let restore_pressed =
+        surface.pressed == Some(SettingsControl::RestoreDefaults) && restore_hovered;
+    draw_secondary_button(
+        dc,
+        layout.restore_defaults,
+        unit,
+        "恢复默认",
+        restore_hovered,
+        restore_pressed,
+        surface.focused == Some(SettingsControl::RestoreDefaults),
+        &fonts.label,
+    )?;
     draw_settings_scrollbar(dc, &layout, surface.width, dpi)?;
 
     downsample_canvas(&mut canvas, surface.width, surface.height)

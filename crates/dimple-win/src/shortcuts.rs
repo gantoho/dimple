@@ -68,7 +68,7 @@ pub const FIXED_SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             },
             ShortcutItem {
                 action: "放大镜切换颜色格式",
-                keys: "松开 Shift（RGB/HEX/HSL）",
+                keys: "F（RGB/HEX/HSL/HSV）",
             },
             ShortcutItem {
                 action: "复制放大镜颜色值",
@@ -84,7 +84,7 @@ pub const FIXED_SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             },
             ShortcutItem {
                 action: "放大镜平移",
-                keys: "Ctrl+滚轮 / Shift+滚轮",
+                keys: "Ctrl+滚轮 / Alt+滚轮",
             },
         ],
     },
@@ -232,7 +232,8 @@ mod tests {
             "Shift+WASD / 方向键",
             "Ctrl+Enter",
             "Ctrl+A",
-            "Ctrl+滚轮 / Shift+滚轮",
+            "F（RGB/HEX/HSL/HSV）",
+            "Ctrl+滚轮 / Alt+滚轮",
             "↑ / ↓",
             "Home / End",
             "Ctrl+C",

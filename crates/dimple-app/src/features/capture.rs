@@ -36,8 +36,8 @@ use crate::app::ui::toolbar::ToolbarUi;
 use crate::app::{
     App, CopyPayload, Effect, GraphicsFailure, MSG_CAPTURE_READY, MSG_COPY_READY, MSG_SAVE_READY,
     MSG_WINDOW_REFINED, Phase, SaveFailure, SavingState, VK_A, VK_C, VK_D, VK_DELETE, VK_DOWN,
-    VK_ESCAPE, VK_I, VK_LEFT, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_T, VK_UP, VK_W, VK_Y, VK_Z,
-    clamp_point, io_error_summary, normalize_png_destination, path_label,
+    VK_ESCAPE, VK_F, VK_I, VK_LEFT, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_T, VK_UP, VK_W, VK_Y,
+    VK_Z, clamp_point, io_error_summary, normalize_png_destination, path_label,
     save_image_to_temp_with_cancel, scale_dip,
 };
 use crate::jobs;
@@ -144,10 +144,8 @@ pub(in crate::app) struct CaptureState {
     /// assist (crosshair + magnifier, ADR-0020).
     pub(in crate::app) cursor: Option<PointI>,
     pub(in crate::app) cursor_monitor: Option<usize>,
-    /// Color value format and Shift debounce for the magnifier info bar.
+    /// Color value format for the magnifier info bar.
     pub(in crate::app) loupe_color_format: LoupeColorFormat,
-    pub(in crate::app) loupe_shift_down: bool,
-    pub(in crate::app) loupe_shift_used: bool,
     /// Session-only magnifier content zoom and pan offset (ADR-0032, ADR-0048).
     pub(in crate::app) loupe_zoom: f32,
     pub(in crate::app) loupe_offset: PointI,
@@ -435,8 +433,6 @@ impl App {
             cursor: None,
             cursor_monitor: None,
             loupe_color_format: LoupeColorFormat::Rgb,
-            loupe_shift_down: false,
-            loupe_shift_used: false,
             loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom) as f32,
             loupe_offset: PointI::new(0, 0),
             drag_threshold: mouse_drag_threshold(),
@@ -750,7 +746,7 @@ impl App {
             } => self.handle_session_key(virtual_key, modifiers),
             WindowEventKind::KeyUp { virtual_key, .. } => {
                 if virtual_key == VK_SHIFT {
-                    self.on_shift_key_up();
+                    self.refresh_selection_constraint(false);
                 }
                 self.reassert_session_ime();
             }
@@ -829,16 +825,17 @@ impl App {
                 if capture.active_monitor != Some(index) {
                     return;
                 }
-                if constrain {
-                    capture.loupe_shift_used = true;
-                }
                 if capture.drag_started {
                     let Some(canvas) = overlay_canvas(capture, index) else {
                         return;
                     };
                     let endpoint = selection_endpoint(anchor, current, canvas, constrain);
-                    capture.selection = RectI::from_inclusive_points(anchor, endpoint, canvas);
-                    repaint = true;
+                    let selection = RectI::from_inclusive_points(anchor, endpoint, canvas);
+                    if capture.selection != selection {
+                        capture.selection = selection;
+                        capture.hint = framing_hint(selection);
+                        repaint = true;
+                    }
                 } else if drag_threshold_crossed(anchor, current, capture.drag_threshold) {
                     let Some(canvas) = overlay_canvas(capture, index) else {
                         return;
@@ -848,7 +845,9 @@ impl App {
                     capture.preview = None;
                     capture.press_region = None;
                     let endpoint = selection_endpoint(anchor, current, canvas, constrain);
-                    capture.selection = RectI::from_inclusive_points(anchor, endpoint, canvas);
+                    let selection = RectI::from_inclusive_points(anchor, endpoint, canvas);
+                    capture.selection = selection;
+                    capture.hint = framing_hint(selection);
                     repaint = true;
                 }
             } else if capture.selection.is_none() && capture.slots.get(index).is_some() {
@@ -1009,9 +1008,6 @@ impl App {
             let Some(canvas) = overlay_canvas(capture, index) else {
                 return;
             };
-            if constrain && capture.drag_started {
-                capture.loupe_shift_used = true;
-            }
             capture.anchor = None;
             if capture.drag_started {
                 let endpoint = selection_endpoint(anchor, point, canvas, constrain);
@@ -1062,13 +1058,6 @@ impl App {
             }
             return;
         }
-        if virtual_key != VK_SHIFT {
-            if let Some(capture) = self.capture.as_mut() {
-                if capture.loupe_shift_down {
-                    capture.loupe_shift_used = true;
-                }
-            }
-        }
         match virtual_key {
             VK_ESCAPE => self.on_escape(),
             VK_RETURN if self.phase == Phase::Editing && !self.editing_gesture_in_progress() => {
@@ -1083,10 +1072,13 @@ impl App {
             VK_C if !modifiers.control && !modifiers.alt && self.loupe_visible() => {
                 self.copy_loupe_color();
             }
+            VK_F if !modifiers.control && !modifiers.alt && self.loupe_visible() => {
+                self.toggle_loupe_color_format();
+            }
             VK_I if !modifiers.control && !modifiers.alt && self.loupe_visible() => {
                 self.apply_loupe_color();
             }
-            VK_SHIFT => self.on_shift_key_down(),
+            VK_SHIFT => self.refresh_selection_constraint(true),
             VK_S if modifiers.control
                 && self.phase == Phase::Editing
                 && !self.editing_gesture_in_progress() =>
@@ -1144,7 +1136,7 @@ impl App {
         if self.exiting || self.text_edit.is_some() || delta == 0 {
             return;
         }
-        if modifiers.alt || modifiers.win {
+        if modifiers.win {
             return;
         }
         let steps = delta / 120;
@@ -1154,9 +1146,6 @@ impl App {
         let Some(capture) = self.capture.as_mut() else {
             return;
         };
-        if modifiers.shift {
-            capture.loupe_shift_used = true;
-        }
         let changed = if modifiers.control {
             // Ctrl + wheel pans the sampled content vertically; wheel down
             // reveals content further down (standard scrolling direction).
@@ -1167,8 +1156,9 @@ impl App {
             } else {
                 false
             }
-        } else if modifiers.shift {
-            // Shift + wheel pans horizontally (standard horizontal scroll).
+        } else if modifiers.alt {
+            // Alt + wheel pans horizontally; Shift is reserved for the square
+            // selection constraint, so it must not pan the magnifier.
             let next = stepped_loupe_offset(capture.loupe_offset, -steps, 0, capture.loupe_zoom);
             if next != capture.loupe_offset {
                 capture.loupe_offset = next;
@@ -1208,37 +1198,6 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn on_shift_key_down(&mut self) {
-        if let Some(capture) = self.capture.as_mut() {
-            if !capture.loupe_shift_down {
-                capture.loupe_shift_down = true;
-                capture.loupe_shift_used = false;
-            }
-            if capture.drag_started && capture.anchor.is_some() {
-                capture.loupe_shift_used = true;
-            }
-        }
-        self.refresh_selection_constraint(true);
-    }
-
-    pub(in crate::app) fn on_shift_key_up(&mut self) {
-        let clean_tap = match self.capture.as_mut() {
-            Some(capture) => {
-                let clean = capture.loupe_shift_down && !capture.loupe_shift_used;
-                capture.loupe_shift_down = false;
-                capture.loupe_shift_used = false;
-                clean
-            }
-            None => false,
-        };
-        self.refresh_selection_constraint(false);
-        // A bare Shift tap toggles the color readout (Snipaste-style); Shift
-        // used as a modifier (e.g. Shift+WASD) must not toggle it.
-        if clean_tap && self.loupe_visible() {
-            self.toggle_loupe_color_format();
-        }
-    }
-
     /// Re-shapes an active selection drag when Shift is pressed or released
     /// without waiting for the next mouse move.
     pub(in crate::app) fn refresh_selection_constraint(&mut self, constrain: bool) {
@@ -1268,6 +1227,7 @@ impl App {
                 None
             } else {
                 capture.selection = Some(selection);
+                capture.hint = framing_hint(Some(selection));
                 Some(index)
             }
         };
@@ -2622,6 +2582,20 @@ pub(in crate::app) fn selection_hint(selection: Option<RectI>) -> String {
     match selection {
         Some(selection) => format!(
             "{}×{} · 拖动调整选区，工具栏选择工具标注 · Enter/Ctrl+C 复制 · Ctrl+S 保存 · Esc 取消",
+            selection.width(),
+            selection.height()
+        ),
+        None => DEFAULT_OVERLAY_HINT.to_owned(),
+    }
+}
+
+/// Hint shown while the user is still dragging out the initial selection:
+/// live width/height replace the hover instructions as soon as a selection
+/// exists.
+pub(in crate::app) fn framing_hint(selection: Option<RectI>) -> String {
+    match selection {
+        Some(selection) => format!(
+            "{}×{} · 松开完成选区 · Esc 取消",
             selection.width(),
             selection.height()
         ),
