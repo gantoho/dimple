@@ -498,7 +498,12 @@ fn rasterize_text_uncached(
     let diff = fg_channel - key_channel;
     let style_alpha = ((color_argb >> 24) & 0xFF) as f32 / 255.0;
     let mut pixels = vec![0u8; bgra.len()];
-    for (source, destination) in bgra.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
+    for (source, destination) in bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(pixels.as_chunks_mut::<4>().0.iter_mut())
+    {
         let coverage = if diff == 0 {
             0.0
         } else {
@@ -616,7 +621,7 @@ mod tests {
     fn text_raster_matches_gdi_antialiased_ink_weight() {
         let raster = rasterize_text("测试Abc123", 18, 0xFF00_0000).expect("raster");
         let mut mass = 0.0f64;
-        for pixel in raster.pixels.chunks_exact(4) {
+        for pixel in raster.pixels.as_chunks::<4>().0 {
             mass += f64::from(pixel[3]) / 255.0;
         }
         // GDI ANTIALIASED_QUALITY black-on-key text measures about 385 at
@@ -680,7 +685,9 @@ mod tests {
         let raster = rasterize_text("A", 18, 0xFFFF_0000).expect("raster");
         let opaque = raster
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .find(|pixel| pixel[3] == 255)
             .expect("opaque red pixel");
         assert_eq!(&opaque[..3], &[0, 0, 255]);
@@ -698,7 +705,9 @@ mod tests {
             let raster = rasterize_text("A", 18, color).expect("raster");
             let opaque = raster
                 .pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .find(|pixel| pixel[3] == 255)
                 .unwrap_or_else(|| panic!("opaque pixel for {color:08X}"));
             assert_eq!(&opaque[..3], &expected, "color {color:08X}");
@@ -707,7 +716,9 @@ mod tests {
         let translucent = rasterize_text("A", 18, 0x80FF_0000).expect("raster");
         let max_alpha = translucent
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|pixel| pixel[3])
             .max()
             .unwrap_or(0);
@@ -715,7 +726,7 @@ mod tests {
             (126..=129).contains(&max_alpha),
             "translucent alpha {max_alpha}"
         );
-        for pixel in translucent.pixels.chunks_exact(4) {
+        for pixel in translucent.pixels.as_chunks::<4>().0 {
             assert!(pixel[2] <= pixel[3], "red channel must stay premultiplied");
         }
     }

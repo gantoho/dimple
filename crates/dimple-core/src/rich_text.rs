@@ -154,16 +154,15 @@ fn escape_html(text: &str) -> String {
 fn extract_fragment(raw: &str) -> Option<&str> {
     let start = header_offset(raw, "StartFragment");
     let end = header_offset(raw, "EndFragment");
-    if let (Some(start), Some(end)) = (start, end) {
-        if start < end
-            && end <= raw.len()
-            && raw.is_char_boundary(start)
-            && raw.is_char_boundary(end)
-        {
-            let fragment = raw[start..end].trim();
-            if !fragment.is_empty() {
-                return Some(fragment);
-            }
+    if let (Some(start), Some(end)) = (start, end)
+        && start < end
+        && end <= raw.len()
+        && raw.is_char_boundary(start)
+        && raw.is_char_boundary(end)
+    {
+        let fragment = raw[start..end].trim();
+        if !fragment.is_empty() {
+            return Some(fragment);
         }
     }
     let start_marker = "<!--StartFragment-->";
@@ -254,12 +253,12 @@ impl Builder {
         if self.chars + count > MAX_RICH_TEXT_CHARS {
             return false;
         }
-        if let Some(last) = self.spans.last_mut() {
-            if last.style == *style {
-                last.text.push_str(text);
-                self.chars += count;
-                return true;
-            }
+        if let Some(last) = self.spans.last_mut()
+            && last.style == *style
+        {
+            last.text.push_str(text);
+            self.chars += count;
+            return true;
         }
         self.spans.push(RichTextSpan {
             text: text.to_owned(),
@@ -492,12 +491,12 @@ fn parse_fragment(fragment: &str) -> Option<ParsedFragment> {
     }
     while stack.len() > 1 {
         let entry = stack.pop();
-        if let Some(entry) = entry {
-            if is_block_tag(&entry.name) {
-                let style = stack.last()?.style.clone();
-                if !builder.ensure_line_end(&style) {
-                    return None;
-                }
+        if let Some(entry) = entry
+            && is_block_tag(&entry.name)
+        {
+            let style = stack.last()?.style.clone();
+            if !builder.ensure_line_end(&style) {
+                return None;
             }
         }
     }
@@ -846,11 +845,23 @@ pub fn parse_css_color(value: &str) -> Option<u32> {
 }
 
 fn parse_hex_color(hex: &str) -> Option<u32> {
-    match hex.len() {
+    let bytes = hex.as_bytes();
+    let nibble = |byte: u8| -> Option<u32> {
+        match byte {
+            b'0'..=b'9' => Some(u32::from(byte - b'0')),
+            b'a'..=b'f' => Some(u32::from(byte - b'a' + 10)),
+            b'A'..=b'F' => Some(u32::from(byte - b'A' + 10)),
+            _ => None,
+        }
+    };
+    match bytes.len() {
         3 => {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            // Length is measured in bytes, so never use byte slices here:
+            // malformed clipboard HTML may contain multi-byte UTF-8. Decode
+            // the three ASCII nibbles through checked byte access instead.
+            let r = nibble(*bytes.first()?)? as u8;
+            let g = nibble(*bytes.get(1)?)? as u8;
+            let b = nibble(*bytes.get(2)?)? as u8;
             Some(
                 0xFF00_0000
                     | (u32::from(r * 17) << 16)
@@ -859,10 +870,16 @@ fn parse_hex_color(hex: &str) -> Option<u32> {
             )
         }
         6 => {
+            if !bytes.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
             let rgb = u32::from_str_radix(hex, 16).ok()?;
             Some(0xFF00_0000 | rgb)
         }
         8 => {
+            if !bytes.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
             let rgba = u32::from_str_radix(hex, 16).ok()?;
             let alpha = (rgba >> 24) & 0xFF;
             if alpha == 0 {
@@ -1009,11 +1026,24 @@ mod tests {
     fn parses_css_colors_variants() {
         assert_eq!(parse_css_color("#fff"), Some(0xFFFF_FFFF));
         assert_eq!(parse_css_color("#1e1e1e"), Some(0xFF1E_1E1E));
+        assert_eq!(parse_css_color("#éa"), None);
+        assert_eq!(parse_css_color("#8é"), None);
+        assert_eq!(parse_css_color("#é8"), None);
+        assert_eq!(parse_css_color("#ééé"), None);
         assert_eq!(parse_css_color("rgb(86, 156, 214)"), Some(0xFF56_9CD6));
         assert_eq!(parse_css_color("rgba(255, 0, 0, 0.5)"), Some(0xFFFF_0000));
         assert_eq!(parse_css_color("rgba(255, 0, 0, 0)"), None);
         assert_eq!(parse_css_color("red"), Some(0xFFFF_0000));
         assert_eq!(parse_css_color("not-a-color"), None);
+    }
+
+    #[test]
+    fn malformed_unicode_color_in_clipboard_html_is_ignored_without_panicking() {
+        for color in ["#éa", "#8é", "#é8", "#ééé"] {
+            let html = format!("<span style=\"color:{color}\">x</span>");
+            assert_eq!(parse_css_color(color), None);
+            assert!(RichTextDoc::from_html(&html, "x").is_none());
+        }
     }
 
     #[test]

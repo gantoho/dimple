@@ -176,7 +176,13 @@ mod tests {
     #[test]
     fn crop_copies_the_requested_subrectangle() {
         let mut image = Bitmap::new(4, 3).expect("valid size");
-        for (index, pixel) in image.data_mut().chunks_exact_mut(4).enumerate() {
+        for (index, pixel) in image
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             pixel[0] = index as u8;
             pixel[1] = 10;
             pixel[2] = 20;

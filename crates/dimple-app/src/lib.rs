@@ -1,6 +1,7 @@
 //! Application composition for Dimple.
 
 #![cfg(windows)]
+#![forbid(unsafe_code)]
 
 mod app;
 mod cli;

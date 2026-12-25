@@ -692,7 +692,13 @@ mod tests {
     #[test]
     fn mosaic_sampling_averages_blocks_and_clips_edges() {
         let mut image = Bitmap::new(4, 4).expect("image");
-        for (index, pixel) in image.data_mut().chunks_exact_mut(4).enumerate() {
+        for (index, pixel) in image
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             let x = index % 4;
             let y = index / 4;
             // BGRA: left half red-ish, right half blue-ish.

@@ -84,10 +84,8 @@ impl FileLogger {
                     > self.max_bytes
         });
 
-        if needs_rotation {
-            if let Err(error) = self.rotate(&mut guard) {
-                eprintln!("Dimple log rotation failed: {error}");
-            }
+        if needs_rotation && let Err(error) = self.rotate(&mut guard) {
+            eprintln!("Dimple log rotation failed: {error}");
         }
 
         if guard.is_none() {
@@ -153,10 +151,10 @@ impl Log for FileLogger {
     }
 
     fn flush(&self) {
-        if let Ok(mut guard) = self.state.lock() {
-            if let Some(state) = guard.as_mut() {
-                let _ = state.file.flush();
-            }
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            let _ = state.file.flush();
         }
     }
 }

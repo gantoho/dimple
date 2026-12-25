@@ -20,6 +20,41 @@ jobs:
           rustup show
           rustup component add rustfmt clippy
 
+      - name: MSRV check
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          cargo +1.88.0 check --workspace --all-targets --locked
+
+      - name: Architecture boundaries
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+          $byName = @{}
+          foreach ($package in $meta.packages) { $byName[$package.name] = $package }
+          function NormalDeps([string]$name) {
+            @($byName[$name].dependencies |
+              Where-Object { $null -eq $_.kind } |
+              ForEach-Object { $_.name } |
+              Sort-Object -Unique)
+          }
+
+          $core = NormalDeps 'dimple-core'
+          if (($core -join ',') -ne 'thiserror') {
+            throw "dimple-core must depend only on thiserror (normal deps: $($core -join ', '))"
+          }
+          if ((NormalDeps 'dimple-win') -contains 'dimple-render') {
+            throw 'dimple-win must not depend on dimple-render'
+          }
+          if ((NormalDeps 'dimple-render') -contains 'dimple-win') {
+            throw 'dimple-render must not depend on dimple-win'
+          }
+          foreach ($required in @('dimple-core', 'dimple-win', 'dimple-render')) {
+            if ((NormalDeps 'dimple-app') -notcontains $required) {
+              throw "dimple-app must compose $required"
+            }
+          }
+          Write-Output 'crate dependency direction is valid'
+
       - name: Documentation consistency
         shell: pwsh
         run: |

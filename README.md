@@ -175,6 +175,8 @@ v1 不支持贴图旋转、鼠标穿透或跨重启持久化；文字/代码贴�
 
 ## 构建与验证
 
+最低 Rust 版本为 1.88（见 `Cargo.toml` 的 `rust-version`）；日常开发按仓库的 `rust-toolchain.toml` 使用 stable 工具链。
+
 ```powershell
 # 格式与静态检查
 cargo fmt --all -- --check

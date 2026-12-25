@@ -233,10 +233,10 @@ fn standalone_allowed(virtual_key: u32) -> bool {
 
 fn key_code(token: &str) -> Option<u32> {
     let name = token.to_ascii_uppercase();
-    if let Some(number) = name.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()) {
-        if (1..=24).contains(&number) {
-            return Some(0x6F + number);
-        }
+    if let Some(number) = name.strip_prefix('F').and_then(|n| n.parse::<u32>().ok())
+        && (1..=24).contains(&number)
+    {
+        return Some(0x6F + number);
     }
     if name.len() == 1 {
         let byte = name.as_bytes()[0];

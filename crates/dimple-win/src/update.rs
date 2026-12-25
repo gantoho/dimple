@@ -30,10 +30,16 @@ use crate::error::{WinError, WinResultExt};
 
 const API_LATEST: &str = "https://api.github.com/repos/gantoho/dimple/releases/latest";
 const MAX_REDIRECTS: usize = 5;
+const MAX_RELEASE_JSON_BYTES: usize = 1024 * 1024;
+/// Hard ceiling for one downloaded update asset. Responses are streamed into
+/// a temporary file and rejected as soon as this many bytes are exceeded.
+pub const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 /// Failure receipt written by the detached updater when hashing, extraction,
 /// replacement or restart fails. Read and removed on the next launch so the
 /// user sees why the previous update did not complete.
 pub const UPDATE_RESULT_FILE: &str = "update-result.txt";
+
+type BodySink<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), WinError>;
 
 /// Path of the updater failure receipt inside the update cache directory.
 pub fn update_result_path(directory: &Path) -> PathBuf {
@@ -105,7 +111,7 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 /// newer than `current` (`Ok(None)` when already up to date or no release is
 /// published yet).
 pub fn check_for_update(current: &str) -> Result<Option<ReleaseInfo>, WinError> {
-    let (status, body) = get(API_LATEST)?;
+    let (status, body) = get_limited(API_LATEST, MAX_RELEASE_JSON_BYTES)?;
     if status == 404 {
         // No release has been published yet.
         return Ok(None);
@@ -151,30 +157,108 @@ fn parse_release(body: &[u8], current: &str) -> Result<Option<ReleaseInfo>, WinE
 pub fn download(url: &str, dest: &Path) -> Result<(), WinError> {
     let mut last = Err(WinError::update("下载失败"));
     for attempt in 0..2 {
-        match get(url) {
-            Ok((status, body)) if (200..300).contains(&status) => {
-                let mut file = File::create(dest).map_err(|error| {
-                    WinError::update(format!("无法写入 {}：{error}", dest.display()))
-                })?;
-                file.write_all(&body)
-                    .map_err(|error| WinError::update(format!("写入失败：{error}")))?;
-                return Ok(());
-            }
-            Ok((status, _)) => {
-                last = Err(WinError::update(format!(
-                    "下载失败：HTTP {status}（{}）",
-                    host_of(url)
-                )));
-            }
-            Err(error) => {
-                last = Err(error);
-            }
+        match download_once(url, dest) {
+            Ok(()) => return Ok(()),
+            Err(error) => last = Err(error),
         }
         if attempt == 0 {
             std::thread::sleep(std::time::Duration::from_millis(600));
         }
     }
     last
+}
+
+/// Downloads one response into a sibling `.part` file, following redirects
+/// without buffering the asset in memory. Only a fully written archive is
+/// renamed over `dest`; every failure removes the partial file and leaves an
+/// earlier archive at `dest` intact.
+fn download_once(url: &str, dest: &Path) -> Result<(), WinError> {
+    let partial = partial_download_path(dest);
+    let result = (|| {
+        let mut current = url.to_owned();
+        for _ in 0..MAX_REDIRECTS {
+            let file = File::create(&partial).map_err(|error| {
+                WinError::update(format!("无法写入 {}：{error}", dest.display()))
+            })?;
+            let mut writer = LimitedWriter::new(file, MAX_UPDATE_DOWNLOAD_BYTES);
+            let (status, location) =
+                request(&current, Some(&mut |chunk| writer.write_chunk(chunk)))?;
+            if (300..400).contains(&status) {
+                let Some(location) = location else {
+                    return Err(WinError::update(format!(
+                        "下载被重定向但缺少目标地址（HTTP {status}）"
+                    )));
+                };
+                current = resolve_location(&current, &location);
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(WinError::update(format!(
+                    "下载失败：HTTP {status}（{}）",
+                    host_of(url)
+                )));
+            }
+            let mut file = writer.into_inner();
+            file.flush()
+                .map_err(|error| WinError::update(format!("写入失败：{error}")))?;
+            fs::rename(&partial, dest).map_err(|error| {
+                WinError::update(format!("无法替换更新缓存 {}：{error}", dest.display()))
+            })?;
+            return Ok(());
+        }
+        Err(WinError::update("下载重定向次数过多"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    result
+}
+
+fn partial_download_path(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+/// Bounded sink shared by metadata and asset downloads. A chunk that would
+/// cross the limit is rejected before any of it is written, so callers never
+/// retain or persist a prefix of the excessive chunk.
+struct LimitedWriter<W: Write> {
+    inner: W,
+    written: u64,
+    limit: u64,
+}
+
+impl<W: Write> LimitedWriter<W> {
+    fn new(inner: W, limit: u64) -> Self {
+        Self {
+            inner,
+            written: 0,
+            limit,
+        }
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), WinError> {
+        let next = self
+            .written
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| WinError::update("下载大小计数溢出"))?;
+        if next > self.limit {
+            return Err(WinError::update(format!(
+                "响应超过大小上限（{} MiB）",
+                self.limit / (1024 * 1024)
+            )));
+        }
+        self.inner
+            .write_all(chunk)
+            .map_err(|error| WinError::update(format!("写入失败：{error}")))?;
+        self.written = next;
+        Ok(())
+    }
+
+    fn into_inner(self) -> W {
+        self.inner
+    }
 }
 
 fn host_of(url: &str) -> &str {
@@ -283,10 +367,14 @@ fn native_path(path: &Path) -> String {
 
 /// WinHTTP GET over HTTPS following redirect hops explicitly; returns the
 /// HTTP status and body of the final hop.
-fn get(url: &str) -> Result<(u16, Vec<u8>), WinError> {
+fn get_limited(url: &str, limit: usize) -> Result<(u16, Vec<u8>), WinError> {
     let mut current = url.to_owned();
     for _hop in 0..MAX_REDIRECTS {
-        let (status, location, body) = request(&current)?;
+        let mut body = Vec::new();
+        let (status, location) = request(
+            &current,
+            Some(&mut |chunk| append_limited(&mut body, chunk, limit)),
+        )?;
         if (300..400).contains(&status) {
             if let Some(location) = location {
                 current = resolve_location(&current, &location);
@@ -299,6 +387,20 @@ fn get(url: &str) -> Result<(u16, Vec<u8>), WinError> {
         return Ok((status, body));
     }
     Err(WinError::update("下载重定向次数过多"))
+}
+
+fn append_limited(target: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), WinError> {
+    let next = target
+        .len()
+        .checked_add(chunk.len())
+        .ok_or_else(|| WinError::update("响应大小计数溢出"))?;
+    if next > limit {
+        return Err(WinError::update(format!(
+            "响应超过大小上限（{limit} 字节）"
+        )));
+    }
+    target.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// Resolves a `Location` header value against the request URL.
@@ -322,11 +424,12 @@ fn resolve_location(base: &str, location: &str) -> String {
     }
 }
 
-/// One request/response round; returns the status, the `Location` header when
-/// present, and the body.
-fn request(url: &str) -> Result<(u16, Option<String>, Vec<u8>), WinError> {
-    // SAFETY: WinHTTP handles are closed on every path; the read buffer is
-    // sized before each call and only initialized bytes are kept.
+/// One request/response round. Only successful 2xx responses are streamed to
+/// `sink`; redirect and error bodies are discarded without buffering. The
+/// caller owns the sink and must still inspect the returned status.
+fn request(url: &str, mut sink: Option<BodySink<'_>>) -> Result<(u16, Option<String>), WinError> {
+    // SAFETY: Every WinHTTP handle is closed on all paths; buffers are sized
+    // before each call and the sink only receives bytes reported as read.
     unsafe {
         let session = WinHttpOpen(
             w!("Dimple/1.0 (+https://github.com/gantoho/dimple)"),
@@ -347,48 +450,59 @@ fn request(url: &str) -> Result<(u16, Option<String>, Vec<u8>), WinError> {
             if connect.is_null() {
                 return Err(WinError::last_os_error("WinHttpConnect"));
             }
-            let request = WinHttpOpenRequest(
-                connect,
-                w!("GET"),
-                PCWSTR(path.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                std::ptr::null(),
-                WINHTTP_FLAG_SECURE,
-            );
-            if request.is_null() {
-                return Err(WinError::last_os_error("WinHttpOpenRequest"));
-            }
-            let request_result = (|| {
-                WinHttpSendRequest(request, None, None, 0, 0, 0).context("WinHttpSendRequest")?;
-                WinHttpReceiveResponse(request, std::ptr::null_mut())
-                    .context("WinHttpReceiveResponse")?;
-                let status = http_status(request)?;
-                let location = redirect_location(request);
-                let mut body = Vec::new();
-                loop {
-                    let mut available = 0u32;
-                    WinHttpQueryDataAvailable(request, &mut available)
-                        .context("WinHttpQueryDataAvailable")?;
-                    if available == 0 {
-                        break;
-                    }
-                    let start = body.len();
-                    body.resize(start + available as usize, 0);
-                    let mut read = 0u32;
-                    WinHttpReadData(
-                        request,
-                        body[start..].as_mut_ptr() as *mut _,
-                        available,
-                        &mut read,
-                    )
-                    .context("WinHttpReadData")?;
-                    body.truncate(start + read as usize);
+            let connect_result = (|| {
+                let request = WinHttpOpenRequest(
+                    connect,
+                    w!("GET"),
+                    PCWSTR(path.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    std::ptr::null(),
+                    WINHTTP_FLAG_SECURE,
+                );
+                if request.is_null() {
+                    return Err(WinError::last_os_error("WinHttpOpenRequest"));
                 }
-                Ok((status, location, body))
+                let request_result = (|| {
+                    WinHttpSendRequest(request, None, None, 0, 0, 0)
+                        .context("WinHttpSendRequest")?;
+                    WinHttpReceiveResponse(request, std::ptr::null_mut())
+                        .context("WinHttpReceiveResponse")?;
+                    let status = http_status(request)?;
+                    let location = redirect_location(request);
+                    if (200..300).contains(&status)
+                        && let Some(callback) = sink.as_deref_mut()
+                    {
+                        let mut buffer = vec![0u8; 64 * 1024];
+                        loop {
+                            let mut available = 0u32;
+                            WinHttpQueryDataAvailable(request, &mut available)
+                                .context("WinHttpQueryDataAvailable")?;
+                            if available == 0 {
+                                break;
+                            }
+                            let length = (available as usize).min(buffer.len());
+                            let mut read = 0u32;
+                            WinHttpReadData(
+                                request,
+                                buffer.as_mut_ptr().cast(),
+                                length as u32,
+                                &mut read,
+                            )
+                            .context("WinHttpReadData")?;
+                            if read == 0 {
+                                return Err(WinError::update("下载提前结束"));
+                            }
+                            callback(&buffer[..read as usize])?;
+                        }
+                    }
+                    Ok((status, location))
+                })();
+                let _ = WinHttpCloseHandle(request);
+                request_result
             })();
-            let _ = WinHttpCloseHandle(request);
-            request_result
+            let _ = WinHttpCloseHandle(connect);
+            connect_result
         })();
         let _ = WinHttpCloseHandle(session);
         result
@@ -476,6 +590,39 @@ fn split_url(url: &str) -> Result<(Vec<u16>, Vec<u16>), WinError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn limited_writer_streams_chunks_and_rejects_oversized_data_before_writing() {
+        let mut writer = LimitedWriter::new(Cursor::new(Vec::new()), 4);
+        writer.write_chunk(b"ab").expect("first chunk");
+        writer
+            .write_chunk(b"cd")
+            .expect("chunk reaches exact limit");
+        let error = writer.write_chunk(b"e").expect_err("chunk above limit");
+        assert!(error.to_string().contains("大小上限"), "{error}");
+
+        // The rejected chunk was not written, and the accepted prefix remains bounded.
+        assert_eq!(writer.into_inner().into_inner(), b"abcd".to_vec());
+    }
+
+    #[test]
+    fn metadata_accumulator_enforces_the_same_hard_limit() {
+        let mut body = Vec::new();
+        append_limited(&mut body, b"abc", 4).expect("within limit");
+        let error = append_limited(&mut body, b"de", 4).expect_err("above limit");
+        assert!(error.to_string().contains("大小上限"), "{error}");
+        assert_eq!(body.as_slice(), b"abc");
+    }
+
+    #[test]
+    fn partial_download_uses_a_sibling_path_without_changing_the_extension() {
+        let destination = Path::new("C:\\cache\\dimple-0.2.0-windows-x64.zip");
+        assert_eq!(
+            partial_download_path(destination),
+            PathBuf::from("C:\\cache\\dimple-0.2.0-windows-x64.zip.part")
+        );
+    }
 
     #[test]
     fn compares_numeric_versions_segment_by_segment() {

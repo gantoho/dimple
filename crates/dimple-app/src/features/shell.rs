@@ -71,11 +71,172 @@ pub(in crate::app) const HOTKEY_OPEN_SETTINGS: i32 = 11;
 
 pub(in crate::app) const HOTKEY_OPEN_SETTINGS_ALT: i32 = 12;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum AppMessage {
+    CaptureReady,
+    CopyReady,
+    SaveReady,
+    PinClipboardReady,
+    PinCopyReady,
+    PinSaveReady,
+    UpdateReady,
+    WindowRefined,
+    HistoryPreviewReady,
+    HistoryThumbnailReady,
+    HistoryBackdropReady,
+    PinZoomReady,
+    HistoryCopyReady,
+    ClipboardHistoryReady,
+    HistoryAnchorReady,
+    TextCommit,
+    TextCancel,
+    TextMoved { x: i32, y: i32 },
+}
+
+fn with_token(
+    actual: usize,
+    expected: usize,
+    error: &'static str,
+    message: AppMessage,
+) -> Result<Option<AppMessage>, &'static str> {
+    if actual == expected {
+        Ok(Some(message))
+    } else {
+        Err(error)
+    }
+}
+
+/// Decodes application-defined wakeups once and verifies their private token
+/// before any state is touched. Keeping the token check next to the numeric
+/// mapping prevents new handlers from accidentally bypassing it.
+pub(in crate::app) fn decode_app_message(
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    token: usize,
+) -> Result<Option<AppMessage>, &'static str> {
+    match message {
+        MSG_CAPTURE_READY => with_token(
+            wparam,
+            token,
+            "ignored capture wake with an invalid token",
+            AppMessage::CaptureReady,
+        ),
+        MSG_COPY_READY => with_token(
+            wparam,
+            token,
+            "ignored copy wake with an invalid token",
+            AppMessage::CopyReady,
+        ),
+        MSG_UPDATE_READY => with_token(
+            wparam,
+            token,
+            "ignored update wake with an invalid token",
+            AppMessage::UpdateReady,
+        ),
+        MSG_SAVE_READY => with_token(
+            wparam,
+            token,
+            "ignored save wake with an invalid token",
+            AppMessage::SaveReady,
+        ),
+        MSG_WINDOW_REFINED => with_token(
+            wparam,
+            token,
+            "ignored window refinement wake with an invalid token",
+            AppMessage::WindowRefined,
+        ),
+        MSG_HISTORY_PREVIEW_READY => with_token(
+            wparam,
+            token,
+            "ignored history preview wake with an invalid token",
+            AppMessage::HistoryPreviewReady,
+        ),
+        MSG_HISTORY_THUMBNAIL_READY => with_token(
+            wparam,
+            token,
+            "ignored history thumbnail wake with an invalid token",
+            AppMessage::HistoryThumbnailReady,
+        ),
+        MSG_HISTORY_BACKDROP_READY => with_token(
+            wparam,
+            token,
+            "ignored history backdrop wake with an invalid token",
+            AppMessage::HistoryBackdropReady,
+        ),
+        MSG_HISTORY_ANCHOR_READY => with_token(
+            wparam,
+            token,
+            "ignored history anchor wake with an invalid token",
+            AppMessage::HistoryAnchorReady,
+        ),
+        MSG_HISTORY_COPY_READY => with_token(
+            wparam,
+            token,
+            "ignored history copy wake with an invalid token",
+            AppMessage::HistoryCopyReady,
+        ),
+        MSG_PIN_CLIPBOARD_READY => with_token(
+            wparam,
+            token,
+            "ignored pin-clipboard wake with an invalid token",
+            AppMessage::PinClipboardReady,
+        ),
+        MSG_PIN_COPY_READY => with_token(
+            wparam,
+            token,
+            "ignored pin-copy wake with an invalid token",
+            AppMessage::PinCopyReady,
+        ),
+        MSG_PIN_SAVE_READY => with_token(
+            wparam,
+            token,
+            "ignored pin-save wake with an invalid token",
+            AppMessage::PinSaveReady,
+        ),
+        MSG_PIN_ZOOM_READY => with_token(
+            wparam,
+            token,
+            "ignored pin-zoom wake with an invalid token",
+            AppMessage::PinZoomReady,
+        ),
+        MSG_CLIPBOARD_HISTORY_READY => with_token(
+            wparam,
+            token,
+            "ignored clipboard-history wake with an invalid token",
+            AppMessage::ClipboardHistoryReady,
+        ),
+        text_input::MSG_TEXT_COMMIT => with_token(
+            lparam as usize,
+            token,
+            "ignored text commit with an invalid token",
+            AppMessage::TextCommit,
+        ),
+        text_input::MSG_TEXT_CANCEL => with_token(
+            lparam as usize,
+            token,
+            "ignored text cancel with an invalid token",
+            AppMessage::TextCancel,
+        ),
+        text_input::MSG_TEXT_MOVED => {
+            if (wparam >> 32) as u32 != token as u32 {
+                Err("ignored text move with an invalid token")
+            } else {
+                Ok(Some(AppMessage::TextMoved {
+                    x: wparam as u32 as i32,
+                    y: lparam as i32,
+                }))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 impl App {
     pub(in crate::app) fn create_ui(&mut self, show_main: bool) -> Result<(), StartupError> {
         // Native popup menus follow the system theme from the very first menu
         // (ADR-0048); unsupported systems keep their default appearance.
-        theme::apply_menu_theme(self.theme);
+        theme::apply_menu_theme(self.shell.theme);
         // Every worker wake-up carries this unguessable token. Without it a
         // same-user process could post an app-defined message id and make the
         // UI poll the wrong pending task or commit/cancel unrelated state.
@@ -91,7 +252,7 @@ impl App {
                 (default_hotkey, Some(error))
             }
         };
-        self.capture_hotkey = capture_hotkey;
+        self.hotkeys.capture = capture_hotkey;
         let hotkey_text = capture_hotkey.to_string();
         if hotkey_config_error.is_some() {
             self.context.config.hotkeys.capture = hotkey_text.clone();
@@ -110,7 +271,7 @@ impl App {
                 }
             },
         };
-        self.pin_hotkey = pin_hotkey;
+        self.hotkeys.pin = pin_hotkey;
         let pin_text = pin_hotkey.map(|binding| binding.to_string());
         if pin_config_error.is_some() {
             self.context.config.hotkeys.pin_clipboard = pin_text.clone();
@@ -132,7 +293,7 @@ impl App {
                 }
             },
         };
-        self.history_hotkey = history_hotkey;
+        self.hotkeys.history = history_hotkey;
         let history_text = history_hotkey.map(|binding| binding.to_string());
         if history_config_error.is_some() {
             self.context.config.hotkeys.history = history_text.clone();
@@ -154,7 +315,7 @@ impl App {
                 }
             },
         };
-        self.toggle_main_hotkey = toggle_main_hotkey;
+        self.hotkeys.toggle_main = toggle_main_hotkey;
         let toggle_main_text = toggle_main_hotkey.map(|binding| binding.to_string());
         if toggle_main_config_error.is_some() {
             self.context.config.hotkeys.toggle_main = toggle_main_text.clone();
@@ -176,7 +337,7 @@ impl App {
                 }
             },
         };
-        self.close_pins_hotkey = close_pins_hotkey;
+        self.hotkeys.close_pins = close_pins_hotkey;
         let close_pins_text = close_pins_hotkey.map(|binding| binding.to_string());
         if close_pins_config_error.is_some() {
             self.context.config.hotkeys.close_pins = close_pins_text.clone();
@@ -199,7 +360,7 @@ impl App {
                 }
             },
         };
-        self.open_settings_hotkey = open_settings_hotkey;
+        self.hotkeys.open_settings = open_settings_hotkey;
         let open_settings_text = open_settings_hotkey.map(|binding| binding.to_string());
         if open_settings_config_error.is_some() {
             self.context.config.hotkeys.open_settings = open_settings_text.clone();
@@ -229,15 +390,15 @@ impl App {
         )?;
         let handle = window.handle();
 
-        self._main_window = Some(window);
-        self.main_handle = Some(handle);
-        theme::apply_title_bar_theme(handle, self.theme);
+        self.shell.main_window = Some(window);
+        self.shell.main_handle = Some(handle);
+        theme::apply_title_bar_theme(handle, self.shell.theme);
 
         if show_main {
             handle.show();
             handle.activate();
             let _ = handle.focus();
-            self.main_visible = true;
+            self.shell.main_visible = true;
         }
 
         let mut setup_errors = Vec::new();
@@ -270,7 +431,7 @@ impl App {
         }
         match capture_hotkey.register(handle, HOTKEY_CAPTURE) {
             Ok(()) => {
-                self.capture_hotkey_id = Some(HOTKEY_CAPTURE);
+                self.hotkeys.capture_id = Some(HOTKEY_CAPTURE);
                 log::info!("registered capture hotkey {hotkey_text}");
             }
             Err(error) => {
@@ -287,7 +448,7 @@ impl App {
         if let Some(binding) = pin_hotkey {
             match binding.register(handle, HOTKEY_PIN) {
                 Ok(()) => {
-                    self.pin_hotkey_id = Some(HOTKEY_PIN);
+                    self.hotkeys.pin_id = Some(HOTKEY_PIN);
                     log::info!("registered pin hotkey {binding}");
                 }
                 Err(error) => {
@@ -305,7 +466,7 @@ impl App {
         if let Some(binding) = history_hotkey {
             match binding.register(handle, HOTKEY_HISTORY) {
                 Ok(()) => {
-                    self.history_hotkey_id = Some(HOTKEY_HISTORY);
+                    self.hotkeys.history_id = Some(HOTKEY_HISTORY);
                     log::info!("registered history hotkey {binding}");
                 }
                 Err(error) => {
@@ -323,7 +484,7 @@ impl App {
         if let Some(binding) = toggle_main_hotkey {
             match binding.register(handle, HOTKEY_TOGGLE_MAIN) {
                 Ok(()) => {
-                    self.toggle_main_hotkey_id = Some(HOTKEY_TOGGLE_MAIN);
+                    self.hotkeys.toggle_main_id = Some(HOTKEY_TOGGLE_MAIN);
                     log::info!("registered toggle-main hotkey {binding}");
                 }
                 Err(error) => {
@@ -341,7 +502,7 @@ impl App {
         if let Some(binding) = close_pins_hotkey {
             match binding.register(handle, HOTKEY_CLOSE_PINS) {
                 Ok(()) => {
-                    self.close_pins_hotkey_id = Some(HOTKEY_CLOSE_PINS);
+                    self.hotkeys.close_pins_id = Some(HOTKEY_CLOSE_PINS);
                     log::info!("registered close-pins hotkey {binding}");
                 }
                 Err(error) => {
@@ -359,7 +520,7 @@ impl App {
         if let Some(binding) = open_settings_hotkey {
             match binding.register(handle, HOTKEY_OPEN_SETTINGS) {
                 Ok(()) => {
-                    self.open_settings_hotkey_id = Some(HOTKEY_OPEN_SETTINGS);
+                    self.hotkeys.open_settings_id = Some(HOTKEY_OPEN_SETTINGS);
                     log::info!("registered open-settings hotkey {binding}");
                 }
                 Err(error) => {
@@ -410,8 +571,8 @@ impl App {
             },
         ) {
             Ok(window) => {
-                self.history_handle = Some(window.handle());
-                self._history_window = Some(window);
+                self.history.handle = Some(window.handle());
+                self.history.window = Some(window);
             }
             Err(error) => {
                 log::warn!("failed to create copy history panel window: {error}");
@@ -420,8 +581,8 @@ impl App {
 
         match TrayIcon::install(handle, &tray_tooltip(&hotkey_text, pin_text.as_deref())) {
             Ok(tray) => {
-                self.taskbar_created_message = tray::taskbar_created_message().unwrap_or(0);
-                self.tray = Some(tray);
+                self.shell.taskbar_created_message = tray::taskbar_created_message().unwrap_or(0);
+                self.shell.tray = Some(tray);
                 match Window::create(
                     &WindowConfig {
                         title: "Dimple 托盘菜单宿主",
@@ -433,7 +594,7 @@ impl App {
                 ) {
                     Ok(host) => {
                         host.handle().show_inactive();
-                        self.tray_menu_host = Some(host);
+                        self.shell.tray_menu_host = Some(host);
                     }
                     Err(error) => {
                         log::warn!("failed to create tray menu host window: {error}");
@@ -452,11 +613,11 @@ impl App {
         }
         setup_errors.extend(startup_notices(&self.context));
 
-        if !show_main && self.tray.is_none() {
+        if !show_main && self.shell.tray.is_none() {
             handle.show();
             handle.activate();
             let _ = handle.focus();
-            self.main_visible = true;
+            self.shell.main_visible = true;
         }
 
         if !setup_errors.is_empty() {
@@ -477,7 +638,7 @@ impl App {
     /// Re-docks the non-draggable main window to the bottom-right corner of
     /// the primary work area (ADR-0026).
     pub(in crate::app) fn reposition_main_bottom_right(&mut self) {
-        if let Some(handle) = self.main_handle {
+        if let Some(handle) = self.shell.main_handle {
             let _ = handle.move_to(main_window_bounds());
         }
     }
@@ -488,17 +649,17 @@ impl App {
         }
         match event.kind {
             WindowEventKind::HotKey { id } => {
-                if Some(id) == self.capture_hotkey_id {
+                if Some(id) == self.hotkeys.capture_id {
                     self.start_capture();
-                } else if Some(id) == self.pin_hotkey_id {
+                } else if Some(id) == self.hotkeys.pin_id {
                     self.on_pin_hotkey();
-                } else if Some(id) == self.history_hotkey_id {
+                } else if Some(id) == self.hotkeys.history_id {
                     self.open_history_panel();
-                } else if Some(id) == self.toggle_main_hotkey_id {
+                } else if Some(id) == self.hotkeys.toggle_main_id {
                     self.toggle_main_window();
-                } else if Some(id) == self.close_pins_hotkey_id {
+                } else if Some(id) == self.hotkeys.close_pins_id {
                     self.close_all_pins();
-                } else if Some(id) == self.open_settings_hotkey_id {
+                } else if Some(id) == self.hotkeys.open_settings_id {
                     self.open_settings();
                 }
                 return;
@@ -519,7 +680,7 @@ impl App {
                 return;
             }
             WindowEventKind::DpiChanged { .. } => {
-                self.settings_scroll_drag = None;
+                self.shell.settings_scroll_drag = None;
                 self.reposition_main_bottom_right();
                 self.clamp_settings_scroll();
                 self.invalidate_main();
@@ -558,30 +719,34 @@ impl App {
         match event.kind {
             WindowEventKind::Paint => self.paint_main_window(),
             WindowEventKind::Size { .. } => {
-                self.settings_scroll_drag = None;
+                self.shell.settings_scroll_drag = None;
                 self.invalidate_main();
             }
             WindowEventKind::MouseMove { x, y, .. } => {
-                if let Some(drag) = self.settings_scroll_drag {
-                    let dpi = self.main_handle.map(|handle| handle.dpi()).unwrap_or(96);
+                if let Some(drag) = self.shell.settings_scroll_drag {
+                    let dpi = self
+                        .shell
+                        .main_handle
+                        .map(|handle| handle.dpi())
+                        .unwrap_or(96);
                     let next =
                         (drag.offset_for_pointer(y) as i32).clamp(0, settings_max_scroll_px(dpi));
-                    if next != self.settings_scroll {
-                        self.settings_scroll = next;
-                        self.main_hovered = None;
-                        self.main_pressed = None;
+                    if next != self.shell.settings_scroll {
+                        self.shell.settings_scroll = next;
+                        self.shell.main_hovered = None;
+                        self.shell.main_pressed = None;
                         self.invalidate_main();
                     }
                     return;
                 }
                 let next = self.ui_hit_test(x, y);
-                if self.main_hovered != next {
-                    self.main_hovered = next;
+                if self.shell.main_hovered != next {
+                    self.shell.main_hovered = next;
                     self.invalidate_main();
                 }
             }
             WindowEventKind::MouseLeave => {
-                if self.main_hovered.take().is_some() {
+                if self.shell.main_hovered.take().is_some() {
                     self.invalidate_main();
                 }
             }
@@ -591,24 +756,24 @@ impl App {
                     return;
                 }
                 if let Some(control) = self.ui_hit_test(x, y) {
-                    self.main_pressed = Some(control);
-                    self.main_focused = Some(control);
+                    self.shell.main_pressed = Some(control);
+                    self.shell.main_focused = Some(control);
                     self.invalidate_main();
                 }
             }
             WindowEventKind::MouseUp { x, y, .. } => {
-                if self.settings_scroll_drag.take().is_some() {
+                if self.shell.settings_scroll_drag.take().is_some() {
                     self.invalidate_main();
                     return;
                 }
-                let pressed = self.main_pressed.take();
+                let pressed = self.shell.main_pressed.take();
                 if pressed.is_some() {
                     self.invalidate_main();
                 }
-                if let Some(pressed) = pressed {
-                    if self.ui_hit_test(x, y) == Some(pressed) {
-                        self.invoke_control(pressed);
-                    }
+                if let Some(pressed) = pressed
+                    && self.ui_hit_test(x, y) == Some(pressed)
+                {
+                    self.invoke_control(pressed);
                 }
             }
             WindowEventKind::KeyDown {
@@ -616,7 +781,7 @@ impl App {
                 modifiers,
             } => self.on_main_key(virtual_key, modifiers),
             WindowEventKind::MouseWheel { delta, .. }
-                if self.active_tab == MainTab::Settings && self.settings.is_some() =>
+                if self.shell.active_tab == MainTab::Settings && self.shell.settings.is_some() =>
             {
                 self.scroll_settings_by_wheel(delta);
             }
@@ -627,10 +792,10 @@ impl App {
     /// Starts dragging the settings scrollbar thumb or jumps to the clicked
     /// track position. Returns true when the pointer hit the scrollbar.
     pub(in crate::app) fn start_settings_scroll_drag(&mut self, x: i32, y: i32) -> bool {
-        if self.active_tab != MainTab::Settings || self.settings.is_none() {
+        if self.shell.active_tab != MainTab::Settings || self.shell.settings.is_none() {
             return false;
         }
-        let Some(handle) = self.main_handle else {
+        let Some(handle) = self.shell.main_handle else {
             return false;
         };
         let Ok(size) = handle.client_size() else {
@@ -645,7 +810,7 @@ impl App {
             size.width,
             size.height,
             dpi,
-            self.settings_scroll.clamp(0, max_scroll),
+            self.shell.settings_scroll.clamp(0, max_scroll),
         );
         let Some(geometry) = settings_scrollbar_geometry(&layout, size.width, dpi) else {
             return false;
@@ -672,10 +837,10 @@ impl App {
             grab_offset,
             max_scroll: max_scroll as usize,
         };
-        self.settings_scroll = (drag.offset_for_pointer(y) as i32).clamp(0, max_scroll);
-        self.settings_scroll_drag = Some(drag);
-        self.main_hovered = None;
-        self.main_pressed = None;
+        self.shell.settings_scroll = (drag.offset_for_pointer(y) as i32).clamp(0, max_scroll);
+        self.shell.settings_scroll_drag = Some(drag);
+        self.shell.main_hovered = None;
+        self.shell.main_pressed = None;
         true
     }
 
@@ -686,27 +851,27 @@ impl App {
         if steps == 0 {
             return;
         }
-        let Some(handle) = self.main_handle else {
+        let Some(handle) = self.shell.main_handle else {
             return;
         };
         let dpi = handle.dpi();
         let max_scroll = settings_max_scroll_px(dpi);
         let step_px = scale_dip(SETTINGS_SCROLL_STEP_DIP, dpi);
-        let next = (self.settings_scroll - steps * step_px).clamp(0, max_scroll);
-        if next != self.settings_scroll {
-            self.settings_scroll = next;
-            self.main_hovered = None;
-            self.main_pressed = None;
+        let next = (self.shell.settings_scroll - steps * step_px).clamp(0, max_scroll);
+        if next != self.shell.settings_scroll {
+            self.shell.settings_scroll = next;
+            self.shell.main_hovered = None;
+            self.shell.main_pressed = None;
             self.invalidate_main();
         }
     }
 
     fn clamp_settings_scroll(&mut self) {
-        let Some(handle) = self.main_handle else {
+        let Some(handle) = self.shell.main_handle else {
             return;
         };
         let max_scroll = settings_max_scroll_px(handle.dpi());
-        self.settings_scroll = self.settings_scroll.clamp(0, max_scroll);
+        self.shell.settings_scroll = self.shell.settings_scroll.clamp(0, max_scroll);
     }
 
     /// Adjusts the settings scroll offset so the focused row is fully visible
@@ -718,7 +883,7 @@ impl App {
         if control == SettingsControl::RestoreDefaults {
             return;
         }
-        let Some(handle) = self.main_handle else {
+        let Some(handle) = self.shell.main_handle else {
             return;
         };
         let Ok(size) = handle.client_size() else {
@@ -726,7 +891,7 @@ impl App {
         };
         let dpi = handle.dpi();
         let max_scroll = settings_max_scroll_px(dpi);
-        let current = self.settings_scroll.clamp(0, max_scroll);
+        let current = self.shell.settings_scroll.clamp(0, max_scroll);
         let layout = settings_layout(size.width, size.height, dpi, current);
         let rect = layout.rect(control);
         let viewport = layout.viewport;
@@ -737,18 +902,18 @@ impl App {
             next += rect.bottom - viewport.bottom;
         }
         let next = next.clamp(0, max_scroll);
-        if next != self.settings_scroll {
-            self.settings_scroll = next;
+        if next != self.shell.settings_scroll {
+            self.shell.settings_scroll = next;
         }
     }
 
     pub(in crate::app) fn on_main_deactivated(&mut self) {
         let mut changed = false;
-        self.settings_scroll_drag = None;
-        if self.main_hovered.take().is_some() {
+        self.shell.settings_scroll_drag = None;
+        if self.shell.main_hovered.take().is_some() {
             changed = true;
         }
-        if self.main_pressed.take().is_some() {
+        if self.shell.main_pressed.take().is_some() {
             changed = true;
         }
         if changed {
@@ -760,7 +925,7 @@ impl App {
     pub(in crate::app) fn close_main_window(&mut self) {
         self.cancel_recording_if_active();
         self.warn_pending_hotkey_conflicts();
-        if self.tray.is_some() {
+        if self.shell.tray.is_some() {
             self.hide_main();
         } else {
             self.request_exit();
@@ -773,15 +938,16 @@ impl App {
         // Minimize hides to the tray like closing does, so the window can
         // always be brought back from the tray icon. Without a tray there is
         // nowhere to hide, so it falls back to a real taskbar minimize.
-        if self.tray.is_some() {
+        if self.shell.tray.is_some() {
             self.hide_main();
-        } else if let Some(handle) = self.main_handle {
+        } else if let Some(handle) = self.shell.main_handle {
             handle.minimize();
         }
     }
 
     pub(in crate::app) fn on_main_key(&mut self, virtual_key: u32, modifiers: KeyModifiers) {
         let recording = self
+            .shell
             .settings
             .as_ref()
             .is_some_and(|settings| settings.recording);
@@ -792,23 +958,23 @@ impl App {
         match virtual_key {
             VK_TAB => self.cycle_focus(modifiers.shift),
             VK_RETURN | VK_SPACE => {
-                if let Some(control) = self.main_focused {
+                if let Some(control) = self.shell.main_focused {
                     self.invoke_control(control);
                 }
             }
-            VK_ESCAPE if self.active_tab != MainTab::Home => self.cancel_settings(),
+            VK_ESCAPE if self.shell.active_tab != MainTab::Home => self.cancel_settings(),
             _ => {}
         }
     }
 
     pub(in crate::app) fn refresh_theme(&mut self) {
         let next = theme::system_theme();
-        if next == self.theme {
+        if next == self.shell.theme {
             return;
         }
-        self.theme = next;
+        self.shell.theme = next;
         theme::apply_menu_theme(next);
-        if let Some(handle) = self.main_handle {
+        if let Some(handle) = self.shell.main_handle {
             theme::apply_title_bar_theme(handle, next);
         }
         self.invalidate_main();
@@ -825,13 +991,13 @@ impl App {
     }
 
     pub(in crate::app) fn cycle_focus(&mut self, backwards: bool) {
-        let next = match self.main_focused {
-            Some(control) => control.next_in_tab(self.active_tab, backwards),
-            None if backwards => MainControl::last_for_tab(self.active_tab),
-            None => MainControl::first_for_tab(self.active_tab),
+        let next = match self.shell.main_focused {
+            Some(control) => control.next_in_tab(self.shell.active_tab, backwards),
+            None if backwards => MainControl::last_for_tab(self.shell.active_tab),
+            None => MainControl::first_for_tab(self.shell.active_tab),
         };
-        self.main_focused = Some(next);
-        if self.active_tab == MainTab::Settings && self.settings.is_some() {
+        self.shell.main_focused = Some(next);
+        if self.shell.active_tab == MainTab::Settings && self.shell.settings.is_some() {
             self.ensure_settings_focus_visible(next);
         }
         self.invalidate_main();
@@ -851,30 +1017,30 @@ impl App {
         if self.exiting || self.phase != Phase::Idle {
             return;
         }
-        if self.active_tab == tab {
+        if self.shell.active_tab == tab {
             return;
         }
         match tab {
             MainTab::Home => {
                 self.cancel_recording_if_active();
-                if self.active_tab == MainTab::Hotkey {
+                if self.shell.active_tab == MainTab::Hotkey {
                     self.warn_pending_hotkey_conflicts();
                 }
                 self.close_settings_view();
-                self.main_focused = Some(MainControl::Tab(MainTab::Home));
+                self.shell.main_focused = Some(MainControl::Tab(MainTab::Home));
                 log::info!("main tab switched to home");
             }
             MainTab::Hotkey | MainTab::Settings => {
                 self.cancel_recording_if_active();
-                if self.active_tab == MainTab::Hotkey && tab == MainTab::Settings {
+                if self.shell.active_tab == MainTab::Hotkey && tab == MainTab::Settings {
                     self.warn_pending_hotkey_conflicts();
                 }
-                if self.settings.is_none() {
-                    self.settings = Some(self.build_settings_ui());
+                if self.shell.settings.is_none() {
+                    self.shell.settings = Some(self.build_settings_ui());
                 }
-                self.active_tab = tab;
-                self.main_hovered = None;
-                self.main_pressed = None;
+                self.shell.active_tab = tab;
+                self.shell.main_hovered = None;
+                self.shell.main_pressed = None;
                 if tab == MainTab::Hotkey {
                     self.refresh_hotkey_conflicts();
                 }
@@ -887,11 +1053,11 @@ impl App {
     pub(in crate::app) fn header_surface(&self) -> HeaderSurface {
         // The hotkey tab counts the configured global hotkeys (ADR-0044).
         let configured = 1 + [
-            self.pin_hotkey.is_some(),
-            self.history_hotkey.is_some(),
-            self.toggle_main_hotkey.is_some(),
-            self.close_pins_hotkey.is_some(),
-            self.open_settings_hotkey.is_some(),
+            self.hotkeys.pin.is_some(),
+            self.hotkeys.history.is_some(),
+            self.hotkeys.toggle_main.is_some(),
+            self.hotkeys.close_pins.is_some(),
+            self.hotkeys.open_settings.is_some(),
         ]
         .into_iter()
         .filter(|configured| *configured)
@@ -899,13 +1065,13 @@ impl App {
         let mut tab_counts = [None; 3];
         tab_counts[1] = Some(configured);
         HeaderSurface {
-            active_tab: self.active_tab,
-            hovered_tab: tab_of(self.main_hovered),
-            pressed_tab: tab_of(self.main_pressed),
-            focused_tab: tab_of(self.main_focused),
-            hovered_action: window_action_of(self.main_hovered),
-            pressed_action: window_action_of(self.main_pressed),
-            focused_action: window_action_of(self.main_focused),
+            active_tab: self.shell.active_tab,
+            hovered_tab: tab_of(self.shell.main_hovered),
+            pressed_tab: tab_of(self.shell.main_pressed),
+            focused_tab: tab_of(self.shell.main_focused),
+            hovered_action: window_action_of(self.shell.main_hovered),
+            pressed_action: window_action_of(self.shell.main_pressed),
+            focused_action: window_action_of(self.shell.main_focused),
             tab_counts,
         }
     }
@@ -914,7 +1080,7 @@ impl App {
         match action {
             WindowAction::HideToTray => {
                 self.cancel_recording_if_active();
-                if self.tray.is_some() {
+                if self.shell.tray.is_some() {
                     self.warn_pending_hotkey_conflicts();
                     self.hide_main();
                 } else {
@@ -936,7 +1102,7 @@ impl App {
     /// Exit button configured as "minimize to tray" (ADR-0046). Falls back to a
     /// real exit when the tray icon is unavailable so the button always works.
     fn minimize_to_tray_from_exit_button(&mut self) {
-        if self.tray.is_none() {
+        if self.shell.tray.is_none() {
             self.request_exit();
             return;
         }
@@ -950,7 +1116,7 @@ impl App {
     }
 
     pub(in crate::app) fn ui_hit_test(&self, x: i32, y: i32) -> Option<MainControl> {
-        let handle = self.main_handle?;
+        let handle = self.shell.main_handle?;
         let size = handle.client_size().ok()?;
         let dpi = handle.dpi();
         let point = PointI::new(x, y);
@@ -960,19 +1126,22 @@ impl App {
         if let Some(action) = header_actions_layout(size.width, dpi).hit_test(point) {
             return Some(MainControl::Window(action));
         }
-        match self.active_tab {
+        match self.shell.active_tab {
             MainTab::Home => main_layout(size.width, size.height, dpi)
                 .hit_test(point)
                 .map(MainControl::Home),
             MainTab::Hotkey => {
-                self.settings.as_ref()?;
+                self.shell.settings.as_ref()?;
                 hotkey_layout(size.width, size.height, dpi)
                     .hit_test(point)
                     .map(MainControl::Hotkey)
             }
             MainTab::Settings => {
-                self.settings.as_ref()?;
-                let scroll = self.settings_scroll.clamp(0, settings_max_scroll_px(dpi));
+                self.shell.settings.as_ref()?;
+                let scroll = self
+                    .shell
+                    .settings_scroll
+                    .clamp(0, settings_max_scroll_px(dpi));
                 settings_layout(size.width, size.height, dpi, scroll)
                     .hit_test(point)
                     .map(MainControl::Setting)
@@ -981,15 +1150,15 @@ impl App {
     }
 
     pub(in crate::app) fn invalidate_main(&self) {
-        if let Some(handle) = self.main_handle {
-            if let Err(error) = handle.invalidate() {
-                log::warn!("failed to invalidate main window: {error}");
-            }
+        if let Some(handle) = self.shell.main_handle
+            && let Err(error) = handle.invalidate()
+        {
+            log::warn!("failed to invalidate main window: {error}");
         }
     }
 
     pub(in crate::app) fn paint_main_window(&self) {
-        let Some(handle) = self.main_handle else {
+        let Some(handle) = self.shell.main_handle else {
             return;
         };
         let size = match handle.client_size() {
@@ -1001,22 +1170,22 @@ impl App {
         };
         let dpi = handle.dpi();
         let header = self.header_surface();
-        let frame = match self.active_tab {
+        let frame = match self.shell.active_tab {
             MainTab::Home => {
                 let surface = MainWindowSurface {
                     width: size.width,
                     height: size.height,
                     dpi,
-                    theme: self.theme,
+                    theme: self.shell.theme,
                     header,
-                    hovered: home_action_of(self.main_hovered),
-                    pressed: home_action_of(self.main_pressed),
-                    focused: home_action_of(self.main_focused),
+                    hovered: home_action_of(self.shell.main_hovered),
+                    pressed: home_action_of(self.shell.main_pressed),
+                    focused: home_action_of(self.shell.main_focused),
                 };
                 render_main_window(&surface)
             }
             MainTab::Hotkey => {
-                let Some(settings) = self.settings.as_ref() else {
+                let Some(settings) = self.shell.settings.as_ref() else {
                     return;
                 };
                 let describe = |field: HotkeyField,
@@ -1051,22 +1220,22 @@ impl App {
                     }
                 };
                 let (capture_caption, capture_value, capture_conflict) =
-                    describe(HotkeyField::Capture, Some(self.capture_hotkey));
+                    describe(HotkeyField::Capture, Some(self.hotkeys.capture));
                 let (pin_caption, pin_value, pin_conflict) =
-                    describe(HotkeyField::Pin, self.pin_hotkey);
+                    describe(HotkeyField::Pin, self.hotkeys.pin);
                 let (history_caption, history_value, history_conflict) =
-                    describe(HotkeyField::History, self.history_hotkey);
+                    describe(HotkeyField::History, self.hotkeys.history);
                 let (toggle_main_caption, toggle_main_value, toggle_main_conflict) =
-                    describe(HotkeyField::ToggleMain, self.toggle_main_hotkey);
+                    describe(HotkeyField::ToggleMain, self.hotkeys.toggle_main);
                 let (close_pins_caption, close_pins_value, close_pins_conflict) =
-                    describe(HotkeyField::ClosePins, self.close_pins_hotkey);
+                    describe(HotkeyField::ClosePins, self.hotkeys.close_pins);
                 let (open_settings_caption, open_settings_value, open_settings_conflict) =
-                    describe(HotkeyField::OpenSettings, self.open_settings_hotkey);
+                    describe(HotkeyField::OpenSettings, self.hotkeys.open_settings);
                 let surface = HotkeyWindowSurface {
                     width: size.width,
                     height: size.height,
                     dpi,
-                    theme: self.theme,
+                    theme: self.shell.theme,
                     header,
                     hotkey_caption: &capture_caption,
                     hotkey_value: &capture_value,
@@ -1098,14 +1267,14 @@ impl App {
                     open_settings_recording: settings.recording
                         && settings.recording_target == Some(HotkeyField::OpenSettings),
                     open_settings_conflict,
-                    hovered: hotkey_control_of(self.main_hovered),
-                    pressed: hotkey_control_of(self.main_pressed),
-                    focused: hotkey_control_of(self.main_focused),
+                    hovered: hotkey_control_of(self.shell.main_hovered),
+                    pressed: hotkey_control_of(self.shell.main_pressed),
+                    focused: hotkey_control_of(self.shell.main_focused),
                 };
                 render_hotkey_window(&surface)
             }
             MainTab::Settings => {
-                let Some(settings) = self.settings.as_ref() else {
+                let Some(settings) = self.shell.settings.as_ref() else {
                     return;
                 };
                 let config = &self.context.config;
@@ -1118,12 +1287,15 @@ impl App {
                 let pin_opacity = crate::config::normalize_pin_opacity(config.pin_opacity);
                 let annotation_width_label = format!("{annotation_width} px");
                 let pin_opacity_label = format!("{pin_opacity}%");
-                let scroll = self.settings_scroll.clamp(0, settings_max_scroll_px(dpi));
+                let scroll = self
+                    .shell
+                    .settings_scroll
+                    .clamp(0, settings_max_scroll_px(dpi));
                 let surface = SettingsWindowSurface {
                     width: size.width,
                     height: size.height,
                     dpi,
-                    theme: self.theme,
+                    theme: self.shell.theme,
                     header,
                     scroll_px: scroll,
                     autostart: config.autostart,
@@ -1147,9 +1319,9 @@ impl App {
                     auto_update: config.check_updates_on_start,
                     update_title: &settings.update_title,
                     update_label: &settings.update_label,
-                    hovered: setting_control_of(self.main_hovered),
-                    pressed: setting_control_of(self.main_pressed),
-                    focused: setting_control_of(self.main_focused),
+                    hovered: setting_control_of(self.shell.main_hovered),
+                    pressed: setting_control_of(self.shell.main_pressed),
+                    focused: setting_control_of(self.shell.main_focused),
                 };
                 render_settings_window(&surface)
             }
@@ -1169,158 +1341,6 @@ impl App {
             self.on_forwarded_command(wparam as u32);
             return;
         }
-        if message == MSG_CAPTURE_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored capture wake with an invalid token");
-                return;
-            }
-            self.on_capture_ready();
-            return;
-        }
-        if message == MSG_COPY_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored copy wake with an invalid token");
-                return;
-            }
-            self.on_copy_ready();
-            return;
-        }
-        if message == MSG_UPDATE_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored update wake with an invalid token");
-                return;
-            }
-            self.on_update_ready();
-            return;
-        }
-        if message == MSG_SAVE_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored save wake with an invalid token");
-                return;
-            }
-            self.on_save_ready();
-            return;
-        }
-        if message == MSG_WINDOW_REFINED {
-            if wparam != self.message_token {
-                log::warn!("ignored window refinement wake with an invalid token");
-                return;
-            }
-            self.on_window_refined();
-            return;
-        }
-        if message == MSG_HISTORY_PREVIEW_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored history preview wake with an invalid token");
-                return;
-            }
-            self.on_history_preview_ready();
-            return;
-        }
-        if message == MSG_HISTORY_THUMBNAIL_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored history thumbnail wake with an invalid token");
-                return;
-            }
-            self.on_history_thumbnail_ready();
-            return;
-        }
-        if message == MSG_HISTORY_BACKDROP_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored history backdrop wake with an invalid token");
-                return;
-            }
-            self.on_history_backdrop_ready();
-            return;
-        }
-        if message == MSG_HISTORY_ANCHOR_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored history anchor wake with an invalid token");
-                return;
-            }
-            self.on_history_anchor_ready();
-            return;
-        }
-        if message == MSG_HISTORY_COPY_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored history copy wake with an invalid token");
-                return;
-            }
-            self.on_history_copy_ready();
-            return;
-        }
-        if message == text_input::MSG_TEXT_COMMIT {
-            if lparam as usize != self.message_token {
-                log::warn!("ignored text commit with an invalid token");
-                return;
-            }
-            if self.history_edit.is_some() {
-                self.commit_history_edit();
-            } else {
-                self.commit_text_edit();
-            }
-            return;
-        }
-        if message == text_input::MSG_TEXT_CANCEL {
-            if lparam as usize != self.message_token {
-                log::warn!("ignored text cancel with an invalid token");
-                return;
-            }
-            if self.history_edit.is_some() {
-                self.cancel_history_edit(true);
-            } else {
-                self.cancel_text_edit();
-            }
-            return;
-        }
-        if message == text_input::MSG_TEXT_MOVED {
-            if (wparam >> 32) as u32 != self.message_token as u32 {
-                log::warn!("ignored text move with an invalid token");
-                return;
-            }
-            self.on_text_input_moved(wparam as u32 as i32, lparam as i32);
-            return;
-        }
-        if message == MSG_CLIPBOARD_HISTORY_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored clipboard-history wake with an invalid token");
-                return;
-            }
-            self.on_clipboard_history_ready();
-            return;
-        }
-        if message == MSG_PIN_CLIPBOARD_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored pin-clipboard wake with an invalid token");
-                return;
-            }
-            self.on_pin_clipboard_ready();
-            return;
-        }
-        if message == MSG_PIN_COPY_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored pin-copy wake with an invalid token");
-                return;
-            }
-            self.on_pin_copy_ready();
-            return;
-        }
-        if message == MSG_PIN_SAVE_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored pin-save wake with an invalid token");
-                return;
-            }
-            self.on_pin_save_ready();
-            return;
-        }
-        if message == MSG_PIN_ZOOM_READY {
-            if wparam != self.message_token {
-                log::warn!("ignored pin-zoom wake with an invalid token");
-                return;
-            }
-            self.on_pin_zoom_ready();
-            return;
-        }
         if message == tray::CALLBACK_MESSAGE {
             if self.phase != Phase::Idle || self.exiting {
                 return;
@@ -1333,12 +1353,13 @@ impl App {
                 Some(TrayEvent::Activate) => {
                     let now = Instant::now();
                     let debounced = self
+                        .shell
                         .last_tray_activate
                         .is_some_and(|last| now.duration_since(last) < Duration::from_millis(400));
                     if debounced {
                         return;
                     }
-                    self.last_tray_activate = Some(now);
+                    self.shell.last_tray_activate = Some(now);
                     log::info!("tray icon activated");
                     self.show_primary_window();
                 }
@@ -1359,16 +1380,60 @@ impl App {
             }
             return;
         }
-        if self.taskbar_created_message != 0 && message == self.taskbar_created_message {
-            if let Some(tray) = self.tray.as_mut() {
-                if let Err(error) = tray.reinstall() {
-                    log::warn!("failed to restore tray icon after Explorer restart: {error}");
-                }
+        if self.shell.taskbar_created_message != 0 && message == self.shell.taskbar_created_message
+        {
+            if let Some(tray) = self.shell.tray.as_mut()
+                && let Err(error) = tray.reinstall()
+            {
+                log::warn!("failed to restore tray icon after Explorer restart: {error}");
             }
             return;
         }
-        if message >= crate::app::APP_MESSAGE_BASE {
-            log::warn!("ignored unknown application message {message:#x} with wparam={wparam:#x}");
+        match decode_app_message(message, wparam, lparam, self.message_token) {
+            Ok(Some(message)) => self.handle_app_message(message),
+            Ok(None) => {
+                if message >= crate::app::APP_MESSAGE_BASE {
+                    log::warn!(
+                        "ignored unknown application message {message:#x} with wparam={wparam:#x}"
+                    );
+                }
+            }
+            Err(reason) => log::warn!("{reason}"),
+        }
+    }
+
+    fn handle_app_message(&mut self, message: AppMessage) {
+        match message {
+            AppMessage::CaptureReady => self.on_capture_ready(),
+            AppMessage::CopyReady => self.on_copy_ready(),
+            AppMessage::SaveReady => self.on_save_ready(),
+            AppMessage::PinClipboardReady => self.on_pin_clipboard_ready(),
+            AppMessage::PinCopyReady => self.on_pin_copy_ready(),
+            AppMessage::PinSaveReady => self.on_pin_save_ready(),
+            AppMessage::UpdateReady => self.on_update_ready(),
+            AppMessage::WindowRefined => self.on_window_refined(),
+            AppMessage::HistoryPreviewReady => self.on_history_preview_ready(),
+            AppMessage::HistoryThumbnailReady => self.on_history_thumbnail_ready(),
+            AppMessage::HistoryBackdropReady => self.on_history_backdrop_ready(),
+            AppMessage::PinZoomReady => self.on_pin_zoom_ready(),
+            AppMessage::HistoryCopyReady => self.on_history_copy_ready(),
+            AppMessage::ClipboardHistoryReady => self.on_clipboard_history_ready(),
+            AppMessage::HistoryAnchorReady => self.on_history_anchor_ready(),
+            AppMessage::TextCommit => {
+                if self.history.edit.is_some() {
+                    self.commit_history_edit();
+                } else {
+                    self.commit_text_edit();
+                }
+            }
+            AppMessage::TextCancel => {
+                if self.history.edit.is_some() {
+                    self.cancel_history_edit(true);
+                } else {
+                    self.cancel_text_edit();
+                }
+            }
+            AppMessage::TextMoved { x, y } => self.on_text_input_moved(x, y),
         }
     }
 
@@ -1384,6 +1449,7 @@ impl App {
             return;
         }
         let recording = self
+            .shell
             .settings
             .as_ref()
             .is_some_and(|settings| settings.recording);
@@ -1422,7 +1488,7 @@ impl App {
             return;
         }
         self.hide_history_panel();
-        if let Some(handle) = self.main_handle {
+        if let Some(handle) = self.shell.main_handle {
             // show_restored: SW_SHOW alone cannot bring back a minimized
             // window, which made the window appear unrecoverable from the tray.
             handle.show_restored();
@@ -1430,15 +1496,15 @@ impl App {
                 // The visible tray-menu helper can take foreground even while
                 // the hidden control window cannot; once this thread owns the
                 // foreground, handing it to the main window succeeds.
-                if let Some(host) = self.tray_menu_host.as_ref().map(Window::handle) {
+                if let Some(host) = self.shell.tray_menu_host.as_ref().map(Window::handle) {
                     let _ = host.activate();
                     let _ = handle.activate();
                 }
             }
             let _ = handle.focus();
-            self.main_visible = true;
-            self.main_hovered = None;
-            self.main_pressed = None;
+            self.shell.main_visible = true;
+            self.shell.main_hovered = None;
+            self.shell.main_pressed = None;
             self.invalidate_main();
         }
         self.refresh_hotkey_conflicts();
@@ -1456,11 +1522,11 @@ impl App {
     }
 
     pub(in crate::app) fn hide_main(&mut self) {
-        if let Some(handle) = self.main_handle {
+        if let Some(handle) = self.shell.main_handle {
             handle.hide();
-            self.main_visible = false;
-            self.main_hovered = None;
-            self.main_pressed = None;
+            self.shell.main_visible = false;
+            self.shell.main_hovered = None;
+            self.shell.main_pressed = None;
         }
     }
 
@@ -1496,21 +1562,21 @@ impl App {
         self.restore_session_ime();
         self.drain_pending_saves_for_exit();
         self.cancel_all_background_jobs();
-        self.prepared_update = None;
-        self.copy_history.clear();
-        self.pins.clear();
+        self.update.prepared = None;
+        self.history.store.clear();
+        self.pin_ui.pins.clear();
         self.editing_pin_id = None;
         self.effects.clear();
         self.capture = None;
         self.gpu = None;
         clear_text_raster_cache();
-        self.settings = None;
-        self.active_tab = MainTab::Home;
+        self.shell.settings = None;
+        self.shell.active_tab = MainTab::Home;
         self.phase = Phase::Idle;
         self.restore_main = false;
         self.unregister_hotkeys(true);
-        self.tray = None;
-        self.tray_menu_host = None;
+        self.shell.tray = None;
+        self.shell.tray_menu_host = None;
         self.release_history_panel();
         log::info!("Dimple exit requested");
         request_quit();
@@ -1521,73 +1587,67 @@ impl App {
         self.restore_session_ime();
         self.drain_pending_saves_for_exit();
         self.cancel_all_background_jobs();
-        self.prepared_update = None;
-        self.copy_history.clear();
-        self.pins.clear();
+        self.update.prepared = None;
+        self.history.store.clear();
+        self.pin_ui.pins.clear();
         self.editing_pin_id = None;
         self.effects.clear();
         self.capture = None;
         self.gpu = None;
-        self.settings = None;
-        self.active_tab = MainTab::Home;
+        self.shell.settings = None;
+        self.shell.active_tab = MainTab::Home;
         self.restore_main = false;
         self.unregister_hotkeys(false);
-        self.tray = None;
-        self.tray_menu_host = None;
+        self.shell.tray = None;
+        self.shell.tray_menu_host = None;
         self.release_history_panel();
     }
 
     pub(in crate::app) fn unregister_hotkeys(&mut self, log_errors: bool) {
-        let Some(handle) = self.main_handle else {
-            self.capture_hotkey_id = None;
-            self.pin_hotkey_id = None;
-            self.history_hotkey_id = None;
-            self.toggle_main_hotkey_id = None;
-            self.close_pins_hotkey_id = None;
-            self.open_settings_hotkey_id = None;
+        let Some(handle) = self.shell.main_handle else {
+            self.hotkeys.capture_id = None;
+            self.hotkeys.pin_id = None;
+            self.hotkeys.history_id = None;
+            self.hotkeys.toggle_main_id = None;
+            self.hotkeys.close_pins_id = None;
+            self.hotkeys.open_settings_id = None;
             return;
         };
-        if let Some(id) = self.capture_hotkey_id.take() {
-            if let Err(error) = hotkey::unregister(handle, id) {
-                if log_errors {
-                    log::warn!("failed to unregister capture hotkey: {error}");
-                }
-            }
+        if let Some(id) = self.hotkeys.capture_id.take()
+            && let Err(error) = hotkey::unregister(handle, id)
+            && log_errors
+        {
+            log::warn!("failed to unregister capture hotkey: {error}");
         }
-        if let Some(id) = self.pin_hotkey_id.take() {
-            if let Err(error) = hotkey::unregister(handle, id) {
-                if log_errors {
-                    log::warn!("failed to unregister pin hotkey: {error}");
-                }
-            }
+        if let Some(id) = self.hotkeys.pin_id.take()
+            && let Err(error) = hotkey::unregister(handle, id)
+            && log_errors
+        {
+            log::warn!("failed to unregister pin hotkey: {error}");
         }
-        if let Some(id) = self.history_hotkey_id.take() {
-            if let Err(error) = hotkey::unregister(handle, id) {
-                if log_errors {
-                    log::warn!("failed to unregister history hotkey: {error}");
-                }
-            }
+        if let Some(id) = self.hotkeys.history_id.take()
+            && let Err(error) = hotkey::unregister(handle, id)
+            && log_errors
+        {
+            log::warn!("failed to unregister history hotkey: {error}");
         }
-        if let Some(id) = self.toggle_main_hotkey_id.take() {
-            if let Err(error) = hotkey::unregister(handle, id) {
-                if log_errors {
-                    log::warn!("failed to unregister toggle-main hotkey: {error}");
-                }
-            }
+        if let Some(id) = self.hotkeys.toggle_main_id.take()
+            && let Err(error) = hotkey::unregister(handle, id)
+            && log_errors
+        {
+            log::warn!("failed to unregister toggle-main hotkey: {error}");
         }
-        if let Some(id) = self.close_pins_hotkey_id.take() {
-            if let Err(error) = hotkey::unregister(handle, id) {
-                if log_errors {
-                    log::warn!("failed to unregister close-pins hotkey: {error}");
-                }
-            }
+        if let Some(id) = self.hotkeys.close_pins_id.take()
+            && let Err(error) = hotkey::unregister(handle, id)
+            && log_errors
+        {
+            log::warn!("failed to unregister close-pins hotkey: {error}");
         }
-        if let Some(id) = self.open_settings_hotkey_id.take() {
-            if let Err(error) = hotkey::unregister(handle, id) {
-                if log_errors {
-                    log::warn!("failed to unregister open-settings hotkey: {error}");
-                }
-            }
+        if let Some(id) = self.hotkeys.open_settings_id.take()
+            && let Err(error) = hotkey::unregister(handle, id)
+            && log_errors
+        {
+            log::warn!("failed to unregister open-settings hotkey: {error}");
         }
     }
 
@@ -1598,10 +1658,10 @@ impl App {
             log::info!("tray notification suppressed ({title}): {message}");
             return;
         }
-        if let Some(tray) = self.tray.as_ref() {
-            if let Err(error) = tray.notify(title, message) {
-                log::warn!("failed to show tray notification: {error}");
-            }
+        if let Some(tray) = self.shell.tray.as_ref()
+            && let Err(error) = tray.notify(title, message)
+        {
+            log::warn!("failed to show tray notification: {error}");
         }
     }
 
@@ -1613,7 +1673,7 @@ impl App {
         if self.phase != Phase::Idle || self.exiting {
             return;
         }
-        if self.main_visible {
+        if self.shell.main_visible {
             self.invoke_window_action(WindowAction::HideToTray);
         } else {
             self.show_primary_window();
@@ -1679,12 +1739,13 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 } else {
                     // The copy history panel is topmost; own native dialogs by
                     // it while visible so the dialog is never covered (ADR-0056).
-                    let history_owner = if state.history_visible {
-                        state.history_handle.filter(|handle| handle.is_valid())
+                    let history_owner = if state.history.visible {
+                        state.history.handle.filter(|handle| handle.is_valid())
                     } else {
                         None
                     };
-                    history_owner.or_else(|| state.main_handle.filter(|_| state.main_visible))
+                    history_owner
+                        .or_else(|| state.shell.main_handle.filter(|_| state.shell.main_visible))
                 }
             };
             {
@@ -1703,20 +1764,22 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                     None
                 } else {
                     state
+                        .shell
                         .tray_menu_host
                         .as_ref()
                         .map(Window::handle)
-                        .or(state.main_handle)
+                        .or(state.shell.main_handle)
                         .map(|owner| {
                             (
                                 owner,
-                                state.capture_hotkey.to_string(),
-                                state.pin_hotkey.map(|binding| binding.to_string()),
-                                state.history_hotkey.map(|binding| binding.to_string()),
-                                state.toggle_main_hotkey.map(|binding| binding.to_string()),
-                                state.close_pins_hotkey.map(|binding| binding.to_string()),
+                                state.hotkeys.capture.to_string(),
+                                state.hotkeys.pin.map(|binding| binding.to_string()),
+                                state.hotkeys.history.map(|binding| binding.to_string()),
+                                state.hotkeys.toggle_main.map(|binding| binding.to_string()),
+                                state.hotkeys.close_pins.map(|binding| binding.to_string()),
                                 state
-                                    .open_settings_hotkey
+                                    .hotkeys
+                                    .open_settings
                                     .map(|binding| binding.to_string()),
                             )
                         })
@@ -1807,7 +1870,7 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
         } => {
             let exists = {
                 let state = app.borrow();
-                !state.exiting && state.pins.iter().any(|pin| pin.id == pin_id)
+                !state.exiting && state.pin_ui.pins.iter().any(|pin| pin.id == pin_id)
             };
             if !exists {
                 return;
@@ -1901,14 +1964,19 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 if state.exiting {
                     None
                 } else {
-                    state.pins.iter().find(|pin| pin.id == pin_id).map(|_| {
-                        let directory = state
-                            .last_save_dir
-                            .clone()
-                            .filter(|path| path.is_dir())
-                            .or_else(|| pictures_dir().ok());
-                        (directory, format!("Dimple_{}.png", local_file_timestamp()))
-                    })
+                    state
+                        .pin_ui
+                        .pins
+                        .iter()
+                        .find(|pin| pin.id == pin_id)
+                        .map(|_| {
+                            let directory = state
+                                .last_save_dir
+                                .clone()
+                                .filter(|path| path.is_dir())
+                                .or_else(|| pictures_dir().ok());
+                            (directory, format!("Dimple_{}.png", local_file_timestamp()))
+                        })
                 }
             };
             let Some((initial_directory, initial_file_name)) = prepared else {
@@ -1959,26 +2027,26 @@ pub(in crate::app) fn startup_notices(context: &crate::AppContext) -> Vec<String
 }
 
 pub(in crate::app) fn canvas_window_bounds(client_width_dip: i32, client_height_dip: i32) -> RectI {
-    if let Ok(monitors) = enumerate_monitors() {
-        if let Some(primary) = monitors.into_iter().find(|monitor| monitor.is_primary) {
-            let dpi = primary.dpi.max(96);
-            let client_width = scale_dip(client_width_dip, dpi);
-            let client_height = scale_dip(client_height_dip, dpi);
-            let (outer_width, outer_height) =
-                match outer_size_for_client(WindowKind::Canvas, client_width, client_height, dpi) {
-                    Ok(size) => size,
-                    Err(error) => {
-                        log::warn!("failed to measure window frame: {error}");
-                        (client_width, client_height)
-                    }
-                };
-            let work = primary.work_area;
-            // Dock to the bottom-right of the work area, clear of the taskbar
-            // (ADR-0026); clamp keeps an oversized window inside the work area.
-            let x = (work.right - outer_width).max(work.left);
-            let y = (work.bottom - outer_height).max(work.top);
-            return RectI::from_xywh(x, y, outer_width, outer_height);
-        }
+    if let Ok(monitors) = enumerate_monitors()
+        && let Some(primary) = monitors.into_iter().find(|monitor| monitor.is_primary)
+    {
+        let dpi = primary.dpi.max(96);
+        let client_width = scale_dip(client_width_dip, dpi);
+        let client_height = scale_dip(client_height_dip, dpi);
+        let (outer_width, outer_height) =
+            match outer_size_for_client(WindowKind::Canvas, client_width, client_height, dpi) {
+                Ok(size) => size,
+                Err(error) => {
+                    log::warn!("failed to measure window frame: {error}");
+                    (client_width, client_height)
+                }
+            };
+        let work = primary.work_area;
+        // Dock to the bottom-right of the work area, clear of the taskbar
+        // (ADR-0026); clamp keeps an oversized window inside the work area.
+        let x = (work.right - outer_width).max(work.left);
+        let y = (work.bottom - outer_height).max(work.top);
+        return RectI::from_xywh(x, y, outer_width, outer_height);
     }
     RectI::from_xywh(
         160,

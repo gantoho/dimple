@@ -399,11 +399,11 @@ pub fn render_toolbar(surface: &ToolbarSurface<'_>) -> Result<Bitmap, WinError> 
         draw_card(dc, surface.row, card_radius_px, unit, colors)?;
         mask_cards.push(CardMask::from_rect(surface.row, card_radius_px));
     }
-    if let Some(panel) = surface.panel.as_ref() {
-        if !panel.bounds.is_empty() {
-            draw_card(dc, panel.bounds, card_radius_px, unit, colors)?;
-            mask_cards.push(CardMask::from_rect(panel.bounds, card_radius_px));
-        }
+    if let Some(panel) = surface.panel.as_ref()
+        && !panel.bounds.is_empty()
+    {
+        draw_card(dc, panel.bounds, card_radius_px, unit, colors)?;
+        mask_cards.push(CardMask::from_rect(panel.bounds, card_radius_px));
     }
 
     draw_separators(dc, surface, unit, colors)?;
@@ -1826,14 +1826,18 @@ mod tests {
         assert!(
             image
                 .data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]),
             "premultiplied channels must not exceed alpha"
         );
         assert!(
             image
                 .data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|px| px[0] != px[1] || px[1] != px[2]),
             "the colored active button must be visible"
         );
@@ -2117,7 +2121,9 @@ mod tests {
         assert!(
             image
                 .data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[3] > 200)
                 .any(|px| px[0] < 100 && px[1] < 100 && px[2] < 100),
             "light toolbar should draw dark icons on the light card"

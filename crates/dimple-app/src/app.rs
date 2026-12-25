@@ -7,7 +7,9 @@ mod ui;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -208,13 +210,181 @@ impl std::fmt::Display for GraphicsFailure {
     }
 }
 
-struct App {
-    context: AppContext,
-    this: Weak<RefCell<App>>,
-    _instance: Option<SingleInstance>,
-    command_message: u32,
-    message_token: usize,
-    _main_window: Option<Window>,
+/// Update flow state kept separate from capture and pin state. The receiver
+/// and its job handle describe the single in-flight network task; `prepared`
+/// is the verified download waiting for an idle UI before installation.
+#[derive(Default)]
+struct UpdateUiState {
+    pending: Option<Receiver<UpdateOutcome>>,
+    pending_job: Option<JobHandle>,
+    /// A newer published release found by the update check (ADR-0024).
+    available: Option<ReleaseInfo>,
+    busy: bool,
+    /// Whether the in-flight update check was started silently at startup.
+    check_quiet: bool,
+    prepared: Option<PreparedUpdate>,
+}
+
+/// All live pin windows and their bounded background work. Keeping these
+/// fields together makes it explicit that a pending prepare/copy/save/zoom
+/// belongs to the pin subsystem rather than to the capture session.
+struct PinUiState {
+    pending_request: Option<PendingPinRequest>,
+    pending_request_job: Option<JobHandle>,
+    pending_copy: Option<PinCopyState>,
+    pending_copy_job: Option<JobHandle>,
+    pending_save: Option<PendingPinSave>,
+    /// One zoom frame rendering per pin. A newer request replaces the queued
+    /// target instead of stacking another job, so dragging or wheeling never
+    /// builds an unbounded backlog of full-image rescales.
+    pending_zoom: HashMap<u64, PendingPinZoom>,
+    pins: Vec<PinState>,
+    next_id: u64,
+}
+
+impl Default for PinUiState {
+    fn default() -> Self {
+        Self {
+            pending_request: None,
+            pending_request_job: None,
+            pending_copy: None,
+            pending_copy_job: None,
+            pending_save: None,
+            pending_zoom: HashMap::new(),
+            pins: Vec::new(),
+            next_id: 1,
+        }
+    }
+}
+
+/// Clipboard history and its overlay/compact window state. Preview and
+/// thumbnail tasks are intentionally owned here so hiding the panel can drop
+/// every decoded bitmap and cancellation handle as one unit.
+struct HistoryUiState {
+    store: CopyHistory,
+    /// Clipboard sequence produced by Dimple's own publish; its notification
+    /// is ignored so history is not reordered (ADR-0056).
+    own_clipboard_sequence: Option<u32>,
+    pending_clipboard_image: Option<PendingClipboardImage>,
+    window: Option<Window>,
+    handle: Option<WindowHandle>,
+    visible: bool,
+    edit: Option<HistoryEditState>,
+    /// True while the window is showing the compact clipboard panel (ADR-0057).
+    compact: bool,
+    /// Compact mode closes after a row-triggered copy completes.
+    close_after_copy: bool,
+    scroll_drag: Option<ScrollbarDrag>,
+    /// Previously foreground external window that receives Ctrl+V after a
+    /// compact clipboard activation copies an entry (ADR-0058).
+    paste_target: Option<WindowHandle>,
+    /// Screen-space focused input caret/control or cursor anchor used to place
+    /// the compact clipboard near where text will be entered (ADR-0061).
+    input_anchor: Option<RectI>,
+    selected: Option<HistoryKey>,
+    scroll: usize,
+    hovered: Option<HistoryAction>,
+    pressed: Option<HistoryAction>,
+    backdrop_pressed: bool,
+    clear_confirm: bool,
+    status: String,
+    preview: Option<HistoryPreviewState>,
+    pending_preview: Option<PendingHistoryPreview>,
+    preview_zoom: f32,
+    preview_pan: PointI,
+    preview_drag: Option<HistoryPreviewDrag>,
+    pending_copy: Option<PendingHistoryCopy>,
+    backdrop: Option<HistoryBackdrop>,
+    pending_backdrop: Option<PendingHistoryBackdrop>,
+    pending_anchor: Option<PendingHistoryAnchor>,
+    thumbnails: Vec<HistoryThumbnailEntry>,
+    pending_thumbnails: Vec<PendingHistoryThumbnail>,
+}
+
+impl Default for HistoryUiState {
+    fn default() -> Self {
+        Self {
+            store: CopyHistory::default(),
+            own_clipboard_sequence: None,
+            pending_clipboard_image: None,
+            window: None,
+            handle: None,
+            visible: false,
+            edit: None,
+            compact: false,
+            close_after_copy: false,
+            scroll_drag: None,
+            paste_target: None,
+            input_anchor: None,
+            selected: None,
+            scroll: 0,
+            hovered: None,
+            pressed: None,
+            backdrop_pressed: false,
+            clear_confirm: false,
+            status: String::new(),
+            preview: None,
+            pending_preview: None,
+            preview_zoom: 1.0,
+            preview_pan: PointI::default(),
+            preview_drag: None,
+            pending_copy: None,
+            backdrop: None,
+            pending_backdrop: None,
+            pending_anchor: None,
+            thumbnails: Vec::new(),
+            pending_thumbnails: Vec::new(),
+        }
+    }
+}
+
+/// Effective global hotkey bindings, registration slots and persistent
+/// conflict markers. A binding and its id are updated as one transaction.
+struct HotkeyUiState {
+    capture: HotkeyBinding,
+    /// Registration ids currently bound to each binding, or `None` while
+    /// unregistered. Two ids per action allow a candidate to be registered
+    /// before the old binding is released.
+    capture_id: Option<i32>,
+    pin: Option<HotkeyBinding>,
+    pin_id: Option<i32>,
+    history: Option<HotkeyBinding>,
+    history_id: Option<i32>,
+    toggle_main: Option<HotkeyBinding>,
+    toggle_main_id: Option<i32>,
+    close_pins: Option<HotkeyBinding>,
+    close_pins_id: Option<i32>,
+    open_settings: Option<HotkeyBinding>,
+    open_settings_id: Option<i32>,
+    /// Persistent conflict state shown on the hotkey page, including
+    /// cross-application registration failures (ADR-0055).
+    conflicts: [Option<HotkeyConflict>; HOTKEY_FIELD_COUNT],
+}
+
+impl Default for HotkeyUiState {
+    fn default() -> Self {
+        Self {
+            capture: HotkeyBinding::default(),
+            capture_id: None,
+            pin: None,
+            pin_id: None,
+            history: None,
+            history_id: None,
+            toggle_main: None,
+            toggle_main_id: None,
+            close_pins: None,
+            close_pins_id: None,
+            open_settings: None,
+            open_settings_id: None,
+            conflicts: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+/// Main-window, tray and settings-page presentation state. None of this
+/// belongs to a capture session or background task.
+struct ShellUiState {
+    main_window: Option<Window>,
     tray_menu_host: Option<Window>,
     main_handle: Option<WindowHandle>,
     main_visible: bool,
@@ -226,27 +396,54 @@ struct App {
     settings: Option<SettingsUi>,
     tray: Option<TrayIcon>,
     taskbar_created_message: u32,
-    capture_hotkey: HotkeyBinding,
-    /// Registration id currently bound to `capture_hotkey`, or `None` while
-    /// unregistered (recording or startup failure). Two ids per action allow
-    /// a candidate to be registered before the old binding is released.
-    capture_hotkey_id: Option<i32>,
-    pin_hotkey: Option<HotkeyBinding>,
-    pin_hotkey_id: Option<i32>,
-    history_hotkey: Option<HotkeyBinding>,
-    history_hotkey_id: Option<i32>,
-    toggle_main_hotkey: Option<HotkeyBinding>,
-    toggle_main_hotkey_id: Option<i32>,
-    close_pins_hotkey: Option<HotkeyBinding>,
-    close_pins_hotkey_id: Option<i32>,
-    open_settings_hotkey: Option<HotkeyBinding>,
-    open_settings_hotkey_id: Option<i32>,
-    /// Persistent hotkey conflict state shown on the hotkey page while the
-    /// conflict lasts, including cross-application registration failures
-    /// (ADR-0055).
-    hotkey_conflicts: [Option<HotkeyConflict>; HOTKEY_FIELD_COUNT],
     /// Vertical scroll offset of the settings page in physical pixels.
     settings_scroll: i32,
+    settings_scroll_drag: Option<ScrollbarDrag>,
+    last_tray_activate: Option<Instant>,
+}
+
+impl Default for ShellUiState {
+    fn default() -> Self {
+        Self {
+            main_window: None,
+            tray_menu_host: None,
+            main_handle: None,
+            main_visible: false,
+            active_tab: MainTab::Home,
+            main_hovered: None,
+            main_pressed: None,
+            main_focused: None,
+            theme: theme::system_theme(),
+            settings: None,
+            tray: None,
+            taskbar_created_message: 0,
+            settings_scroll: 0,
+            settings_scroll_drag: None,
+            last_tray_activate: None,
+        }
+    }
+}
+
+/// Application composition root. Feature-owned state lives in the small
+/// substructures below; the remaining top-level fields are process wiring,
+/// the active capture/save session, and the pending-Effect queue.
+struct App {
+    context: AppContext,
+    this: Weak<RefCell<App>>,
+    _instance: Option<SingleInstance>,
+    command_message: u32,
+    message_token: usize,
+    exiting: bool,
+    effects: Vec<Effect>,
+
+    shell: ShellUiState,
+    hotkeys: HotkeyUiState,
+    update: UpdateUiState,
+    pin_ui: PinUiState,
+    history: HistoryUiState,
+
+    // Active capture, editing, copy and save session. These remain on App
+    // because their state machine is the single modal owner of the UI thread.
     phase: Phase,
     /// Pin being edited by the current capture-style editor session. The pin
     /// window stays hidden until this session commits or is cancelled.
@@ -258,69 +455,9 @@ struct App {
     next_capture_id: u64,
     pending_copy: Option<Receiver<CopyResult>>,
     pending_copy_job: Option<JobHandle>,
-    pending_update: Option<Receiver<UpdateOutcome>>,
-    pending_update_job: Option<JobHandle>,
-    /// A newer published release found by the update check (ADR-0024).
-    update_available: Option<ReleaseInfo>,
-    update_busy: bool,
-    /// Whether the in-flight update check was started silently at startup.
-    update_check_quiet: bool,
-    prepared_update: Option<PreparedUpdate>,
     pending_save: Option<SavingState>,
-    pending_pin_clipboard: Option<PendingPinRequest>,
-    pending_pin_clipboard_job: Option<JobHandle>,
-    pending_pin_copy: Option<PinCopyState>,
-    pending_pin_copy_job: Option<JobHandle>,
-    pending_pin_save: Option<PendingPinSave>,
-    /// One zoom frame rendering per pin. A newer request replaces the queued
-    /// target instead of stacking another job, so dragging or wheeling never
-    /// builds an unbounded backlog of full-image rescales.
-    pending_pin_zoom: HashMap<u64, PendingPinZoom>,
-    copy_history: CopyHistory,
-    /// Clipboard sequence produced by Dimple's own publish; its clipboard
-    /// notification is ignored so history is not reordered (ADR-0056).
-    own_clipboard_sequence: Option<u32>,
-    pending_clipboard_image: Option<PendingClipboardImage>,
-    _history_window: Option<Window>,
-    history_handle: Option<WindowHandle>,
-    history_visible: bool,
-    history_edit: Option<HistoryEditState>,
-    /// True while the history window is showing the compact clipboard panel
-    /// (ADR-0057).
-    history_compact: bool,
-    /// Compact mode closes after a row-triggered copy completes.
-    history_close_after_copy: bool,
-    history_scroll_drag: Option<ScrollbarDrag>,
-    settings_scroll_drag: Option<ScrollbarDrag>,
-    /// Previously foreground external window that receives Ctrl+V after a
-    /// compact clipboard activation copies an entry (ADR-0058).
-    history_paste_target: Option<WindowHandle>,
-    /// Screen-space focused input caret/control or cursor anchor used to place
-    /// the compact clipboard near where text will be entered (ADR-0061).
-    history_input_anchor: Option<RectI>,
-    history_selected: Option<HistoryKey>,
-    history_scroll: usize,
-    history_hovered: Option<HistoryAction>,
-    history_pressed: Option<HistoryAction>,
-    history_backdrop_pressed: bool,
-    history_clear_confirm: bool,
-    history_status: String,
-    history_preview: Option<HistoryPreviewState>,
-    pending_history_preview: Option<PendingHistoryPreview>,
-    history_preview_zoom: f32,
-    history_preview_pan: PointI,
-    history_preview_drag: Option<HistoryPreviewDrag>,
-    pending_history_copy: Option<PendingHistoryCopy>,
-    history_backdrop: Option<HistoryBackdrop>,
-    pending_history_backdrop: Option<PendingHistoryBackdrop>,
-    pending_history_anchor: Option<PendingHistoryAnchor>,
-    history_thumbnails: Vec<HistoryThumbnailEntry>,
-    pending_history_thumbnails: Vec<PendingHistoryThumbnail>,
-    pins: Vec<PinState>,
-    next_pin_id: u64,
     copy_sequence: u32,
     last_save_dir: Option<PathBuf>,
-    effects: Vec<Effect>,
     capture: Option<CaptureState>,
     annotation_tool: Option<AnnotationTool>,
     /// Input-method state saved when the session closes the IME keyboard
@@ -333,9 +470,7 @@ struct App {
     annotation_hue: f32,
     annotation_saturation: f32,
     annotation_value: f32,
-    last_tray_activate: Option<Instant>,
     gpu: Option<GpuContext>,
-    exiting: bool,
 }
 
 impl App {
@@ -352,32 +487,8 @@ impl App {
             _instance: None,
             command_message: 0,
             message_token: 0,
-            _main_window: None,
-            tray_menu_host: None,
-            main_handle: None,
-            main_visible: false,
-            active_tab: MainTab::Home,
-            main_hovered: None,
-            main_pressed: None,
-            main_focused: None,
-            theme: theme::system_theme(),
-            settings: None,
-            tray: None,
-            taskbar_created_message: 0,
-            capture_hotkey: HotkeyBinding::default(),
-            capture_hotkey_id: None,
-            pin_hotkey: None,
-            pin_hotkey_id: None,
-            history_hotkey: None,
-            history_hotkey_id: None,
-            toggle_main_hotkey: None,
-            toggle_main_hotkey_id: None,
-            close_pins_hotkey: None,
-            close_pins_hotkey_id: None,
-            open_settings_hotkey: None,
-            open_settings_hotkey_id: None,
-            hotkey_conflicts: std::array::from_fn(|_| None),
-            settings_scroll: 0,
+            shell: ShellUiState::default(),
+            hotkeys: HotkeyUiState::default(),
             phase: Phase::Idle,
             editing_pin_id: None,
             restore_main: false,
@@ -387,52 +498,10 @@ impl App {
             next_capture_id: 1,
             pending_copy: None,
             pending_copy_job: None,
-            pending_update: None,
-            pending_update_job: None,
-            update_available: None,
-            update_busy: false,
-            update_check_quiet: false,
-            prepared_update: None,
+            update: UpdateUiState::default(),
             pending_save: None,
-            pending_pin_clipboard: None,
-            pending_pin_clipboard_job: None,
-            pending_pin_copy: None,
-            pending_pin_copy_job: None,
-            pending_pin_save: None,
-            pending_pin_zoom: HashMap::new(),
-            copy_history: CopyHistory::default(),
-            own_clipboard_sequence: None,
-            pending_clipboard_image: None,
-            _history_window: None,
-            history_handle: None,
-            history_visible: false,
-            history_edit: None,
-            history_compact: false,
-            history_close_after_copy: false,
-            history_scroll_drag: None,
-            settings_scroll_drag: None,
-            history_paste_target: None,
-            history_input_anchor: None,
-            history_selected: None,
-            history_scroll: 0,
-            history_hovered: None,
-            history_pressed: None,
-            history_backdrop_pressed: false,
-            history_clear_confirm: false,
-            history_status: String::new(),
-            history_preview: None,
-            pending_history_preview: None,
-            history_preview_zoom: 1.0,
-            history_preview_pan: PointI::default(),
-            history_preview_drag: None,
-            pending_history_copy: None,
-            history_backdrop: None,
-            pending_history_backdrop: None,
-            pending_history_anchor: None,
-            history_thumbnails: Vec::new(),
-            pending_history_thumbnails: Vec::new(),
-            pins: Vec::new(),
-            next_pin_id: 1,
+            pin_ui: PinUiState::default(),
+            history: HistoryUiState::default(),
             copy_sequence: 0,
             last_save_dir: None,
             effects: Vec::new(),
@@ -445,7 +514,6 @@ impl App {
             annotation_hue,
             annotation_saturation,
             annotation_value,
-            last_tray_activate: None,
             gpu: None,
             exiting: false,
         })
@@ -529,8 +597,31 @@ fn pending_save_marker_dir(data_dir: &Path) -> PathBuf {
 }
 
 fn pending_save_marker_path(data_dir: &Path, temporary: &Path) -> PathBuf {
-    let hash = fnv1a64(temporary.to_string_lossy().as_bytes());
+    let hash = fnv1a64(&encode_path_bytes(temporary));
     pending_save_marker_dir(data_dir).join(format!("{hash:016x}.marker"))
+}
+
+/// Lossless UTF-16LE encoding for recovery markers. Windows paths are
+/// `OsString`s and may contain unpaired UTF-16 units; `to_string_lossy()`
+/// would replace those units and make the recorded temporary path unusable.
+fn encode_path_bytes(path: &Path) -> Vec<u8> {
+    path.as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+fn decode_path_bytes(bytes: &[u8]) -> Option<PathBuf> {
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    Some(PathBuf::from(OsString::from_wide(&units)))
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -546,7 +637,7 @@ fn register_pending_save(data_dir: &Path, temporary: &Path) -> Option<PathBuf> {
     let dir = pending_save_marker_dir(data_dir);
     fs::create_dir_all(&dir).ok()?;
     let marker = pending_save_marker_path(data_dir, temporary);
-    fs::write(&marker, temporary.to_string_lossy().as_bytes()).ok()?;
+    fs::write(&marker, encode_path_bytes(temporary)).ok()?;
     Some(marker)
 }
 
@@ -557,21 +648,43 @@ pub(in crate::app) fn clear_pending_save_marker(data_dir: &Path, temporary: &Pat
 }
 
 fn is_managed_temp_path(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+    let Some(name) = path.file_name() else {
         return false;
     };
-    let Some(stem) = name.strip_suffix(".tmp") else {
+    let units: Vec<u16> = name.encode_wide().collect();
+    let suffix: Vec<u16> = ".tmp".encode_utf16().collect();
+    if units.len() <= suffix.len() || units[units.len() - suffix.len()..] != suffix[..] {
         return false;
-    };
-    let mut parts = stem.rsplitn(3, '.');
+    }
+    let stem = &units[..units.len() - suffix.len()];
+    let dot = u16::from(b'.');
+    let decimal = u16::from(b'0')..=u16::from(b'9');
+    let mut parts = stem.rsplitn(3, |unit| *unit == dot);
     let (Some(serial), Some(pid), Some(base)) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
     !base.is_empty()
         && !pid.is_empty()
         && !serial.is_empty()
-        && pid.bytes().all(|byte| byte.is_ascii_digit())
-        && serial.bytes().all(|byte| byte.is_ascii_digit())
+        && pid.iter().all(|unit| decimal.contains(unit))
+        && serial.iter().all(|unit| decimal.contains(unit))
+}
+
+/// Resolves a marker payload to a cleanup candidate. New markers store
+/// lossless UTF-16LE; markers written before that change store the old
+/// lossy UTF-8 text, which is still safe to recover when the full path was
+/// valid Unicode. Invalid hashes and paths outside the managed naming scheme
+/// are rejected by the caller.
+fn pending_save_cleanup_path(content: &[u8]) -> Option<PathBuf> {
+    let candidate =
+        |path: PathBuf| (path.is_absolute() && is_managed_temp_path(&path)).then_some(path);
+    if let Some(path) = decode_path_bytes(content).and_then(&candidate) {
+        return Some(path);
+    }
+    std::str::from_utf8(content)
+        .ok()
+        .map(PathBuf::from)
+        .and_then(candidate)
 }
 
 /// Removes temporary PNG files left behind by a previous process that exited
@@ -589,13 +702,33 @@ pub(in crate::app) fn cleanup_stale_pending_saves(data_dir: &Path) -> usize {
         if marker.extension().and_then(|extension| extension.to_str()) != Some("marker") {
             continue;
         }
-        if let Ok(content) = fs::read_to_string(&marker) {
-            let temporary = PathBuf::from(content.trim());
-            if is_managed_temp_path(&temporary) && fs::remove_file(&temporary).is_ok() {
+        let content = fs::read(&marker).unwrap_or_default();
+        let marker_hash = marker
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| u64::from_str_radix(stem, 16).ok());
+        let expected_hash = marker_hash == Some(fnv1a64(&content));
+        let temporary = if expected_hash {
+            pending_save_cleanup_path(&content)
+        } else {
+            None
+        };
+        let Some(temporary) = temporary else {
+            let _ = fs::remove_file(&marker);
+            continue;
+        };
+        match fs::remove_file(&temporary) {
+            Ok(()) => {
                 cleaned += 1;
+                let _ = fs::remove_file(&marker);
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _ = fs::remove_file(&marker);
+            }
+            // Keep the marker if deletion failed for another reason (for
+            // example a transient sharing violation) so a later launch retries.
+            Err(_) => {}
         }
-        let _ = fs::remove_file(&marker);
     }
     let _ = fs::remove_dir(&dir);
     cleaned

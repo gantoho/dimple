@@ -46,7 +46,13 @@ fn gpu_stack_can_be_rebuilt_from_the_cpu_frame() {
 
 fn test_frame() -> Bitmap {
     let mut frame = Bitmap::new(WIDTH, HEIGHT).expect("test frame");
-    for (index, pixel) in frame.data_mut().chunks_exact_mut(4).enumerate() {
+    for (index, pixel) in frame
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let x = (index as u32) % WIDTH;
         pixel[0] = 200;
         pixel[1] = 80;

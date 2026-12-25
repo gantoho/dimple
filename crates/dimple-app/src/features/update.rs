@@ -27,35 +27,57 @@ impl App {
     /// Label of the update action row: busy state, the download action for a
     /// discovered release, or the plain check action (interaction spec 3.8).
     pub(in crate::app) fn update_action_label(&self) -> String {
-        if let Some(prepared) = self.prepared_update.as_ref() {
+        if let Some(prepared) = self.update.prepared.as_ref() {
             return format!("重启并安装 v{}", prepared.version);
         }
-        if self.update_busy {
+        if self.update.busy {
             return "检查中…".to_owned();
         }
-        match self.update_available.as_ref() {
+        match self.update.available.as_ref() {
             Some(release) => format!("下载并更新 v{}", release.version),
             None => "检查更新".to_owned(),
         }
     }
 
+    /// Rolls back the optimistic update-busy state when the fixed network
+    /// worker pool cannot start. The caller never has a worker to wake it, so
+    /// leaving `pending_update` alive would strand the UI in "检查中…".
+    pub(in crate::app) fn fail_update_spawn(&mut self, action: &str, error: String) {
+        log::warn!("{action} worker unavailable: {error}");
+        self.update.pending = None;
+        self.update.pending_job = None;
+        self.update.busy = false;
+        let quiet = std::mem::take(&mut self.update.check_quiet);
+        if !quiet {
+            self.queue_alert(
+                "Dimple 更新",
+                &format!("{action}失败：无法启动网络工作线程：{error}。"),
+            );
+        }
+        let label = self.update_action_label();
+        if let Some(settings) = self.shell.settings.as_mut() {
+            settings.update_label = label;
+        }
+        self.invalidate_main();
+    }
+
     /// Update action row: check for updates, or download and install the
     /// release already found (ADR-0024).
     pub(in crate::app) fn on_update_action(&mut self) {
-        if self.update_busy {
+        if self.update.busy {
             return;
         }
-        if self.prepared_update.is_some() {
+        if self.update.prepared.is_some() {
             if self.phase != Phase::Idle {
                 self.queue_alert("Dimple 更新", "请先结束当前截图，再安装已下载的更新。");
                 return;
             }
-            if let Some(prepared) = self.prepared_update.take() {
+            if let Some(prepared) = self.update.prepared.take() {
                 self.install_prepared_update(prepared);
             }
             return;
         }
-        if self.update_available.is_some() {
+        if self.update.available.is_some() {
             self.download_update();
         } else {
             self.check_update_now(false);
@@ -65,17 +87,17 @@ impl App {
     /// Runs the release check on a worker thread so the UI never blocks on
     /// the network. `quiet` only records the result for the settings page.
     pub(in crate::app) fn check_update_now(&mut self, quiet: bool) {
-        if self.update_busy {
+        if self.update.busy {
             return;
         }
-        self.update_busy = true;
-        self.update_check_quiet = quiet;
+        self.update.busy = true;
+        self.update.check_quiet = quiet;
         let (sender, receiver) = mpsc::channel();
-        self.pending_update = Some(receiver);
+        self.update.pending = Some(receiver);
         let current = update::current_version().to_owned();
-        let main_handle = self.main_handle;
+        let main_handle = self.shell.main_handle;
         let message_token = self.message_token;
-        let job = jobs::spawn_network(move || {
+        let job = match jobs::spawn_network(move || {
             let outcome = UpdateOutcome::Check(
                 update::check_for_update(&current).map_err(|error| error.to_string()),
             );
@@ -83,10 +105,16 @@ impl App {
             if let Some(handle) = main_handle {
                 let _ = handle.post_app_message(MSG_UPDATE_READY, message_token, 0);
             }
-        });
-        self.pending_update_job = Some(job);
+        }) {
+            Ok(job) => job,
+            Err(error) => {
+                self.fail_update_spawn("检查更新", error);
+                return;
+            }
+        };
+        self.update.pending_job = Some(job);
         if !quiet {
-            if let Some(settings) = self.settings.as_mut() {
+            if let Some(settings) = self.shell.settings.as_mut() {
                 settings.update_label = "检查中…".to_owned();
             }
             self.invalidate_main();
@@ -95,20 +123,20 @@ impl App {
 
     /// Downloads the release assets on a worker thread (ADR-0024).
     pub(in crate::app) fn download_update(&mut self) {
-        let Some(release) = self.update_available.clone() else {
+        let Some(release) = self.update.available.clone() else {
             return;
         };
-        self.update_busy = true;
-        self.update_check_quiet = false;
-        if let Some(settings) = self.settings.as_mut() {
+        self.update.busy = true;
+        self.update.check_quiet = false;
+        if let Some(settings) = self.shell.settings.as_mut() {
             settings.update_label = "下载中…".to_owned();
         }
         self.invalidate_main();
         let (sender, receiver) = mpsc::channel();
-        self.pending_update = Some(receiver);
-        let main_handle = self.main_handle;
+        self.update.pending = Some(receiver);
+        let main_handle = self.shell.main_handle;
         let message_token = self.message_token;
-        let job = jobs::spawn_network(move || {
+        let job = match jobs::spawn_network(move || {
             let outcome = UpdateOutcome::Download((|| {
                 let dir = crate::paths::update_cache_dir().map_err(|error| error.to_string())?;
                 std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
@@ -122,26 +150,32 @@ impl App {
             if let Some(handle) = main_handle {
                 let _ = handle.post_app_message(MSG_UPDATE_READY, message_token, 0);
             }
-        });
-        self.pending_update_job = Some(job);
+        }) {
+            Ok(job) => job,
+            Err(error) => {
+                self.fail_update_spawn("下载更新", error);
+                return;
+            }
+        };
+        self.update.pending_job = Some(job);
     }
 
     /// Consumes the finished update task and advances the flow (ADR-0024).
     pub(in crate::app) fn on_update_ready(&mut self) {
-        let Some(receiver) = self.pending_update.take() else {
+        let Some(receiver) = self.update.pending.take() else {
             return;
         };
         let outcome = match receiver.try_recv() {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => {
-                self.pending_update = Some(receiver);
+                self.update.pending = Some(receiver);
                 return;
             }
             Err(TryRecvError::Disconnected) => {
-                self.update_busy = false;
-                self.pending_update = None;
-                self.pending_update_job = None;
-                let quiet = std::mem::take(&mut self.update_check_quiet);
+                self.update.busy = false;
+                self.update.pending = None;
+                self.update.pending_job = None;
+                let quiet = std::mem::take(&mut self.update.check_quiet);
                 if !quiet {
                     self.queue_alert("Dimple 更新", "更新任务提前终止，请重试。");
                 }
@@ -149,10 +183,10 @@ impl App {
                 return;
             }
         };
-        let quiet = self.update_check_quiet;
-        self.update_check_quiet = false;
-        self.pending_update_job = None;
-        self.update_busy = false;
+        let quiet = self.update.check_quiet;
+        self.update.check_quiet = false;
+        self.update.pending_job = None;
+        self.update.busy = false;
         match outcome {
             UpdateOutcome::Check(result) => match result {
                 Ok(Some(release))
@@ -165,7 +199,7 @@ impl App {
                 {
                     // Already installed through self-update; never offer the
                     // same tag again even if embedded versions lag behind.
-                    self.update_available = None;
+                    self.update.available = None;
                     if !quiet {
                         self.queue_info("Dimple 更新", "已是最新版本。");
                     }
@@ -173,13 +207,13 @@ impl App {
                 Ok(Some(release)) => {
                     let message =
                         format!("发现新版本 v{}；点击“下载并更新”升级。", release.version);
-                    self.update_available = Some(release);
+                    self.update.available = Some(release);
                     if !quiet {
                         self.queue_info("Dimple 更新", &message);
                     }
                 }
                 Ok(None) => {
-                    self.update_available = None;
+                    self.update.available = None;
                     if !quiet {
                         self.queue_info("Dimple 更新", "已是最新版本。");
                     }
@@ -193,7 +227,7 @@ impl App {
             },
             UpdateOutcome::Download(result) => match result {
                 Ok((zip, sha)) => {
-                    let Some(release) = self.update_available.as_ref() else {
+                    let Some(release) = self.update.available.as_ref() else {
                         log::warn!("update download completed without release metadata");
                         return;
                     };
@@ -206,7 +240,7 @@ impl App {
                         self.install_prepared_update(prepared);
                     } else {
                         let version = prepared.version.clone();
-                        self.prepared_update = Some(prepared);
+                        self.update.prepared = Some(prepared);
                         self.queue_info(
                             "Dimple 更新",
                             &format!(
@@ -222,7 +256,7 @@ impl App {
             },
         }
         let label = self.update_action_label();
-        if let Some(settings) = self.settings.as_mut() {
+        if let Some(settings) = self.shell.settings.as_mut() {
             settings.update_label = label;
         }
         self.invalidate_main();
@@ -250,14 +284,14 @@ impl App {
         ) -> Result<(), String>,
     ) {
         if self.phase != Phase::Idle {
-            self.prepared_update = Some(prepared);
+            self.update.prepared = Some(prepared);
             self.queue_alert("Dimple 更新", "请先结束当前截图，再安装已下载的更新。");
             return;
         }
         let exe = match update::current_exe_path() {
             Ok(exe) => exe,
             Err(error) => {
-                self.prepared_update = Some(prepared);
+                self.update.prepared = Some(prepared);
                 self.queue_alert("Dimple 更新", &format!("更新失败：{error}。"));
                 return;
             }
@@ -266,7 +300,7 @@ impl App {
         let mut with_pending = self.context.config.clone();
         with_pending.pending_update = Some(prepared.version.clone());
         if let Err(error) = with_pending.save(&self.context.paths.settings_file) {
-            self.prepared_update = Some(prepared);
+            self.update.prepared = Some(prepared);
             self.queue_alert(
                 "Dimple 更新",
                 &format!("更新失败：无法保存更新状态：{error}。"),
@@ -287,7 +321,7 @@ impl App {
                 log::warn!("failed to roll back pending update state: {save_error}");
             }
             self.context.config = rollback;
-            self.prepared_update = Some(prepared);
+            self.update.prepared = Some(prepared);
             self.queue_alert("Dimple 更新", &format!("更新失败：{error}。"));
             return;
         }

@@ -107,12 +107,12 @@ pub fn read_content(window: WindowHandle) -> Result<Option<ClipboardContent>, Wi
     }
     let _guard = ClipboardGuard;
 
-    if let Ok(format) = register_png_format() {
-        if let Some(bytes) = read_format_bytes(format)? {
-            return Ok(Some(ClipboardContent::Image(ClipboardImageData::Png(
-                bytes,
-            ))));
-        }
+    if let Ok(format) = register_png_format()
+        && let Some(bytes) = read_format_bytes(format)?
+    {
+        return Ok(Some(ClipboardContent::Image(ClipboardImageData::Png(
+            bytes,
+        ))));
     }
     if let Some(bytes) = read_format_bytes(CF_DIBV5)? {
         return Ok(Some(ClipboardContent::Image(ClipboardImageData::Dib(
@@ -128,13 +128,13 @@ pub fn read_content(window: WindowHandle) -> Result<Option<ClipboardContent>, Wi
     if let Some(plain) = read_unicode_text()? {
         return Ok(Some(ClipboardContent::Text(ClipboardText { plain, html })));
     }
-    if let Some(html) = html {
-        if let Some(doc) = RichTextDoc::from_html(&html, "") {
-            return Ok(Some(ClipboardContent::Text(ClipboardText {
-                plain: doc.plain.clone(),
-                html: Some(html),
-            })));
-        }
+    if let Some(html) = html
+        && let Some(doc) = RichTextDoc::from_html(&html, "")
+    {
+        return Ok(Some(ClipboardContent::Text(ClipboardText {
+            plain: doc.plain.clone(),
+            html: Some(html),
+        })));
     }
     Ok(None)
 }
@@ -287,7 +287,10 @@ pub fn dibv5_bytes(image: &Bitmap) -> Result<Vec<u8>, WinError> {
     // premultiplied; DIBV5 expects straight alpha for color pixels.
     for y in (0..image.height()).rev() {
         let row_start = y as usize * image.stride();
-        for pixel in image.data()[row_start..row_start + image.stride()].chunks_exact(4) {
+        for pixel in image.data()[row_start..row_start + image.stride()]
+            .as_chunks::<4>()
+            .0
+        {
             let alpha = pixel[3] as u32;
             let (blue, green, red) = if alpha == 255 {
                 (pixel[0], pixel[1], pixel[2])

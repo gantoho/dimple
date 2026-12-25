@@ -111,7 +111,7 @@ pub(in crate::app) struct SettingsUi {
 
 impl App {
     pub(in crate::app) fn hotkey_conflict(&self, field: HotkeyField) -> Option<&HotkeyConflict> {
-        self.hotkey_conflicts[field.index()].as_ref()
+        self.hotkeys.conflicts[field.index()].as_ref()
     }
 
     pub(in crate::app) fn set_hotkey_conflict(
@@ -119,8 +119,8 @@ impl App {
         field: HotkeyField,
         conflict: Option<HotkeyConflict>,
     ) {
-        let changed = self.hotkey_conflicts[field.index()] != conflict;
-        self.hotkey_conflicts[field.index()] = conflict;
+        let changed = self.hotkeys.conflicts[field.index()] != conflict;
+        self.hotkeys.conflicts[field.index()] = conflict;
         if changed {
             self.invalidate_main();
         }
@@ -134,15 +134,15 @@ impl App {
         reminded: bool,
     ) {
         log::info!("hotkey conflict for {target:?} {attempted}: {reason} (reminded={reminded})");
-        let same = self.hotkey_conflicts[target.index()]
+        let same = self.hotkeys.conflicts[target.index()]
             .as_ref()
             .is_some_and(|conflict| conflict.attempted == attempted && conflict.reason == reason);
         let reminded = reminded
             || (same
-                && self.hotkey_conflicts[target.index()]
+                && self.hotkeys.conflicts[target.index()]
                     .as_ref()
                     .is_some_and(|conflict| conflict.reminded));
-        self.hotkey_conflicts[target.index()] = Some(HotkeyConflict {
+        self.hotkeys.conflicts[target.index()] = Some(HotkeyConflict {
             attempted,
             reason,
             reminded,
@@ -156,13 +156,14 @@ impl App {
     pub(in crate::app) fn refresh_hotkey_conflicts(&mut self) {
         if self.phase != Phase::Idle
             || self
+                .shell
                 .settings
                 .as_ref()
                 .is_some_and(|settings| settings.recording)
         {
             return;
         }
-        let Some(handle) = self.main_handle else {
+        let Some(handle) = self.shell.main_handle else {
             return;
         };
         let mut changed = false;
@@ -180,17 +181,17 @@ impl App {
             match binding.register(handle, primary) {
                 Ok(()) => {
                     self.set_hotkey_id(index, Some(primary));
-                    if self.hotkey_conflicts[index]
+                    if self.hotkeys.conflicts[index]
                         .as_ref()
                         .is_some_and(|conflict| conflict.attempted == binding)
                     {
-                        self.hotkey_conflicts[index] = None;
+                        self.hotkeys.conflicts[index] = None;
                         changed = true;
                     }
                 }
                 Err(error) => {
                     let reason = format!("注册失败，可能已被其他程序占用：{error}");
-                    let reminded = self.hotkey_conflicts[index]
+                    let reminded = self.hotkeys.conflicts[index]
                         .as_ref()
                         .is_some_and(|conflict| conflict.attempted == binding && conflict.reminded);
                     let conflict = HotkeyConflict {
@@ -198,8 +199,8 @@ impl App {
                         reason,
                         reminded,
                     };
-                    if self.hotkey_conflicts[index].as_ref() != Some(&conflict) {
-                        self.hotkey_conflicts[index] = Some(conflict);
+                    if self.hotkeys.conflicts[index].as_ref() != Some(&conflict) {
+                        self.hotkeys.conflicts[index] = Some(conflict);
                         changed = true;
                     }
                 }
@@ -209,13 +210,13 @@ impl App {
         let ids = self.hotkey_ids();
         for field in HotkeyField::ALL {
             let index = field.index();
-            let Some(conflict) = self.hotkey_conflicts[index].clone() else {
+            let Some(conflict) = self.hotkeys.conflicts[index].clone() else {
                 continue;
             };
             let effective = bindings[index];
             if effective == Some(conflict.attempted) {
                 if ids[index].is_some() {
-                    self.hotkey_conflicts[index] = None;
+                    self.hotkeys.conflicts[index] = None;
                     changed = true;
                 }
                 continue;
@@ -227,8 +228,8 @@ impl App {
                     reason,
                     reminded: conflict.reminded,
                 };
-                if self.hotkey_conflicts[index].as_ref() != Some(&next) {
-                    self.hotkey_conflicts[index] = Some(next);
+                if self.hotkeys.conflicts[index].as_ref() != Some(&next) {
+                    self.hotkeys.conflicts[index] = Some(next);
                     changed = true;
                 }
                 continue;
@@ -240,15 +241,15 @@ impl App {
                     reason,
                     reminded: conflict.reminded,
                 };
-                if self.hotkey_conflicts[index].as_ref() != Some(&next) {
-                    self.hotkey_conflicts[index] = Some(next);
+                if self.hotkeys.conflicts[index].as_ref() != Some(&next) {
+                    self.hotkeys.conflicts[index] = Some(next);
                     changed = true;
                 }
             } else {
                 if let Err(error) = hotkey::unregister(handle, HOTKEY_PROBE_ID) {
                     log::warn!("failed to release hotkey probe registration: {error}");
                 }
-                self.hotkey_conflicts[index] = None;
+                self.hotkeys.conflicts[index] = None;
                 changed = true;
             }
         }
@@ -257,30 +258,30 @@ impl App {
         }
     }
     pub(in crate::app) fn open_settings(&mut self) {
-        if self.exiting || self.phase != Phase::Idle || self.main_handle.is_none() {
+        if self.exiting || self.phase != Phase::Idle || self.shell.main_handle.is_none() {
             return;
         }
-        if self.active_tab == MainTab::Settings && self.settings.is_some() {
+        if self.shell.active_tab == MainTab::Settings && self.shell.settings.is_some() {
             self.cancel_recording_if_active();
             self.show_main();
-            if let Some(handle) = self.main_handle {
+            if let Some(handle) = self.shell.main_handle {
                 let _ = handle.focus();
             }
             return;
         }
-        if self.active_tab == MainTab::Hotkey {
+        if self.shell.active_tab == MainTab::Hotkey {
             self.warn_pending_hotkey_conflicts();
         }
         self.cancel_recording_if_active();
-        if self.settings.is_none() {
-            self.settings = Some(self.build_settings_ui());
+        if self.shell.settings.is_none() {
+            self.shell.settings = Some(self.build_settings_ui());
         }
-        self.active_tab = MainTab::Settings;
-        self.main_hovered = None;
-        self.main_pressed = None;
-        self.main_focused = Some(MainControl::Tab(MainTab::Settings));
+        self.shell.active_tab = MainTab::Settings;
+        self.shell.main_hovered = None;
+        self.shell.main_pressed = None;
+        self.shell.main_focused = Some(MainControl::Tab(MainTab::Settings));
         self.show_main();
-        if let Some(handle) = self.main_handle {
+        if let Some(handle) = self.shell.main_handle {
             let _ = handle.focus();
         }
         self.invalidate_main();
@@ -541,22 +542,23 @@ impl App {
 
     pub(in crate::app) fn begin_hotkey_recording(&mut self, target: HotkeyField) {
         if self.phase != Phase::Idle
-            || self.active_tab != MainTab::Hotkey
-            || self.settings.is_none()
+            || self.shell.active_tab != MainTab::Hotkey
+            || self.shell.settings.is_none()
         {
             return;
         }
         if self
+            .shell
             .settings
             .as_ref()
             .is_some_and(|settings| settings.recording)
         {
-            if let Some(handle) = self.main_handle {
+            if let Some(handle) = self.shell.main_handle {
                 let _ = handle.focus();
             }
             return;
         }
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             return;
         };
         let was_ids = self.hotkey_ids();
@@ -608,7 +610,7 @@ impl App {
             self.set_hotkey_id(index, None);
             paused[index] = true;
         }
-        if let Some(settings) = self.settings.as_mut() {
+        if let Some(settings) = self.shell.settings.as_mut() {
             settings.recording = true;
             settings.recording_target = Some(target);
             settings.recording_hint = None;
@@ -623,7 +625,7 @@ impl App {
 
     pub(in crate::app) fn cancel_recording(&mut self) {
         let restore = {
-            let Some(settings) = self.settings.as_mut() else {
+            let Some(settings) = self.shell.settings.as_mut() else {
                 return;
             };
             if !settings.recording {
@@ -645,34 +647,34 @@ impl App {
 
     pub(in crate::app) fn hotkey_ids(&self) -> [Option<i32>; HOTKEY_FIELD_COUNT] {
         [
-            self.capture_hotkey_id,
-            self.pin_hotkey_id,
-            self.history_hotkey_id,
-            self.toggle_main_hotkey_id,
-            self.close_pins_hotkey_id,
-            self.open_settings_hotkey_id,
+            self.hotkeys.capture_id,
+            self.hotkeys.pin_id,
+            self.hotkeys.history_id,
+            self.hotkeys.toggle_main_id,
+            self.hotkeys.close_pins_id,
+            self.hotkeys.open_settings_id,
         ]
     }
 
     pub(in crate::app) fn hotkey_bindings(&self) -> [Option<HotkeyBinding>; HOTKEY_FIELD_COUNT] {
         [
-            Some(self.capture_hotkey),
-            self.pin_hotkey,
-            self.history_hotkey,
-            self.toggle_main_hotkey,
-            self.close_pins_hotkey,
-            self.open_settings_hotkey,
+            Some(self.hotkeys.capture),
+            self.hotkeys.pin,
+            self.hotkeys.history,
+            self.hotkeys.toggle_main,
+            self.hotkeys.close_pins,
+            self.hotkeys.open_settings,
         ]
     }
 
     pub(in crate::app) fn set_hotkey_id(&mut self, index: usize, id: Option<i32>) {
         match index {
-            0 => self.capture_hotkey_id = id,
-            1 => self.pin_hotkey_id = id,
-            2 => self.history_hotkey_id = id,
-            3 => self.toggle_main_hotkey_id = id,
-            4 => self.close_pins_hotkey_id = id,
-            _ => self.open_settings_hotkey_id = id,
+            0 => self.hotkeys.capture_id = id,
+            1 => self.hotkeys.pin_id = id,
+            2 => self.hotkeys.history_id = id,
+            3 => self.hotkeys.toggle_main_id = id,
+            4 => self.hotkeys.close_pins_id = id,
+            _ => self.hotkeys.open_settings_id = id,
         }
     }
 
@@ -683,7 +685,7 @@ impl App {
         let bindings = self.hotkey_bindings();
         let ids = self.hotkey_ids();
         let count = HotkeyField::ALL.len();
-        let Some(handle) = self.main_handle else {
+        let Some(handle) = self.shell.main_handle else {
             for index in 0..count {
                 if restore[index] && bindings[index].is_some() && ids[index].is_none() {
                     return Err("主窗口不可用".to_owned());
@@ -704,11 +706,11 @@ impl App {
             match binding.register(handle, id) {
                 Ok(()) => {
                     self.set_hotkey_id(index, Some(id));
-                    if self.hotkey_conflicts[index]
+                    if self.hotkeys.conflicts[index]
                         .as_ref()
                         .is_some_and(|conflict| conflict.attempted == binding)
                     {
-                        self.hotkey_conflicts[index] = None;
+                        self.hotkeys.conflicts[index] = None;
                     }
                 }
                 Err(error) => {
@@ -748,7 +750,7 @@ impl App {
                 }
             }
         }
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             return Err("主窗口不可用".to_owned());
         };
         let old_bindings = self.hotkey_bindings();
@@ -857,13 +859,13 @@ impl App {
             if !needs_unregister[index] || released.iter().any(|(slot, _, _)| *slot == index) {
                 continue;
             }
-            if let Some(id) = old_ids[index] {
-                if let Err(error) = hotkey::unregister(main_handle, id) {
-                    log::warn!(
-                        "failed to unregister old {} hotkey after apply: {error}",
-                        hotkey_action_label(index)
-                    );
-                }
+            if let Some(id) = old_ids[index]
+                && let Err(error) = hotkey::unregister(main_handle, id)
+            {
+                log::warn!(
+                    "failed to unregister old {} hotkey after apply: {error}",
+                    hotkey_action_label(index)
+                );
             }
         }
         for index in 0..count {
@@ -877,13 +879,13 @@ impl App {
             self.set_hotkey_id(index, new_id);
         }
         if let Some(capture) = candidates[0] {
-            self.capture_hotkey = capture;
+            self.hotkeys.capture = capture;
         }
-        self.pin_hotkey = candidates[1];
-        self.history_hotkey = candidates[2];
-        self.toggle_main_hotkey = candidates[3];
-        self.close_pins_hotkey = candidates[4];
-        self.open_settings_hotkey = candidates[5];
+        self.hotkeys.pin = candidates[1];
+        self.hotkeys.history = candidates[2];
+        self.hotkeys.toggle_main = candidates[3];
+        self.hotkeys.close_pins = candidates[4];
+        self.hotkeys.open_settings = candidates[5];
         self.refresh_hotkey_ui();
         Ok(())
     }
@@ -912,7 +914,7 @@ impl App {
         ];
         match self.apply_hotkey_candidates(candidates, true) {
             Ok(()) => {
-                self.hotkey_conflicts = std::array::from_fn(|_| None);
+                self.hotkeys.conflicts = std::array::from_fn(|_| None);
                 self.invalidate_main();
                 log::info!("hotkeys restored to defaults");
             }
@@ -958,13 +960,14 @@ impl App {
 
     pub(in crate::app) fn cancel_settings(&mut self) {
         if self
+            .shell
             .settings
             .as_ref()
             .is_some_and(|settings| settings.recording)
         {
             self.cancel_recording();
         }
-        if self.active_tab == MainTab::Hotkey {
+        if self.shell.active_tab == MainTab::Hotkey {
             self.warn_pending_hotkey_conflicts();
         }
         self.close_settings_view();
@@ -979,7 +982,7 @@ impl App {
         let mut fields = Vec::new();
         let mut lines = Vec::new();
         for field in HotkeyField::ALL {
-            if let Some(conflict) = self.hotkey_conflicts[field.index()].as_ref() {
+            if let Some(conflict) = self.hotkeys.conflicts[field.index()].as_ref() {
                 if conflict.reminded {
                     continue;
                 }
@@ -996,7 +999,7 @@ impl App {
             return;
         }
         for field in fields {
-            if let Some(conflict) = self.hotkey_conflicts[field.index()].as_mut() {
+            if let Some(conflict) = self.hotkeys.conflicts[field.index()].as_mut() {
                 conflict.reminded = true;
             }
         }
@@ -1005,23 +1008,23 @@ impl App {
     }
 
     pub(in crate::app) fn close_settings_view(&mut self) {
-        self.settings = None;
-        self.settings_scroll = 0;
-        self.active_tab = MainTab::Home;
-        self.main_hovered = None;
-        self.main_pressed = None;
-        self.main_focused = None;
+        self.shell.settings = None;
+        self.shell.settings_scroll = 0;
+        self.shell.active_tab = MainTab::Home;
+        self.shell.main_hovered = None;
+        self.shell.main_pressed = None;
+        self.shell.main_focused = None;
         self.invalidate_main();
     }
 
     pub(in crate::app) fn refresh_hotkey_ui(&mut self) {
-        let capture = self.capture_hotkey.to_string();
-        let pin = self.pin_hotkey.map(|binding| binding.to_string());
+        let capture = self.hotkeys.capture.to_string();
+        let pin = self.hotkeys.pin.map(|binding| binding.to_string());
         self.invalidate_main();
-        if let Some(tray) = self.tray.as_mut() {
-            if let Err(error) = tray.set_tooltip(&tray_tooltip(&capture, pin.as_deref())) {
-                log::warn!("failed to update tray tooltip: {error}");
-            }
+        if let Some(tray) = self.shell.tray.as_mut()
+            && let Err(error) = tray.set_tooltip(&tray_tooltip(&capture, pin.as_deref()))
+        {
+            log::warn!("failed to update tray tooltip: {error}");
         }
     }
 
@@ -1034,6 +1037,7 @@ impl App {
             return;
         }
         let Some(target) = self
+            .shell
             .settings
             .as_ref()
             .and_then(|settings| settings.recording_target)
@@ -1067,11 +1071,11 @@ impl App {
         let candidate = match HotkeyBinding::from_pressed(virtual_key, modifiers) {
             Ok(candidate) => candidate,
             Err(error) => {
-                if let Some(settings) = self.settings.as_mut() {
+                if let Some(settings) = self.shell.settings.as_mut() {
                     settings.recording_hint = Some(format!("该组合不可用：{error}，请重新输入。"));
                 }
                 self.invalidate_main();
-                if let Some(handle) = self.main_handle {
+                if let Some(handle) = self.shell.main_handle {
                     let _ = handle.focus();
                 }
                 return;
@@ -1108,7 +1112,7 @@ impl App {
     }
 
     fn finish_recording(&mut self) -> [bool; HOTKEY_FIELD_COUNT] {
-        let Some(settings) = self.settings.as_mut() else {
+        let Some(settings) = self.shell.settings.as_mut() else {
             return [false; HOTKEY_FIELD_COUNT];
         };
         settings.recording = false;
@@ -1131,6 +1135,7 @@ impl App {
 
     pub(in crate::app) fn cancel_recording_if_active(&mut self) {
         if self
+            .shell
             .settings
             .as_ref()
             .is_some_and(|settings| settings.recording)

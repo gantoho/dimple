@@ -381,7 +381,7 @@ pub fn render_text_pin(text: &str, dpi: u32) -> Result<Bitmap, RenderError> {
     // bitmap remains alive until after this copy.
     let mut pixels = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), byte_len) }.to_vec();
     // GDI leaves the alpha byte undefined; the card is an opaque image.
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
     drop(_bitmap_selected);
@@ -429,14 +429,13 @@ fn flush_wrapped_segment(line: &mut Vec<WrappedSegment>, text: &mut String, styl
     }
     let font_index = style_font_bits(style);
     let owned = std::mem::take(text);
-    if let Some(last) = line.last_mut() {
-        if last.font_index == font_index
-            && last.style.foreground == style.foreground
-            && last.style.background == style.background
-        {
-            last.text.push_str(&owned);
-            return;
-        }
+    if let Some(last) = line.last_mut()
+        && last.font_index == font_index
+        && last.style.foreground == style.foreground
+        && last.style.background == style.background
+    {
+        last.text.push_str(&owned);
+        return;
     }
     line.push(WrappedSegment {
         text: owned,
@@ -785,7 +784,7 @@ pub fn render_rich_text_pin(doc: &RichTextDoc, dpi: u32) -> Result<Bitmap, Rende
     // bitmap remains alive until after this copy.
     let mut pixels = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), byte_len) }.to_vec();
     // GDI leaves the alpha byte undefined; the card is an opaque image.
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
     drop(_bitmap_selected);
@@ -811,17 +810,27 @@ mod tests {
         );
         let doc = RichTextDoc::from_html(html, "const value").expect("rich doc");
         let card = render_rich_text_pin(&doc, 96).expect("render rich pin");
-        assert!(card.data().chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert!(
+            card.data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+        );
         // Background #1e1e1e appears as BGRA [0x1e, 0x1e, 0x1e, 255].
         assert!(
             card.data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|pixel| pixel[0..3] == [0x1e, 0x1e, 0x1e])
         );
         // The highlighted "const" run contains red-dominant pixels.
         assert!(
             card.data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|pixel| { pixel[2] > 150 && pixel[1] < 100 && pixel[0] < 100 })
         );
     }
@@ -832,10 +841,18 @@ mod tests {
         let card = render_text_pin(text, 96).expect("render text pin");
         assert!(card.width() >= MIN_CARD_WIDTH_DIP as u32);
         assert!(card.height() > 44);
-        assert!(card.data().chunks_exact(4).all(|pixel| pixel[3] == 255));
         assert!(
             card.data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+        );
+        assert!(
+            card.data()
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|pixel| pixel[0..3] != [0x25, 0x25, 0x26])
         );
 
@@ -850,7 +867,13 @@ mod tests {
         let card = render_text_pin("1\n\n2", 96).expect("render text pin with blank line");
         assert!(card.width() >= MIN_CARD_WIDTH_DIP as u32);
         assert!(card.height() > 44);
-        assert!(card.data().chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert!(
+            card.data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+        );
 
         let html = concat!(
             "<div style=\"color:#ffffff;background-color:#1e1e1e;font-family:Consolas;",
@@ -865,7 +888,9 @@ mod tests {
         assert!(
             rich_card
                 .data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|pixel| pixel[3] == 255)
         );
     }

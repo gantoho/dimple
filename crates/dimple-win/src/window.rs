@@ -1265,12 +1265,12 @@ unsafe extern "system" fn window_proc(
             // Client-area cursor is driven by the application (e.g. selection
             // adjustment cursors); everything else falls through.
             let hit_test = (lparam.0 as u32) & 0xFFFF;
-            if hit_test == HTCLIENT {
-                if let Some(cursor) = current_cursor() {
-                    // SAFETY: `cursor` is a shared system cursor handle.
-                    unsafe { SetCursor(Some(cursor)) };
-                    return LRESULT(1);
-                }
+            if hit_test == HTCLIENT
+                && let Some(cursor) = current_cursor()
+            {
+                // SAFETY: `cursor` is a shared system cursor handle.
+                unsafe { SetCursor(Some(cursor)) };
+                return LRESULT(1);
             }
             default_proc(hwnd, message, wparam, lparam)
         }

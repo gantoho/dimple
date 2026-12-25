@@ -312,10 +312,8 @@ impl App {
         } else {
             false
         };
-        if changed {
-            if let Some(active) = self.active_monitor_index() {
-                self.invalidate_capture_monitor(active);
-            }
+        if changed && let Some(active) = self.active_monitor_index() {
+            self.invalidate_capture_monitor(active);
         }
         changed
     }
@@ -348,10 +346,10 @@ impl App {
             capture.selected_annotation = index;
             capture.hint = editing_hint(capture.selection, index.is_some());
         }
-        if let Some((tool, style)) = style_info {
-            if tool != AnnotationTool::Mosaic {
-                self.sync_style_from_annotation(tool, style);
-            }
+        if let Some((tool, style)) = style_info
+            && tool != AnnotationTool::Mosaic
+        {
+            self.sync_style_from_annotation(tool, style);
         }
         if let Some(active) = self.active_monitor_index() {
             self.invalidate_capture_monitor(active);
@@ -503,11 +501,11 @@ impl App {
                         slot.bounds.top.saturating_add(point.y),
                     )
                 });
-            if let Some(screen_point) = screen_point {
-                if info.screen.contains_point(screen_point) {
-                    info.input.focus_at_screen(screen_point);
-                    return;
-                }
+            if let Some(screen_point) = screen_point
+                && info.screen.contains_point(screen_point)
+            {
+                info.input.focus_at_screen(screen_point);
+                return;
             }
             self.commit_text_edit();
             return;
@@ -541,21 +539,21 @@ impl App {
 
         // Selection resize handles win over moving and drawing when no
         // annotation is selected; a selected annotation uses its own handles.
-        if selected.is_none() && self.editing_pin_id.is_none() {
-            if let Some(handle) =
+        if selected.is_none()
+            && self.editing_pin_id.is_none()
+            && let Some(handle) =
                 hit_test_selection_handle(selection, point, selection_handle_size(dpi))
-            {
-                if let Some(capture) = self.capture.as_mut() {
-                    capture.adjust = Some(AdjustGesture {
-                        kind: AdjustKind::Resize(handle),
-                        anchor: point,
-                        start_rect: selection,
-                        start_document: capture.document.clone(),
-                    });
-                }
-                self.invalidate_capture_monitor(index);
-                return;
+        {
+            if let Some(capture) = self.capture.as_mut() {
+                capture.adjust = Some(AdjustGesture {
+                    kind: AdjustKind::Resize(handle),
+                    anchor: point,
+                    start_rect: selection,
+                    start_document: capture.document.clone(),
+                });
             }
+            self.invalidate_capture_monitor(index);
+            return;
         }
 
         let local_bounds = RectI::new(0, 0, selection.width(), selection.height());
@@ -565,24 +563,24 @@ impl App {
         }
         // A selected annotation stays immediately adjustable while the
         // drawing tool remains active after a commit (ADR-0059).
-        if tool.is_some() {
-            if let Some(selected_index) = selected {
-                let action = self
-                    .capture
-                    .as_ref()
-                    .and_then(|capture| capture.document.items.get(selected_index))
-                    .and_then(|annotation| {
-                        selected_annotation_pointer_action(
-                            annotation,
-                            local,
-                            dpi,
-                            selection_handle_size(dpi),
-                        )
-                    });
-                if let Some(kind) = action {
-                    self.begin_annotation_adjust(selected_index, kind, local, local_bounds);
-                    return;
-                }
+        if tool.is_some()
+            && let Some(selected_index) = selected
+        {
+            let action = self
+                .capture
+                .as_ref()
+                .and_then(|capture| capture.document.items.get(selected_index))
+                .and_then(|annotation| {
+                    selected_annotation_pointer_action(
+                        annotation,
+                        local,
+                        dpi,
+                        selection_handle_size(dpi),
+                    )
+                });
+            if let Some(kind) = action {
+                self.begin_annotation_adjust(selected_index, kind, local, local_bounds);
+                return;
             }
         }
         if tool.is_none() {
@@ -892,10 +890,10 @@ impl App {
                     adjust.canvas,
                     adjust.mosaic_source.as_ref(),
                 );
-                if let Some(annotation) = document.items.get_mut(adjust.index) {
-                    if *annotation != updated {
-                        *annotation = updated;
-                    }
+                if let Some(annotation) = document.items.get_mut(adjust.index)
+                    && *annotation != updated
+                {
+                    *annotation = updated;
                 }
             } else {
                 let Some(anchor) = capture.shape_anchor else {
@@ -1577,15 +1575,13 @@ impl App {
         for (index, bounds, block_size) in mosaics {
             let source = self.selection_image_once(Some(index))?;
             let blocks = sample_mosaic_blocks(&source, bounds, block_size);
-            if let Some(capture) = self.capture.as_mut() {
-                if let Some(annotation) = capture.document.items.get_mut(index) {
-                    if let AnnotationShape::Mosaic {
-                        blocks: existing, ..
-                    } = &mut annotation.shape
-                    {
-                        *existing = blocks;
-                    }
-                }
+            if let Some(capture) = self.capture.as_mut()
+                && let Some(annotation) = capture.document.items.get_mut(index)
+                && let AnnotationShape::Mosaic {
+                    blocks: existing, ..
+                } = &mut annotation.shape
+            {
+                *existing = blocks;
             }
         }
         if let Some(capture) = self.capture.as_mut() {
@@ -1802,7 +1798,7 @@ impl App {
             width: layout.width,
             height: layout.height,
             dpi: layout.dpi,
-            theme: self.theme,
+            theme: self.shell.theme,
             row: layout.row_bounds,
             items: &items,
             panel: panel_surface,
@@ -1964,7 +1960,7 @@ impl App {
         }) else {
             return;
         };
-        let Some(main) = self.main_handle else {
+        let Some(main) = self.shell.main_handle else {
             return;
         };
         let input = match text_input::TextInput::create(
@@ -1981,10 +1977,10 @@ impl App {
                 return;
             }
         };
-        if !text.is_empty() {
-            if let Err(error) = input.set_text(&text) {
-                log::warn!("failed to pre-fill text input: {error}");
-            }
+        if !text.is_empty()
+            && let Err(error) = input.set_text(&text)
+        {
+            log::warn!("failed to pre-fill text input: {error}");
         }
         // Typing text is the one moment the user's input method is wanted
         // (ADR-0021), so the session keyboard closure is lifted here. The
@@ -2120,19 +2116,19 @@ impl App {
 
     /// Destroys the text control without touching the IME or annotations.
     pub(in crate::app) fn drop_text_edit(&mut self) {
-        if let Some(info) = self.text_edit.take() {
-            if let Err(error) = info.input.destroy() {
-                log::warn!("failed to destroy text input: {error}");
-            }
+        if let Some(info) = self.text_edit.take()
+            && let Err(error) = info.input.destroy()
+        {
+            log::warn!("failed to destroy text input: {error}");
         }
     }
 
     pub(in crate::app) fn restore_hidden_edit_pin(&mut self) {
-        if let Some(pin_id) = self.editing_pin_id.take() {
-            if let Some(pin) = self.pins.iter().find(|pin| pin.id == pin_id) {
-                pin.handle.show_inactive();
-                log::info!("pin edit cancelled; restored pin {pin_id}");
-            }
+        if let Some(pin_id) = self.editing_pin_id.take()
+            && let Some(pin) = self.pin_ui.pins.iter().find(|pin| pin.id == pin_id)
+        {
+            pin.handle.show_inactive();
+            log::info!("pin edit cancelled; restored pin {pin_id}");
         }
     }
 }
@@ -2497,11 +2493,10 @@ pub(in crate::app) fn adjust_annotation(
                 block_size,
                 blocks,
             } = &mut annotation.shape
+                && let Some(source) = mosaic_source
             {
-                if let Some(source) = mosaic_source {
-                    let block_size = *block_size;
-                    *blocks = sample_mosaic_blocks(source, *bounds, block_size);
-                }
+                let block_size = *block_size;
+                *blocks = sample_mosaic_blocks(source, *bounds, block_size);
             }
             annotation
         }

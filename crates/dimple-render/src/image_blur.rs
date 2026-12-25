@@ -173,15 +173,17 @@ mod tests {
         assert!(
             blurred
                 .data()
-                .chunks_exact(4)
-                .all(|pixel| pixel == [10, 20, 30, 255])
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == [10, 20, 30, 255])
         );
     }
 
     #[test]
     fn blur_spreads_an_impulse_symmetrically() {
         let mut data = vec![0u8; 9 * 9 * 4];
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
         let center = (4 * 9 + 4) * 4;

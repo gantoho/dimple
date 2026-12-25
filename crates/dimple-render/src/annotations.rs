@@ -225,10 +225,10 @@ pub(crate) fn draw_annotations(
             break;
         }
     }
-    if result.is_ok() {
-        if let Some(annotation) = draft {
-            result = draw_annotation(target, annotation, brush, stroke_style);
-        }
+    if result.is_ok()
+        && let Some(annotation) = draft
+    {
+        result = draw_annotation(target, annotation, brush, stroke_style);
     }
     // SAFETY: This balances the PushAxisAlignedClip above.
     unsafe { target.context.PopAxisAlignedClip() };

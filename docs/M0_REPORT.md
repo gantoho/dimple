@@ -31,7 +31,7 @@ M0 的目标不是交付完整产品，而是验证决定后续架构的工程�
 ### 2.1 工程基线
 
 - Cargo workspace：`dimple-core`、`dimple-win`、`dimple-render`、`dimple-app`；
-- `x86_64-pc-windows-msvc` 目标、静态 CRT、Rust 2024 edition、MSRV 1.85 声明；
+- `x86_64-pc-windows-msvc` 目标、静态 CRT、Rust 2024 edition；MSRV 声明已因后续 let-chains 用法从初始 1.85 上调为当前 `Cargo.toml` 中的 1.88；
 - Release profile：`opt-level="s"`、fat LTO、单代码单元、strip、`panic="abort"`；
 - PerMonitorV2 / longPathAware / asInvoker 清单、Windows 10+ 兼容声明、图标、版本资源；
 - Release exe 当前 314,368 字节；`dumpbin /dependents` 未见 VCRUNTIME/UCRT 动态依赖；`mt.exe` 可读出清单；

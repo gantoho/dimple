@@ -238,15 +238,14 @@ impl App {
         // Sample the real cursor now instead of relying on the last queued
         // mouse-move event: the hotkey can arrive after the final movement but
         // before that movement has been painted.
-        if let Ok(cursor) = cursor_position() {
-            if let Some(capture) = self.capture.as_ref() {
-                if let Some(slot) = capture.slots.get(index) {
-                    current = PointI::new(
-                        cursor.x.saturating_sub(slot.bounds.left),
-                        cursor.y.saturating_sub(slot.bounds.top),
-                    );
-                }
-            }
+        if let Ok(cursor) = cursor_position()
+            && let Some(capture) = self.capture.as_ref()
+            && let Some(slot) = capture.slots.get(index)
+        {
+            current = PointI::new(
+                cursor.x.saturating_sub(slot.bounds.left),
+                cursor.y.saturating_sub(slot.bounds.top),
+            );
         }
         current = clamp_point(current, canvas);
         let Some(selection) = RectI::from_inclusive_points(anchor, current, canvas) else {
@@ -274,28 +273,29 @@ impl App {
         if self.exiting
             || self.phase != Phase::Idle
             || self
+                .shell
                 .settings
                 .as_ref()
                 .is_some_and(|settings| settings.recording)
-            || self.pending_pin_clipboard.is_some()
+            || self.pin_ui.pending_request.is_some()
         {
             return;
         }
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             return;
         };
-        if let Some(copy) = self.pending_pin_copy.as_mut() {
-            if clipboard::sequence_number() == copy.sequence {
-                copy.pending_clipboard_pin = true;
-                self.set_status("正在准备剪贴板内容。");
-                return;
-            }
+        if let Some(copy) = self.pin_ui.pending_copy.as_mut()
+            && clipboard::sequence_number() == copy.sequence
+        {
+            copy.pending_clipboard_pin = true;
+            self.set_status("正在准备剪贴板内容。");
+            return;
         }
         let content = match clipboard::read_content(main_handle) {
             Ok(Some(content)) => content,
             Ok(None) => {
                 log::info!("pin clipboard requested but clipboard has no image or text");
-                if self.copy_history.is_empty() {
+                if self.history.store.is_empty() {
                     self.notify_tray("Dimple 贴图", "剪贴板中没有可贴图的图片或文字。");
                     self.set_status("剪贴板中没有可贴图的图片或文字。");
                 } else if !self.try_pin_next_history(Vec::new()) {
@@ -310,11 +310,13 @@ impl App {
                 return;
             }
         };
-        self.start_pin_preparation(
+        if !self.start_pin_preparation(
             PinPrepareInput::Clipboard(content),
             PinRequestSource::Clipboard,
             Vec::new(),
-        );
+        ) {
+            self.pin_operation_failed("无法开始准备贴图。");
+        }
     }
 
     pub(in crate::app) fn pin_text_dpi(&self) -> u32 {
@@ -333,34 +335,41 @@ impl App {
         source: PinRequestSource,
         tried: Vec<HistoryKey>,
     ) -> bool {
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             return false;
         };
         let text_dpi = self.pin_text_dpi();
         let (sender, receiver) = mpsc::channel();
-        self.pending_pin_clipboard = Some(PendingPinRequest {
+        self.pin_ui.pending_request = Some(PendingPinRequest {
             receiver,
             source,
             tried,
         });
         let message_token = self.message_token;
-        let job = jobs::spawn_cpu(move |cancel| {
+        let job = match jobs::spawn_cpu(move |cancel| {
             let result = prepare_pin_input(input, text_dpi, &cancel);
-            if sender.send(result).is_ok() {
-                if let Err(error) =
+            if sender.send(result).is_ok()
+                && let Err(error) =
                     main_handle.post_app_message(MSG_PIN_CLIPBOARD_READY, message_token, 0)
-                {
-                    log::warn!("failed to wake UI after clipboard preparation: {error}");
-                }
+            {
+                log::warn!("failed to wake UI after clipboard preparation: {error}");
             }
-        });
-        self.pending_pin_clipboard_job = Some(job);
+        }) {
+            Ok(job) => job,
+            Err(error) => {
+                log::warn!("failed to start pin preparation worker: {error}");
+                self.pin_ui.pending_request = None;
+                return false;
+            }
+        };
+        self.pin_ui.pending_request_job = Some(job);
         true
     }
 
     pub(in crate::app) fn try_pin_next_history(&mut self, tried: Vec<HistoryKey>) -> bool {
         let Some(entry) = self
-            .copy_history
+            .history
+            .store
             .next_unpinned(&tried, |entry| self.copy_history_entry_pinned(entry))
             .cloned()
         else {
@@ -370,20 +379,25 @@ impl App {
         next_tried.push(entry.key());
         log::info!("pin clipboard falling back to copy history");
         self.set_status("正在读取复制历史内容。");
-        self.start_pin_preparation(
+        if !self.start_pin_preparation(
             PinPrepareInput::History(entry),
             PinRequestSource::History,
             next_tried,
-        )
+        ) {
+            self.pin_operation_failed("无法开始准备贴图。");
+        }
+        true
     }
 
     pub(in crate::app) fn copy_history_entry_pinned(&self, entry: &CopyHistoryEntry) -> bool {
         match entry {
             CopyHistoryEntry::Image { fingerprint, .. } => self
+                .pin_ui
                 .pins
                 .iter()
                 .any(|pin| pin.text.is_none() && pin.fingerprint == Some(*fingerprint)),
             CopyHistoryEntry::Text { text, .. } => self
+                .pin_ui
                 .pins
                 .iter()
                 .any(|pin| pin.text.as_deref().map(String::as_str) == Some(text.as_str())),
@@ -391,7 +405,8 @@ impl App {
     }
 
     pub(in crate::app) fn pin_content_key(&self, pin_id: u64) -> Option<HistoryKey> {
-        self.pins
+        self.pin_ui
+            .pins
             .iter()
             .find(|pin| pin.id == pin_id)
             .and_then(pin_content_key)
@@ -407,7 +422,7 @@ impl App {
             PinRequestSource::History => true,
             PinRequestSource::HistoryChoice => false,
             PinRequestSource::Clipboard => {
-                current_key.is_some_and(|key| self.copy_history.has_entry_other_than(key))
+                current_key.is_some_and(|key| self.history.store.has_entry_other_than(key))
             }
         };
         let message = if history_exhausted {
@@ -422,13 +437,13 @@ impl App {
     }
 
     pub(in crate::app) fn on_pin_clipboard_ready(&mut self) {
-        let Some(state) = self.pending_pin_clipboard.take() else {
+        let Some(state) = self.pin_ui.pending_request.take() else {
             return;
         };
         let prepared = match state.receiver.try_recv() {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(error)) => {
-                self.pending_pin_clipboard_job = None;
+                self.pin_ui.pending_request_job = None;
                 let message = match state.source {
                     PinRequestSource::Clipboard => format!("无法读取剪贴板内容：{error}"),
                     PinRequestSource::History | PinRequestSource::HistoryChoice => {
@@ -443,11 +458,11 @@ impl App {
                 return;
             }
             Err(TryRecvError::Empty) => {
-                self.pending_pin_clipboard = Some(state);
+                self.pin_ui.pending_request = Some(state);
                 return;
             }
             Err(TryRecvError::Disconnected) => {
-                self.pending_pin_clipboard_job = None;
+                self.pin_ui.pending_request_job = None;
                 let message = match state.source {
                     PinRequestSource::Clipboard => "无法读取剪贴板内容：工作线程提前结束，请重试。",
                     PinRequestSource::History | PinRequestSource::HistoryChoice => {
@@ -462,7 +477,7 @@ impl App {
                 return;
             }
         };
-        self.pending_pin_clipboard_job = None;
+        self.pin_ui.pending_request_job = None;
         let source = state.source;
 
         match prepared {
@@ -616,13 +631,15 @@ impl App {
             return Err("程序正在退出".to_owned());
         }
         let duplicate = if let Some(text) = text.as_deref() {
-            self.pins
+            self.pin_ui
+                .pins
                 .iter()
                 .find(|pin| pin.text.as_deref() == Some(text))
                 .map(|pin| pin.id)
         } else {
             find_pin_with_source(
-                self.pins
+                self.pin_ui
+                    .pins
                     .iter()
                     .filter(|pin| pin.text.is_none())
                     .map(|pin| (pin.id, &pin.source)),
@@ -632,12 +649,13 @@ impl App {
         if let Some(id) = duplicate {
             return Ok(PinCreateOutcome::AlreadyExists(id));
         }
-        if self.pins.len() >= PIN_MAX_COUNT {
+        if self.pin_ui.pins.len() >= PIN_MAX_COUNT {
             return Err(format!(
                 "贴图数量已达上限（{PIN_MAX_COUNT} 张），请关闭部分贴图后重试"
             ));
         }
         let used_source_bytes: usize = self
+            .pin_ui
             .pins
             .iter()
             .map(|pin| pin.source.data().len())
@@ -667,8 +685,8 @@ impl App {
             position.y.saturating_sub(padding),
         );
         let fingerprint = text.is_none().then(|| bitmap_fingerprint(&source));
-        let id = self.next_pin_id;
-        self.next_pin_id = self.next_pin_id.wrapping_add(1).max(1);
+        let id = self.pin_ui.next_id;
+        self.pin_ui.next_id = self.pin_ui.next_id.wrapping_add(1).max(1);
         let weak = self.this.clone();
         let window = Window::create(
             &WindowConfig {
@@ -696,7 +714,7 @@ impl App {
         update_layered_window(handle, &frame, frame_pos, pin_constant_alpha(opacity))
             .map_err(|error| error.to_string())?;
         handle.show_inactive();
-        self.pins.push(PinState {
+        self.pin_ui.pins.push(PinState {
             id,
             _window: window,
             handle,
@@ -719,19 +737,20 @@ impl App {
     }
 
     pub(in crate::app) fn close_pin(&mut self, pin_id: u64) {
-        let before = self.pins.len();
-        self.pins.retain(|pin| pin.id != pin_id);
-        if self.pins.len() != before {
+        let before = self.pin_ui.pins.len();
+        self.pin_ui.pins.retain(|pin| pin.id != pin_id);
+        if self.pin_ui.pins.len() != before {
             self.cancel_pending_pin_zoom(pin_id);
             if self
-                .pending_pin_copy
+                .pin_ui
+                .pending_copy
                 .as_ref()
                 .is_some_and(|copy| copy.pin_id == pin_id)
             {
-                if let Some(job) = self.pending_pin_copy_job.take() {
+                if let Some(job) = self.pin_ui.pending_copy_job.take() {
                     job.cancel();
                 }
-                self.pending_pin_copy = None;
+                self.pin_ui.pending_copy = None;
                 log::info!("canceled pending pin copy for closed pin (id {pin_id})");
             }
             set_cursor_shape(CursorShape::Default);
@@ -740,14 +759,14 @@ impl App {
     }
 
     pub(in crate::app) fn close_all_pins(&mut self) {
-        if self.exiting || self.phase != Phase::Idle || self.pins.is_empty() {
+        if self.exiting || self.phase != Phase::Idle || self.pin_ui.pins.is_empty() {
             return;
         }
-        if let Some(job) = self.pending_pin_clipboard_job.take() {
+        if let Some(job) = self.pin_ui.pending_request_job.take() {
             job.cancel();
         }
-        self.pending_pin_clipboard = None;
-        let ids: Vec<u64> = self.pins.iter().map(|pin| pin.id).collect();
+        self.pin_ui.pending_request = None;
+        let ids: Vec<u64> = self.pin_ui.pins.iter().map(|pin| pin.id).collect();
         for pin_id in &ids {
             self.close_pin(*pin_id);
         }
@@ -759,14 +778,14 @@ impl App {
         if self.exiting {
             return;
         }
-        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+        let Some(index) = self.pin_ui.pins.iter().position(|pin| pin.id == pin_id) else {
             return;
         };
         let window_handle = event.handle;
         match event.kind {
             WindowEventKind::MouseDown { .. } => {
                 let cursor = cursor_position().ok();
-                let pin = &mut self.pins[index];
+                let pin = &mut self.pin_ui.pins[index];
                 let _ = pin.handle.activate();
                 let _ = pin.handle.focus();
                 let resize_handle = cursor.and_then(|cursor| {
@@ -795,7 +814,7 @@ impl App {
                 let Some(cursor) = cursor_position().ok() else {
                     return;
                 };
-                if let Some(resize) = self.pins[index].resize {
+                if let Some(resize) = self.pin_ui.pins[index].resize {
                     let zoom = pin_resize_target_zoom(resize, cursor);
                     if self.pin_target_zoom(pin_id) != Some(zoom) {
                         let _ = self.set_pin_zoom(pin_id, zoom, Some(resize.anchor));
@@ -803,7 +822,7 @@ impl App {
                     set_cursor_shape(selection_cursor_shape(resize.handle));
                     return;
                 }
-                let pin = &mut self.pins[index];
+                let pin = &mut self.pin_ui.pins[index];
                 if let Some(drag) = pin.drag {
                     let new_position = PointI::new(
                         drag.position_origin
@@ -828,10 +847,10 @@ impl App {
                 );
             }
             WindowEventKind::MouseUp { .. } => {
-                self.pins[index].drag = None;
-                self.pins[index].resize = None;
+                self.pin_ui.pins[index].drag = None;
+                self.pin_ui.pins[index].resize = None;
                 if let Ok(cursor) = cursor_position() {
-                    let pin = &self.pins[index];
+                    let pin = &self.pin_ui.pins[index];
                     let rect = pin_image_rect(pin);
                     let handle = hit_test_pin_resize(rect, cursor, pin_resize_band(pin.dpi, rect));
                     set_cursor_shape(
@@ -842,14 +861,14 @@ impl App {
                 }
             }
             WindowEventKind::MouseLeave => {
-                let pin = &self.pins[index];
+                let pin = &self.pin_ui.pins[index];
                 if pin.drag.is_none() && pin.resize.is_none() {
                     set_cursor_shape(CursorShape::Default);
                 }
             }
             WindowEventKind::MouseDoubleClick { .. } => self.close_pin(pin_id),
             WindowEventKind::MouseRightUp { .. } => {
-                let pin = &self.pins[index];
+                let pin = &self.pin_ui.pins[index];
                 self.effects.push(Effect::PinMenu {
                     pin_id,
                     owner: pin.handle,
@@ -866,7 +885,7 @@ impl App {
                     Err(_) => return,
                 };
                 let (foreground, image_rect, current_opacity) = {
-                    let pin = &self.pins[index];
+                    let pin = &self.pin_ui.pins[index];
                     let image_rect = RectI::from_xywh(
                         pin.position.x,
                         pin.position.y,
@@ -896,10 +915,10 @@ impl App {
                         PIN_OPACITY_MIN,
                         PIN_OPACITY_MAX,
                     );
-                    if opacity != current_opacity {
-                        if let Err(error) = self.set_pin_opacity(pin_id, opacity) {
-                            self.pin_operation_failed(&format!("无法调整贴图透明度：{error}"));
-                        }
+                    if opacity != current_opacity
+                        && let Err(error) = self.set_pin_opacity(pin_id, opacity)
+                    {
+                        self.pin_operation_failed(&format!("无法调整贴图透明度：{error}"));
                     }
                 } else {
                     // Wheel: zoom anchored at the cursor, bounded so the pin
@@ -911,10 +930,10 @@ impl App {
                     };
                     let zoom =
                         stepped_pin_value(base, steps, PIN_ZOOM_STEP, PIN_ZOOM_MIN, PIN_ZOOM_MAX);
-                    if zoom != base {
-                        if let Err(error) = self.set_pin_zoom(pin_id, zoom, Some(cursor)) {
-                            self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
-                        }
+                    if zoom != base
+                        && let Err(error) = self.set_pin_zoom(pin_id, zoom, Some(cursor))
+                    {
+                        self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
                     }
                 }
             }
@@ -942,7 +961,7 @@ impl App {
                     VK_C => self.begin_pin_copy(pin_id),
                     VK_S => self.queue_pin_save_dialog(pin_id, window_handle),
                     VK_E => {
-                        if self.pins[index].text.is_none() {
+                        if self.pin_ui.pins[index].text.is_none() {
                             self.begin_pin_edit(pin_id);
                         }
                     }
@@ -972,7 +991,7 @@ impl App {
         zoom_percent: i32,
         anchor: Option<PointI>,
     ) -> Result<(), String> {
-        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+        let Some(index) = self.pin_ui.pins.iter().position(|pin| pin.id == pin_id) else {
             return Err("贴图已不存在".to_owned());
         };
         // A lost wake (failed post or a dead worker) must not strand the pin on
@@ -981,20 +1000,20 @@ impl App {
         let zoom = zoom_percent.clamp(PIN_ZOOM_MIN, PIN_ZOOM_MAX);
         // Compose on the pending target when one exists, otherwise on the
         // on-screen state; chained requests must not drift from each other.
-        let (base_zoom, base_position) = match self.pending_pin_zoom.get(&pin_id) {
+        let (base_zoom, base_position) = match self.pin_ui.pending_zoom.get(&pin_id) {
             Some(pending) => {
                 let target = pending.queued.unwrap_or(pending.target);
                 (target.zoom_percent, target.position)
             }
             None => {
-                let pin = &self.pins[index];
+                let pin = &self.pin_ui.pins[index];
                 (pin.zoom_percent, pin.position)
             }
         };
         if zoom == base_zoom {
             return Ok(());
         }
-        let source = Arc::clone(&self.pins[index].source);
+        let source = Arc::clone(&self.pin_ui.pins[index].source);
         let (width, height) = pin_display_dimensions(&source, zoom)?;
         let display_size = SizeU::new(width, height);
         // A cursor-anchored zoom must not be clamped back into the work area:
@@ -1014,11 +1033,11 @@ impl App {
         let target = PinZoomTarget {
             zoom_percent: zoom,
             display_size,
-            shadow_padding: self.pins[index].shadow_padding,
+            shadow_padding: self.pin_ui.pins[index].shadow_padding,
             position,
             base_position,
         };
-        if let Some(pending) = self.pending_pin_zoom.get_mut(&pin_id) {
+        if let Some(pending) = self.pin_ui.pending_zoom.get_mut(&pin_id) {
             pending.queued = Some(target);
             return Ok(());
         }
@@ -1031,7 +1050,7 @@ impl App {
         source: Arc<Bitmap>,
         target: PinZoomTarget,
     ) -> Result<(), String> {
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             return Err("主窗口不可用，无法缩放贴图。".to_owned());
         };
         let (sender, receiver) = mpsc::channel();
@@ -1055,15 +1074,15 @@ impl App {
                     pin::render_pin_frame(&scaled, padding).map_err(|error| error.to_string())?;
                 Ok(PinZoomFrame { frame, padding })
             })();
-            if sender.send(result).is_ok() {
-                if let Err(error) =
+            if sender.send(result).is_ok()
+                && let Err(error) =
                     main_handle.post_app_message(MSG_PIN_ZOOM_READY, message_token, 0)
-                {
-                    log::warn!("failed to wake UI after pin zoom rendering: {error}");
-                }
+            {
+                log::warn!("failed to wake UI after pin zoom rendering: {error}");
             }
-        });
-        self.pending_pin_zoom.insert(
+        })
+        .map_err(|error| format!("无法开始贴图缩放：{error}"))?;
+        self.pin_ui.pending_zoom.insert(
             pin_id,
             PendingPinZoom {
                 receiver,
@@ -1076,9 +1095,9 @@ impl App {
     }
 
     pub(in crate::app) fn on_pin_zoom_ready(&mut self) {
-        let pin_ids: Vec<u64> = self.pending_pin_zoom.keys().copied().collect();
+        let pin_ids: Vec<u64> = self.pin_ui.pending_zoom.keys().copied().collect();
         for pin_id in pin_ids {
-            let Some(pending) = self.pending_pin_zoom.get(&pin_id) else {
+            let Some(pending) = self.pin_ui.pending_zoom.get(&pin_id) else {
                 continue;
             };
             let result = match pending.receiver.try_recv() {
@@ -1087,13 +1106,13 @@ impl App {
                 Err(TryRecvError::Empty) => continue,
                 Err(TryRecvError::Disconnected) => Err("缩放工作线程提前结束，请重试。".to_owned()),
             };
-            let Some(pending) = self.pending_pin_zoom.remove(&pin_id) else {
+            let Some(pending) = self.pin_ui.pending_zoom.remove(&pin_id) else {
                 continue;
             };
             match result {
                 Ok(frame) => self.apply_pin_zoom(pin_id, pending.target, frame),
                 Err(error) => {
-                    if self.pins.iter().any(|pin| pin.id == pin_id) {
+                    if self.pin_ui.pins.iter().any(|pin| pin.id == pin_id) {
                         self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
                     }
                 }
@@ -1102,6 +1121,7 @@ impl App {
                 continue;
             };
             let Some(source) = self
+                .pin_ui
                 .pins
                 .iter()
                 .find(|pin| pin.id == pin_id)
@@ -1116,7 +1136,7 @@ impl App {
     }
 
     fn apply_pin_zoom(&mut self, pin_id: u64, target: PinZoomTarget, frame: PinZoomFrame) {
-        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+        let Some(index) = self.pin_ui.pins.iter().position(|pin| pin.id == pin_id) else {
             return;
         };
         // Carry over a drag that started while this frame was rendering so the
@@ -1124,21 +1144,21 @@ impl App {
         let position = pin_zoom_position_with_drift(
             target.position,
             target.base_position,
-            self.pins[index].position,
+            self.pin_ui.pins[index].position,
         );
         let frame_pos = PointI::new(
             position.x.saturating_sub(frame.padding),
             position.y.saturating_sub(frame.padding),
         );
-        let handle = self.pins[index].handle;
-        let opacity = self.pins[index].opacity_percent;
+        let handle = self.pin_ui.pins[index].handle;
+        let opacity = self.pin_ui.pins[index].opacity_percent;
         if let Err(error) =
             update_layered_window(handle, &frame.frame, frame_pos, pin_constant_alpha(opacity))
         {
             self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
             return;
         }
-        let pin = &mut self.pins[index];
+        let pin = &mut self.pin_ui.pins[index];
         pin.zoom_percent = target.zoom_percent;
         pin.display_size = target.display_size;
         pin.shadow_padding = frame.padding;
@@ -1149,17 +1169,18 @@ impl App {
     /// Zoom currently requested for a pin: the queued target wins over the
     /// target rendering, which wins over the on-screen state.
     pub(in crate::app) fn pin_target_zoom(&self, pin_id: u64) -> Option<i32> {
-        if let Some(pending) = self.pending_pin_zoom.get(&pin_id) {
+        if let Some(pending) = self.pin_ui.pending_zoom.get(&pin_id) {
             return Some(pending.queued.unwrap_or(pending.target).zoom_percent);
         }
-        self.pins
+        self.pin_ui
+            .pins
             .iter()
             .find(|pin| pin.id == pin_id)
             .map(|pin| pin.zoom_percent)
     }
 
     fn cancel_pending_pin_zoom(&mut self, pin_id: u64) {
-        if let Some(pending) = self.pending_pin_zoom.remove(&pin_id) {
+        if let Some(pending) = self.pin_ui.pending_zoom.remove(&pin_id) {
             pending.job.cancel();
         }
     }
@@ -1171,43 +1192,43 @@ impl App {
         pin_id: u64,
         opacity_percent: i32,
     ) -> Result<(), String> {
-        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+        let Some(index) = self.pin_ui.pins.iter().position(|pin| pin.id == pin_id) else {
             return Err("贴图已不存在".to_owned());
         };
         let opacity = opacity_percent.clamp(PIN_OPACITY_MIN, PIN_OPACITY_MAX);
-        if opacity == self.pins[index].opacity_percent {
+        if opacity == self.pin_ui.pins[index].opacity_percent {
             return Ok(());
         }
         let (position, padding) = {
-            let pin = &self.pins[index];
+            let pin = &self.pin_ui.pins[index];
             (pin.position, pin.shadow_padding)
         };
         let frame_pos = PointI::new(
             position.x.saturating_sub(padding),
             position.y.saturating_sub(padding),
         );
-        let handle = self.pins[index].handle;
+        let handle = self.pin_ui.pins[index].handle;
         update_layered_window(
             handle,
-            &self.pins[index].frame,
+            &self.pin_ui.pins[index].frame,
             frame_pos,
             pin_constant_alpha(opacity),
         )
         .map_err(|error| error.to_string())?;
-        let pin = &mut self.pins[index];
+        let pin = &mut self.pin_ui.pins[index];
         pin.opacity_percent = opacity;
         Ok(())
     }
 
     pub(in crate::app) fn refresh_pins_after_display_change(&mut self) {
-        let ids: Vec<u64> = self.pins.iter().map(|pin| pin.id).collect();
+        let ids: Vec<u64> = self.pin_ui.pins.iter().map(|pin| pin.id).collect();
         for id in ids {
             self.refresh_pin_geometry(id, None);
         }
     }
 
     pub(in crate::app) fn refresh_pin_geometry(&mut self, pin_id: u64, dpi_override: Option<u32>) {
-        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+        let Some(index) = self.pin_ui.pins.iter().position(|pin| pin.id == pin_id) else {
             return;
         };
         // A pending zoom frame was rendered for the old padding/DPI; drop it
@@ -1216,16 +1237,16 @@ impl App {
         let monitors = enumerate_monitors().unwrap_or_default();
         let dpi = dpi_override
             .map(|dpi| dpi.max(96))
-            .unwrap_or_else(|| self.pins[index].handle.dpi().max(96));
-        let current_padding = self.pins[index].shadow_padding;
+            .unwrap_or_else(|| self.pin_ui.pins[index].handle.dpi().max(96));
+        let current_padding = self.pin_ui.pins[index].shadow_padding;
         let new_padding = pin_shadow_padding(dpi);
-        let position = self.pins[index].position;
-        let display_size = self.pins[index].display_size;
+        let position = self.pin_ui.pins[index].position;
+        let display_size = self.pin_ui.pins[index].display_size;
         let new_position = nearest_pin_work_area(position, display_size, &monitors)
             .map(|work_area| clamp_pin_position(position, display_size, work_area))
             .unwrap_or(position);
         if new_padding == current_padding {
-            let pin = &mut self.pins[index];
+            let pin = &mut self.pin_ui.pins[index];
             pin.dpi = dpi;
             pin.position = new_position;
             pin.drag = None;
@@ -1237,8 +1258,8 @@ impl App {
             ));
             return;
         }
-        let source = Arc::clone(&self.pins[index].source);
-        let zoom = self.pins[index].zoom_percent;
+        let source = Arc::clone(&self.pin_ui.pins[index].source);
+        let zoom = self.pin_ui.pins[index].zoom_percent;
         let (width, height) = match pin_display_dimensions(&source, zoom) {
             Ok(dimensions) => dimensions,
             Err(error) => {
@@ -1268,12 +1289,12 @@ impl App {
             new_position.x.saturating_sub(padding),
             new_position.y.saturating_sub(padding),
         );
-        let handle = self.pins[index].handle;
+        let handle = self.pin_ui.pins[index].handle;
         if let Err(error) = update_layered_window(
             handle,
             &frame,
             frame_pos,
-            pin_constant_alpha(self.pins[index].opacity_percent),
+            pin_constant_alpha(self.pin_ui.pins[index].opacity_percent),
         ) {
             log::warn!("pin geometry refresh failed to update layered window: {error}");
             let _ = handle.move_to(pin_frame_bounds(
@@ -1283,7 +1304,7 @@ impl App {
             ));
             return;
         }
-        let pin = &mut self.pins[index];
+        let pin = &mut self.pin_ui.pins[index];
         pin.dpi = dpi;
         pin.position = new_position;
         pin.display_size = SizeU::new(width, height);
@@ -1300,24 +1321,25 @@ impl App {
         if self.exiting
             || self.phase != Phase::Idle
             || self
+                .shell
                 .settings
                 .as_ref()
                 .is_some_and(|settings| settings.recording)
         {
             return;
         }
-        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+        let Some(index) = self.pin_ui.pins.iter().position(|pin| pin.id == pin_id) else {
             return;
         };
-        if self.pins[index].text.is_some() {
+        if self.pin_ui.pins[index].text.is_some() {
             return;
         }
         // The edit session is based on the current on-screen zoom; a frame
         // still rendering would silently replace the edited result.
         self.cancel_pending_pin_zoom(pin_id);
         self.hide_history_panel();
-        let source = Arc::clone(&self.pins[index].source);
-        let pin_position = self.pins[index].position;
+        let source = Arc::clone(&self.pin_ui.pins[index].source);
+        let pin_position = self.pin_ui.pins[index].position;
         let monitors = enumerate_monitors().unwrap_or_default();
         let Some(monitor) = pin_monitor_at(pin_position, &monitors) else {
             self.pin_operation_failed("无法编辑贴图：没有可用显示器。");
@@ -1391,7 +1413,7 @@ impl App {
         };
         let handle = window.handle();
         let selection = RectI::from_origin_size(PointI::new(0, 0), SizeU::new(width, height));
-        let restore_main = self.main_visible;
+        let restore_main = self.shell.main_visible;
         if restore_main {
             self.hide_main();
         }
@@ -1442,7 +1464,7 @@ impl App {
         self.annotation_tool = None;
         self.restore_main = restore_main;
         self.force_session_ime();
-        self.pins[index].handle.hide();
+        self.pin_ui.pins[index].handle.hide();
         if let Err(error) = self.render_overlay(0) {
             self.report_failure(format!("无法绘制贴图编辑画布：{error}"));
             return;
@@ -1489,7 +1511,7 @@ impl App {
         if let Some(pin_id) = self.editing_pin_id {
             match self.commit_pin_edit_image(pin_id, image) {
                 Ok(()) => {
-                    let hotkey = self.capture_hotkey.to_string();
+                    let hotkey = self.hotkeys.capture.to_string();
                     let message = format!("已更新贴图。按 {hotkey} 可再次截图。");
                     if copy_to_clipboard {
                         self.begin_pin_copy(pin_id);
@@ -1506,7 +1528,7 @@ impl App {
         }
         match self.create_pin(Arc::new(image), PIN_DEFAULT_ZOOM, position, None, None) {
             Ok(outcome) => {
-                let hotkey = self.capture_hotkey.to_string();
+                let hotkey = self.hotkeys.capture.to_string();
                 let message = match outcome {
                     PinCreateOutcome::Created(_) => {
                         format!("已创建贴图。按 {hotkey} 可再次截图。")
@@ -1532,27 +1554,33 @@ impl App {
         if self.exiting {
             return;
         }
-        if let Some(pending) = self.pending_pin_copy.as_ref() {
+        if let Some(pending) = self.pin_ui.pending_copy.as_ref() {
             if pending.pin_id == pin_id {
                 return;
             }
             // The user asked to copy a different pin; abandon the stale encode
             // so it cannot publish or keep blocking this request.
-            if let Some(job) = self.pending_pin_copy_job.take() {
+            if let Some(job) = self.pin_ui.pending_copy_job.take() {
                 job.cancel();
             }
-            self.pending_pin_copy = None;
+            self.pin_ui.pending_copy = None;
         }
-        let Some((source, text, rich)) = self.pins.iter().find(|pin| pin.id == pin_id).map(|pin| {
-            (
-                Arc::clone(&pin.source),
-                pin.text.clone(),
-                pin.rich_text.clone(),
-            )
-        }) else {
+        let Some((source, text, rich)) =
+            self.pin_ui
+                .pins
+                .iter()
+                .find(|pin| pin.id == pin_id)
+                .map(|pin| {
+                    (
+                        Arc::clone(&pin.source),
+                        pin.text.clone(),
+                        pin.rich_text.clone(),
+                    )
+                })
+        else {
             return;
         };
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             self.pin_operation_failed("主窗口不可用，无法复制贴图。");
             return;
         };
@@ -1575,14 +1603,14 @@ impl App {
             return;
         }
         let (sender, receiver) = mpsc::channel();
-        self.pending_pin_copy = Some(PinCopyState {
+        self.pin_ui.pending_copy = Some(PinCopyState {
             pin_id,
             receiver,
             sequence,
             pending_clipboard_pin: false,
         });
         let message_token = self.message_token;
-        let job = jobs::spawn_cpu(move |cancel| {
+        let job = match jobs::spawn_cpu(move |cancel| {
             let result = (|| -> Result<CopyPayload, String> {
                 let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
                 let dib =
@@ -1597,43 +1625,52 @@ impl App {
                     fingerprint: bitmap_fingerprint(source.as_ref()),
                 })
             })();
-            if sender.send(result).is_ok() {
-                if let Err(error) =
+            if sender.send(result).is_ok()
+                && let Err(error) =
                     main_handle.post_app_message(MSG_PIN_COPY_READY, message_token, 0)
-                {
-                    log::warn!("failed to wake UI after pin copy encoding: {error}");
-                }
+            {
+                log::warn!("failed to wake UI after pin copy encoding: {error}");
             }
-        });
-        self.pending_pin_copy_job = Some(job);
+        }) {
+            Ok(job) => job,
+            Err(error) => {
+                self.pin_ui.pending_copy = None;
+                self.pin_ui.pending_copy_job = None;
+                self.pin_operation_failed(&format!(
+                    "复制贴图失败：无法启动图像编码工作线程：{error}"
+                ));
+                return;
+            }
+        };
+        self.pin_ui.pending_copy_job = Some(job);
     }
 
     pub(in crate::app) fn on_pin_copy_ready(&mut self) {
-        let Some(state) = self.pending_pin_copy.take() else {
+        let Some(state) = self.pin_ui.pending_copy.take() else {
             return;
         };
         let pending_clipboard_pin = state.pending_clipboard_pin;
         let payload = match state.receiver.try_recv() {
             Ok(Ok(payload)) => {
-                self.pending_pin_copy_job = None;
+                self.pin_ui.pending_copy_job = None;
                 payload
             }
             Ok(Err(error)) => {
-                self.pending_pin_copy_job = None;
+                self.pin_ui.pending_copy_job = None;
                 self.pin_operation_failed(&format!("复制贴图失败：{error}"));
                 return;
             }
             Err(TryRecvError::Empty) => {
-                self.pending_pin_copy = Some(state);
+                self.pin_ui.pending_copy = Some(state);
                 return;
             }
             Err(TryRecvError::Disconnected) => {
-                self.pending_pin_copy_job = None;
+                self.pin_ui.pending_copy_job = None;
                 self.pin_operation_failed("复制贴图失败：工作线程提前结束，请重试。");
                 return;
             }
         };
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             self.pin_operation_failed("主窗口不可用，无法复制贴图。");
             return;
         };
@@ -1653,7 +1690,12 @@ impl App {
             png: Arc::new(payload.png),
             fingerprint: payload.fingerprint,
         });
-        if let Some(pin) = self.pins.iter_mut().find(|pin| pin.id == state.pin_id) {
+        if let Some(pin) = self
+            .pin_ui
+            .pins
+            .iter_mut()
+            .find(|pin| pin.id == state.pin_id)
+        {
             pin.fingerprint = Some(payload.fingerprint);
         }
         self.set_status("已复制贴图到剪贴板。");
@@ -1664,14 +1706,14 @@ impl App {
     }
 
     pub(in crate::app) fn queue_pin_save_dialog(&mut self, pin_id: u64, owner: WindowHandle) {
-        if self.exiting || !self.pins.iter().any(|pin| pin.id == pin_id) {
+        if self.exiting || !self.pin_ui.pins.iter().any(|pin| pin.id == pin_id) {
             return;
         }
         self.effects.push(Effect::PinSaveDialog { pin_id, owner });
     }
 
     pub(in crate::app) fn start_pin_save(&mut self, pin_id: u64, path: PathBuf) {
-        if self.exiting || self.pending_pin_save.is_some() {
+        if self.exiting || self.pin_ui.pending_save.is_some() {
             return;
         }
         let destination = match normalize_png_destination(path) {
@@ -1682,6 +1724,7 @@ impl App {
             }
         };
         let Some(source) = self
+            .pin_ui
             .pins
             .iter()
             .find(|pin| pin.id == pin_id)
@@ -1689,7 +1732,7 @@ impl App {
         else {
             return;
         };
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             self.pin_operation_failed("保存贴图失败：主窗口不可用。");
             return;
         };
@@ -1697,7 +1740,7 @@ impl App {
         let pending_root = self.context.paths.data_dir.clone();
         let (sender, receiver) = mpsc::channel();
         let message_token = self.message_token;
-        let job = jobs::spawn_cpu(move |cancel| {
+        let job = match jobs::spawn_cpu(move |cancel| {
             let result = save_image_to_temp_with_cancel(
                 source.as_ref(),
                 &worker_destination,
@@ -1715,8 +1758,14 @@ impl App {
                 let _ = fs::remove_file(&temporary);
                 clear_pending_save_marker(&pending_root, &temporary);
             }
-        });
-        self.pending_pin_save = Some(PendingPinSave {
+        }) {
+            Ok(job) => job,
+            Err(error) => {
+                self.pin_operation_failed(&format!("保存贴图失败：无法启动保存工作线程：{error}"));
+                return;
+            }
+        };
+        self.pin_ui.pending_save = Some(PendingPinSave {
             receiver,
             job,
             destination,
@@ -1724,13 +1773,13 @@ impl App {
     }
 
     pub(in crate::app) fn on_pin_save_ready(&mut self) {
-        let Some(saving) = self.pending_pin_save.take() else {
+        let Some(saving) = self.pin_ui.pending_save.take() else {
             return;
         };
         let result = match saving.receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => {
-                self.pending_pin_save = Some(saving);
+                self.pin_ui.pending_save = Some(saving);
                 return;
             }
             Err(TryRecvError::Disconnected) => Err(SaveFailure::new(
@@ -1738,7 +1787,7 @@ impl App {
                 "pin save worker disconnected before sending a result",
             )),
         };
-        self.pending_pin_save = None;
+        self.pin_ui.pending_save = None;
         let PendingPinSave {
             receiver: _,
             job: _,
@@ -1779,7 +1828,7 @@ impl App {
         pin_id: u64,
         image: Bitmap,
     ) -> Result<(), String> {
-        let Some(index) = self.pins.iter().position(|pin| pin.id == pin_id) else {
+        let Some(index) = self.pin_ui.pins.iter().position(|pin| pin.id == pin_id) else {
             return Err("原贴图已不存在".to_owned());
         };
         // The committed image replaces the source and resets the zoom, so a
@@ -1803,11 +1852,11 @@ impl App {
             position.x.saturating_sub(padding),
             position.y.saturating_sub(padding),
         );
-        let handle = self.pins[index].handle;
-        let opacity = self.pins[index].opacity_percent;
+        let handle = self.pin_ui.pins[index].handle;
+        let opacity = self.pin_ui.pins[index].opacity_percent;
         update_layered_window(handle, &frame, frame_pos, pin_constant_alpha(opacity))
             .map_err(|error| error.to_string())?;
-        let pin = &mut self.pins[index];
+        let pin = &mut self.pin_ui.pins[index];
         pin.source = source;
         pin.text = None;
         pin.rich_text = None;
@@ -1827,7 +1876,7 @@ impl App {
     }
 
     pub(in crate::app) fn discard_pending_pin_save(&mut self) {
-        if let Some(saving) = self.pending_pin_save.take() {
+        if let Some(saving) = self.pin_ui.pending_save.take() {
             saving.job.cancel();
             if let Ok(Ok(temporary)) = saving.receiver.try_recv() {
                 let _ = fs::remove_file(&temporary);

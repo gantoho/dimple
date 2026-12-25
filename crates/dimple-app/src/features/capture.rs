@@ -251,23 +251,24 @@ impl App {
         if self.phase != Phase::Idle
             || self.exiting
             || self
+                .shell
                 .settings
                 .as_ref()
                 .is_some_and(|settings| settings.recording)
         {
             return;
         }
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             return;
         };
         if !main_handle.is_valid() {
             return;
         }
-        let history_was_visible = self.history_visible || self.pending_history_backdrop.is_some();
+        let history_was_visible = self.history.visible || self.history.pending_backdrop.is_some();
         self.hide_history_panel();
 
         let hide_ui = self.context.config.hide_ui_on_capture;
-        let restore_main = self.main_visible && hide_ui;
+        let restore_main = self.shell.main_visible && hide_ui;
         if restore_main {
             self.hide_main();
         }
@@ -280,7 +281,7 @@ impl App {
         log::info!("capture requested (restore main window: {restore_main})");
 
         let message_token = self.message_token;
-        let job = jobs::spawn_capture(move || {
+        let job = match jobs::spawn_capture(move || {
             if wait_for_composition {
                 // Wait until hidden Dimple windows have actually been composed
                 // out of the desktop before BitBlt reads it (ADR-0003/ADR-0033).
@@ -306,14 +307,19 @@ impl App {
                     windows,
                 })
             })();
-            if sender.send(result).is_ok() {
-                if let Err(error) =
+            if sender.send(result).is_ok()
+                && let Err(error) =
                     main_handle.post_app_message(MSG_CAPTURE_READY, message_token, 0)
-                {
-                    log::warn!("failed to wake UI after capture: {error}");
-                }
+            {
+                log::warn!("failed to wake UI after capture: {error}");
             }
-        });
+        }) {
+            Ok(job) => job,
+            Err(error) => {
+                self.report_failure(format!("无法启动抓屏工作线程：{error}"));
+                return;
+            }
+        };
         self.pending_capture_job = Some(job);
     }
 
@@ -888,7 +894,7 @@ impl App {
         if self.phase != Phase::Selecting || self.pending_refinement.is_some() {
             return;
         }
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             return;
         };
         let Some(capture) = self.capture.as_ref() else {
@@ -905,7 +911,7 @@ impl App {
         }
         let (sender, receiver) = mpsc::channel();
         let message_token = self.message_token;
-        let job = jobs::spawn_uia(move |token| {
+        let job = match jobs::spawn_uia(move |token| {
             let result = window_subregions(hwnd, bounds, || token.is_cancelled())
                 .map_err(|error| error.to_string());
             if sender.send(result).is_ok()
@@ -914,7 +920,18 @@ impl App {
             {
                 log::warn!("failed to wake UI after window refinement: {error}");
             }
-        });
+        }) {
+            Ok(job) => job,
+            Err(error) => {
+                log::warn!("failed to start UIA refinement worker: {error}");
+                if let Some(capture) = self.capture.as_mut() {
+                    capture
+                        .refinements
+                        .insert(hwnd, WindowRefinement::Unavailable);
+                }
+                return;
+            }
+        };
         self.pending_refinement = Some(PendingRefinement {
             capture_id,
             window: hwnd,
@@ -1185,10 +1202,8 @@ impl App {
                 false
             }
         };
-        if changed {
-            if let Some(index) = capture.cursor_monitor {
-                self.invalidate_capture_monitor(index);
-            }
+        if changed && let Some(index) = capture.cursor_monitor {
+            self.invalidate_capture_monitor(index);
         }
     }
 
@@ -1280,7 +1295,7 @@ impl App {
     }
 
     pub(in crate::app) fn copy_loupe_color(&mut self) {
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             return;
         };
         let Some(rgb) = self.loupe_target_rgb() else {
@@ -1619,10 +1634,10 @@ impl App {
         old_preview_monitor: Option<usize>,
         current: usize,
     ) {
-        if let Some(old) = old_preview_monitor {
-            if old != current {
-                self.invalidate_capture_monitor(old);
-            }
+        if let Some(old) = old_preview_monitor
+            && old != current
+        {
+            self.invalidate_capture_monitor(old);
         }
         self.invalidate_capture_monitor(current);
     }
@@ -1654,7 +1669,7 @@ impl App {
             return;
         }
         self.clear_style_panel();
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             return;
         };
         let cropped = match self.final_image() {
@@ -1677,7 +1692,7 @@ impl App {
         self.invalidate_overlays();
 
         let message_token = self.message_token;
-        let job = jobs::spawn_cpu(move |cancel| {
+        let job = match jobs::spawn_cpu(move |cancel| {
             let result = (|| -> Result<CopyPayload, String> {
                 // WIC and COM are initialized on this worker thread; the UI
                 // thread only opens the clipboard once both formats are ready.
@@ -1693,12 +1708,21 @@ impl App {
                     fingerprint: bitmap_fingerprint(&cropped),
                 })
             })();
-            if sender.send(result).is_ok() {
-                if let Err(error) = main_handle.post_app_message(MSG_COPY_READY, message_token, 0) {
-                    log::warn!("failed to wake UI after clipboard encoding: {error}");
-                }
+            if sender.send(result).is_ok()
+                && let Err(error) = main_handle.post_app_message(MSG_COPY_READY, message_token, 0)
+            {
+                log::warn!("failed to wake UI after clipboard encoding: {error}");
             }
-        });
+        }) {
+            Ok(job) => job,
+            Err(error) => {
+                self.copy_failed(
+                    &format!("无法启动图像编码工作线程：{error}"),
+                    "复制失败，按 Enter 重试，Esc 取消。",
+                );
+                return;
+            }
+        };
         self.pending_copy_job = Some(job);
     }
 
@@ -1731,7 +1755,7 @@ impl App {
             }
         };
 
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             self.copy_failed("主窗口不可用", "复制失败，按 Enter 重试，Esc 取消。");
             return;
         };
@@ -1765,7 +1789,7 @@ impl App {
             .as_ref()
             .and_then(|capture| capture.selection)
             .map(|selection| (selection.width(), selection.height()));
-        let hotkey = self.capture_hotkey.to_string();
+        let hotkey = self.hotkeys.capture.to_string();
         let status = match dimensions {
             Some((width, height)) => {
                 format!("已复制{width}×{height} 到剪贴板。按 {hotkey} 可再次截图。")
@@ -1809,7 +1833,7 @@ impl App {
                 return;
             }
         };
-        let Some(main_handle) = self.main_handle else {
+        let Some(main_handle) = self.shell.main_handle else {
             return;
         };
         let cropped = match self.final_image() {
@@ -1834,7 +1858,7 @@ impl App {
 
         let message_token = self.message_token;
         let pending_root = self.context.paths.data_dir.clone();
-        let job = jobs::spawn_cpu(move |cancel| {
+        let job = match jobs::spawn_cpu(move |cancel| {
             let result = save_image_to_temp_with_cancel(
                 &cropped,
                 &worker_destination,
@@ -1851,7 +1875,16 @@ impl App {
                 let _ = fs::remove_file(&temporary);
                 clear_pending_save_marker(&pending_root, &temporary);
             }
-        });
+        }) {
+            Ok(job) => job,
+            Err(error) => {
+                self.save_failed(SaveFailure::new(
+                    "无法启动保存工作线程".to_owned(),
+                    format!("failed to spawn save worker: {error}"),
+                ));
+                return;
+            }
+        };
         self.pending_save = Some(SavingState {
             receiver,
             job,
@@ -1923,7 +1956,7 @@ impl App {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| destination.display().to_string());
-                let hotkey = self.capture_hotkey.to_string();
+                let hotkey = self.hotkeys.capture.to_string();
                 let status = format!("已保存{file_name}。按 {hotkey} 可再次截图。");
                 self.finish_capture_success(&status);
             }
@@ -2030,14 +2063,14 @@ impl App {
         if self.ime_modes.is_some() {
             return;
         }
-        if let Some(handle) = self.main_handle {
+        if let Some(handle) = self.shell.main_handle {
             self.ime_modes = ime::force_english(handle);
         }
     }
 
     /// Restores the input-method state saved when the session started.
     pub(in crate::app) fn restore_session_ime(&mut self) {
-        if let (Some(state), Some(handle)) = (self.ime_modes.take(), self.main_handle) {
+        if let (Some(state), Some(handle)) = (self.ime_modes.take(), self.shell.main_handle) {
             ime::restore(handle, state);
         }
     }
@@ -2083,7 +2116,7 @@ impl App {
                 }
             }
         }
-        if let Some(saving) = self.pending_pin_save.take() {
+        if let Some(saving) = self.pin_ui.pending_save.take() {
             saving.job.cancel();
             match saving.receiver.recv_timeout(EXIT_SAVE_GRACE) {
                 Ok(Ok(temporary)) => {
@@ -2117,19 +2150,19 @@ impl App {
 
     pub(in crate::app) fn cancel_all_background_jobs(&mut self) {
         self.cancel_capture_jobs();
-        if let Some(job) = self.pending_update_job.take() {
+        if let Some(job) = self.update.pending_job.take() {
             job.cancel();
         }
-        self.pending_update = None;
-        if let Some(job) = self.pending_pin_clipboard_job.take() {
+        self.update.pending = None;
+        if let Some(job) = self.pin_ui.pending_request_job.take() {
             job.cancel();
         }
-        self.pending_pin_clipboard = None;
-        if let Some(job) = self.pending_pin_copy_job.take() {
+        self.pin_ui.pending_request = None;
+        if let Some(job) = self.pin_ui.pending_copy_job.take() {
             job.cancel();
         }
-        self.pending_pin_copy = None;
-        for (_, pending) in self.pending_pin_zoom.drain() {
+        self.pin_ui.pending_copy = None;
+        for (_, pending) in self.pin_ui.pending_zoom.drain() {
             pending.job.cancel();
         }
         self.discard_pending_pin_save();
@@ -2188,7 +2221,7 @@ impl App {
         clear_text_raster_cache();
         self.phase = Phase::Idle;
         self.restore_main = false;
-        if restore_main || self.active_tab == MainTab::Home {
+        if restore_main || self.shell.active_tab == MainTab::Home {
             self.show_main();
         }
         self.queue_alert("Dimple 截图", &message);

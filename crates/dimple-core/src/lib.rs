@@ -1,5 +1,7 @@
 //! Platform-independent models and image primitives for Dimple.
 
+#![forbid(unsafe_code)]
+
 pub mod annotation;
 pub mod document;
 pub mod error;

@@ -91,7 +91,7 @@ pub fn capture_rect(rect: RectI) -> Result<Bitmap, WinError> {
 
     // GDI leaves the fourth byte undefined for 32bpp BI_RGB captures. Dimple
     // treats screenshots as opaque and premultiplied, so make alpha explicit.
-    for pixel in image.data_mut().chunks_exact_mut(4) {
+    for pixel in image.data_mut().as_chunks_mut::<4>().0 {
         pixel[3] = 0xFF;
     }
 
@@ -117,7 +117,14 @@ mod tests {
             assert_eq!(image.width() as i32, monitor.bounds.width());
             assert_eq!(image.height() as i32, monitor.bounds.height());
             assert_eq!(image.stride(), monitor.bounds.width() as usize * 4);
-            assert!(image.data().chunks_exact(4).all(|pixel| pixel[3] == 0xFF));
+            assert!(
+                image
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[3] == 0xFF)
+            );
         }
     }
 }

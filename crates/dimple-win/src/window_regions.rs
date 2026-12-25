@@ -110,10 +110,10 @@ fn window_region(hwnd: HWND) -> Option<WindowRegion> {
 }
 
 fn window_kind(hwnd: HWND) -> WindowRegionKind {
-    if let Some(class) = window_class(hwnd) {
-        if let Some(kind) = class_kind(&class) {
-            return kind;
-        }
+    if let Some(class) = window_class(hwnd)
+        && let Some(kind) = class_kind(&class)
+    {
+        return kind;
     }
 
     // SAFETY: hwnd is a live top-level window and this query is read-only.

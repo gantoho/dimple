@@ -1,5 +1,7 @@
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::fs;
+use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1841,7 +1843,7 @@ fn stale_pending_save_files_are_cleaned_without_touching_unrelated_files() {
     let unrelated = data_dir.join("unrelated.tmp");
     fs::write(&unrelated, b"not ours").expect("write unrelated file");
     let fake_marker = pending_save_marker_dir(&data_dir).join("0000000000000001.marker");
-    fs::write(&fake_marker, unrelated.to_string_lossy().as_bytes()).expect("write fake marker");
+    fs::write(&fake_marker, encode_path_bytes(&unrelated)).expect("write fake marker");
 
     let cleaned = cleanup_stale_pending_saves(&data_dir);
     assert_eq!(cleaned, 1);
@@ -1854,6 +1856,51 @@ fn stale_pending_save_files_are_cleaned_without_touching_unrelated_files() {
     );
     assert!(!pending_save_marker_path(&data_dir, &temp).exists());
     assert_eq!(cleanup_stale_pending_saves(&data_dir), 0);
+    fs::remove_dir_all(data_dir).expect("remove stale test dir");
+}
+
+#[test]
+fn pending_save_markers_round_trip_non_unicode_windows_paths() {
+    let mut units: Vec<u16> = "C:\\shots\\截图".encode_utf16().collect();
+    units.push(0xD800);
+    units.extend(".png.4242.7.tmp".encode_utf16());
+    let path = PathBuf::from(OsString::from_wide(&units));
+
+    let encoded = encode_path_bytes(&path);
+    assert_eq!(decode_path_bytes(&encoded), Some(path.clone()));
+    assert!(is_managed_temp_path(&path));
+    assert_eq!(decode_path_bytes(&encoded[..encoded.len() - 1]), None);
+}
+
+#[test]
+fn stale_pending_save_cleanup_removes_non_unicode_temp_files() {
+    let data_dir = test_dir("stale-pending-save-non-unicode");
+    let mut units: Vec<u16> = "shot".encode_utf16().collect();
+    units.push(0xD800);
+    units.extend("é.png.4242.9.tmp".encode_utf16());
+    let temp = data_dir.join(OsString::from_wide(&units));
+    fs::write(&temp, b"partial png").expect("write non-unicode stale temp");
+    register_pending_save(&data_dir, &temp).expect("register marker");
+
+    assert_eq!(cleanup_stale_pending_saves(&data_dir), 1);
+    assert!(!temp.exists(), "non-Unicode temp file should be removed");
+    fs::remove_dir_all(data_dir).expect("remove stale test dir");
+}
+
+#[test]
+fn stale_pending_save_cleanup_still_accepts_legacy_utf8_markers() {
+    let data_dir = test_dir("stale-pending-save-legacy");
+    let temp = data_dir.join("legacy.png.4242.9.tmp");
+    fs::write(&temp, b"partial png").expect("write legacy stale temp");
+    let legacy_content = temp.to_string_lossy().as_bytes().to_vec();
+    let marker_dir = pending_save_marker_dir(&data_dir);
+    fs::create_dir_all(&marker_dir).expect("create marker directory");
+    let marker = marker_dir.join(format!("{:016x}.marker", fnv1a64(&legacy_content)));
+    fs::write(&marker, &legacy_content).expect("write legacy marker");
+
+    assert_eq!(cleanup_stale_pending_saves(&data_dir), 1);
+    assert!(!temp.exists(), "legacy temp file should still be removed");
+    assert!(!marker.exists(), "legacy marker should be consumed");
     fs::remove_dir_all(data_dir).expect("remove stale test dir");
 }
 
@@ -2184,7 +2231,13 @@ fn annotation_adjust_clamps_moves_resizes_shapes_and_mosaics() {
     );
 
     let mut source = Bitmap::new(4, 4).expect("mosaic source");
-    for (index, pixel) in source.data_mut().chunks_exact_mut(4).enumerate() {
+    for (index, pixel) in source
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let x = index % 4;
         if x < 2 {
             pixel.copy_from_slice(&[0, 0, 200, 255]);
@@ -3127,10 +3180,10 @@ fn record_copy_history_switch_and_annotation_defaults_follow_config() {
     );
     assert_eq!(app.annotation_width_dip, 7);
     app.record_copy_history(CopyHistoryEntry::text("hello".to_owned(), None));
-    assert_eq!(app.copy_history.len(), 0);
+    assert_eq!(app.history.store.len(), 0);
     app.context.config.record_copy_history = true;
     app.record_copy_history(CopyHistoryEntry::text("hello".to_owned(), None));
-    assert_eq!(app.copy_history.len(), 1);
+    assert_eq!(app.history.store.len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -3210,12 +3263,16 @@ fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
         state.this = Rc::downgrade(&app);
     }
     app.borrow_mut().create_ui(false).expect("create ui");
-    let handle = app.borrow().main_handle.expect("main handle");
+    let handle = app.borrow().shell.main_handle.expect("main handle");
     let size = handle.client_size().expect("client size");
     let dpi = handle.dpi();
-    let _old_capture = app.borrow().capture_hotkey;
+    let _old_capture = app.borrow().hotkeys.capture;
     let new_capture = HotkeyBinding::parse("Ctrl+Alt+Shift+F8").expect("new capture hotkey");
-    let old_history = app.borrow().history_hotkey.expect("initial history hotkey");
+    let old_history = app
+        .borrow()
+        .hotkeys
+        .history
+        .expect("initial history hotkey");
 
     let click = |rect: RectI| {
         let x = rect.left + rect.width() / 2;
@@ -3253,18 +3310,24 @@ fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
     };
 
     click(tab_bar_layout(size.width, dpi).hotkey);
-    assert_eq!(app.borrow().active_tab, MainTab::Hotkey);
+    assert_eq!(app.borrow().shell.active_tab, MainTab::Hotkey);
     let layout = hotkey_layout(size.width, size.height, dpi);
     click(layout.hotkey);
-    assert!(app.borrow().settings.as_ref().is_some_and(|s| s.recording));
+    assert!(
+        app.borrow()
+            .shell
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.recording)
+    );
     press_hotkey(new_capture);
     {
         let state = app.borrow();
-        let settings = state.settings.as_ref().expect("settings");
+        let settings = state.shell.settings.as_ref().expect("settings");
         assert!(!settings.recording);
-        assert!(state.hotkey_conflicts.iter().all(Option::is_none));
-        assert_eq!(state.capture_hotkey, new_capture);
-        assert!(state.capture_hotkey_id.is_some());
+        assert!(state.hotkeys.conflicts.iter().all(Option::is_none));
+        assert_eq!(state.hotkeys.capture, new_capture);
+        assert!(state.hotkeys.capture_id.is_some());
     }
     let loaded = crate::AppConfig::load(&dir.join("settings.json")).expect("load saved config");
     assert_eq!(loaded.config.hotkeys.capture, "Ctrl+Alt+Shift+F8");
@@ -3277,16 +3340,16 @@ fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
     {
         let mut state = app.borrow_mut();
         assert!(state.take_effects().is_empty());
-        let settings = state.settings.as_ref().expect("settings");
+        let settings = state.shell.settings.as_ref().expect("settings");
         assert!(!settings.recording);
         assert!(state.hotkey_conflict(HotkeyField::History).is_some());
-        assert_eq!(state.history_hotkey, Some(old_history));
-        assert_eq!(state.capture_hotkey, new_capture);
+        assert_eq!(state.hotkeys.history, Some(old_history));
+        assert_eq!(state.hotkeys.capture, new_capture);
     }
     click(tab_bar_layout(size.width, dpi).home);
     {
         let mut state = app.borrow_mut();
-        assert_eq!(state.active_tab, MainTab::Home);
+        assert_eq!(state.shell.active_tab, MainTab::Home);
         assert!(state.hotkey_conflict(HotkeyField::History).is_some());
         let effects = state.take_effects();
         assert!(
@@ -3295,7 +3358,7 @@ fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
             )
         );
         // The marker stays and the same reminder is not repeated on every leave.
-        state.hotkey_conflicts.iter().for_each(|conflict| {
+        state.hotkeys.conflicts.iter().for_each(|conflict| {
             if let Some(conflict) = conflict {
                 assert!(conflict.reminded);
             }
@@ -3364,7 +3427,7 @@ fn hotkey_conflict_clears_and_rebinds_after_activation_when_chord_is_released() 
         state.this = Rc::downgrade(&app);
     }
     app.borrow_mut().create_ui(false).expect("create ui");
-    let handle = app.borrow().main_handle.expect("main handle");
+    let handle = app.borrow().shell.main_handle.expect("main handle");
     {
         let mut state = app.borrow_mut();
         let conflict = state
@@ -3372,7 +3435,7 @@ fn hotkey_conflict_clears_and_rebinds_after_activation_when_chord_is_released() 
             .expect("startup should record the capture conflict");
         assert_eq!(conflict.attempted, capture);
         assert!(conflict.reminded);
-        assert!(state.capture_hotkey_id.is_none());
+        assert!(state.hotkeys.capture_id.is_none());
         assert!(
             state
                 .hotkey_ids()
@@ -3396,7 +3459,7 @@ fn hotkey_conflict_clears_and_rebinds_after_activation_when_chord_is_released() 
             "conflict marker should clear after the chord is released"
         );
         assert!(
-            state.capture_hotkey_id.is_some(),
+            state.hotkeys.capture_id.is_some(),
             "released chord should be registered again"
         );
         let _ = state.take_effects();
@@ -3464,12 +3527,33 @@ fn release_info(version: &str) -> ReleaseInfo {
 }
 
 #[test]
+fn grouped_app_state_starts_with_the_documented_defaults() {
+    let (app, dir) = app_for_update_test("substate-defaults");
+
+    assert_eq!(app.shell.active_tab, MainTab::Home);
+    assert!(!app.shell.main_visible);
+    assert!(app.shell.settings.is_none());
+    assert_eq!(app.hotkeys.capture, HotkeyBinding::default());
+    assert!(app.hotkeys.conflicts.iter().all(Option::is_none));
+    assert!(!app.update.busy);
+    assert!(app.update.available.is_none());
+    assert!(app.update.prepared.is_none());
+    assert!(app.pin_ui.pins.is_empty());
+    assert_eq!(app.pin_ui.next_id, 1);
+    assert!(app.history.store.is_empty());
+    assert_eq!(app.history.preview_zoom, 1.0);
+    assert!(!app.history.visible);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn update_download_while_editing_defers_install_and_keeps_prepared() {
     let (mut app, dir) = app_for_update_test("update-deferred");
     app.phase = Phase::Editing;
-    app.update_available = Some(release_info("0.2.0"));
-    app.update_busy = true;
-    app.settings = Some(app.build_settings_ui());
+    app.update.available = Some(release_info("0.2.0"));
+    app.update.busy = true;
+    app.shell.settings = Some(app.build_settings_ui());
     let (sender, receiver) = std::sync::mpsc::channel();
     sender
         .send(UpdateOutcome::Download(Ok((
@@ -3477,20 +3561,25 @@ fn update_download_while_editing_defers_install_and_keeps_prepared() {
             PathBuf::from("dimple.zip.sha256"),
         ))))
         .expect("queue download outcome");
-    app.pending_update = Some(receiver);
+    app.update.pending = Some(receiver);
 
     app.on_update_ready();
     assert!(!app.exiting);
     assert_eq!(app.phase, Phase::Editing);
-    assert!(!app.update_busy);
+    assert!(!app.update.busy);
     assert!(
-        app.prepared_update
+        app.update
+            .prepared
             .as_ref()
             .is_some_and(|prepared| prepared.version == "0.2.0")
     );
     assert_eq!(app.update_action_label(), "重启并安装 v0.2.0");
     assert_eq!(
-        app.settings.as_ref().expect("settings ui").update_label,
+        app.shell
+            .settings
+            .as_ref()
+            .expect("settings ui")
+            .update_label,
         "重启并安装 v0.2.0"
     );
     let effects = app.take_effects();
@@ -3502,7 +3591,7 @@ fn update_download_while_editing_defers_install_and_keeps_prepared() {
     // Triggering the install action during a session keeps the prepared update.
     app.on_update_action();
     assert!(!app.exiting);
-    assert!(app.prepared_update.is_some());
+    assert!(app.update.prepared.is_some());
     let effects = app.take_effects();
     assert!(
         effects
@@ -3518,9 +3607,9 @@ fn background_task_completion_is_consumed_while_modal_scope_is_active() {
     let (mut app, dir) = app_for_update_test("modal-completion");
     app.message_token = 0x0BAD_CAFE;
     app.phase = Phase::Editing;
-    app.update_available = Some(release_info("0.2.0"));
-    app.update_busy = true;
-    app.settings = Some(app.build_settings_ui());
+    app.update.available = Some(release_info("0.2.0"));
+    app.update.busy = true;
+    app.shell.settings = Some(app.build_settings_ui());
     let (sender, receiver) = std::sync::mpsc::channel();
     sender
         .send(UpdateOutcome::Download(Ok((
@@ -3528,25 +3617,30 @@ fn background_task_completion_is_consumed_while_modal_scope_is_active() {
             PathBuf::from("dimple.zip.sha256"),
         ))))
         .expect("queue download outcome");
-    app.pending_update = Some(receiver);
+    app.update.pending = Some(receiver);
 
     let _modal = dimple_win::window::ModalScope::enter();
     app.on_app_message(MSG_UPDATE_READY, app.message_token, 0);
 
     assert!(
-        app.pending_update.is_none(),
+        app.update.pending.is_none(),
         "completion should be consumed"
     );
-    assert!(!app.update_busy, "button must not stay in the busy state");
+    assert!(!app.update.busy, "button must not stay in the busy state");
     assert_eq!(app.phase, Phase::Editing);
     assert!(
-        app.prepared_update
+        app.update
+            .prepared
             .as_ref()
             .is_some_and(|prepared| prepared.version == "0.2.0")
     );
     assert_eq!(app.update_action_label(), "重启并安装 v0.2.0");
     assert_eq!(
-        app.settings.as_ref().expect("settings ui").update_label,
+        app.shell
+            .settings
+            .as_ref()
+            .expect("settings ui")
+            .update_label,
         "重启并安装 v0.2.0"
     );
     let effects = app.take_effects();
@@ -3570,7 +3664,8 @@ fn update_spawn_failure_rolls_back_pending_state() {
     });
     assert!(!app.exiting);
     assert!(
-        app.prepared_update
+        app.update
+            .prepared
             .as_ref()
             .is_some_and(|prepared| prepared.version == "0.2.0")
     );
@@ -3589,19 +3684,19 @@ fn update_spawn_failure_rolls_back_pending_state() {
 fn update_download_failure_reports_and_clears_busy() {
     let (mut app, dir) = app_for_update_test("update-download-fail");
     app.phase = Phase::Editing;
-    app.update_available = Some(release_info("0.2.0"));
-    app.update_busy = true;
+    app.update.available = Some(release_info("0.2.0"));
+    app.update.busy = true;
     let (sender, receiver) = std::sync::mpsc::channel();
     sender
         .send(UpdateOutcome::Download(Err("网络中断".to_owned())))
         .expect("queue failed download outcome");
-    app.pending_update = Some(receiver);
+    app.update.pending = Some(receiver);
     app.on_update_ready();
     assert!(!app.exiting);
     assert_eq!(app.phase, Phase::Editing);
-    assert!(!app.update_busy);
-    assert!(app.prepared_update.is_none());
-    assert!(app.update_available.is_some());
+    assert!(!app.update.busy);
+    assert!(app.update.prepared.is_none());
+    assert!(app.update.available.is_some());
     let effects = app.take_effects();
     assert!(effects.iter().any(
         |effect| matches!(effect, Effect::Alert { title, message, .. }
@@ -3614,9 +3709,9 @@ fn update_download_failure_reports_and_clears_busy() {
 fn invalid_wake_token_does_not_mutate_pending_tasks() {
     let (mut app, dir) = app_for_update_test("wake-token");
     app.message_token = 0x1234_5678;
-    app.update_busy = true;
+    app.update.busy = true;
     let (_update_sender, update_receiver) = std::sync::mpsc::channel();
-    app.pending_update = Some(update_receiver);
+    app.update.pending = Some(update_receiver);
     app.phase = Phase::Copying;
     let (_copy_sender, copy_receiver) = std::sync::mpsc::channel();
     app.pending_copy = Some(copy_receiver);
@@ -3624,8 +3719,8 @@ fn invalid_wake_token_does_not_mutate_pending_tasks() {
     app.on_app_message(MSG_UPDATE_READY, 0xDEAD_BEEF, 0);
     app.on_app_message(MSG_COPY_READY, 0xDEAD_BEEF, 0);
     app.on_app_message(0x8000 + 999, 0, 0);
-    assert!(app.pending_update.is_some());
-    assert!(app.update_busy);
+    assert!(app.update.pending.is_some());
+    assert!(app.update.busy);
     assert!(app.pending_copy.is_some());
     assert_eq!(app.phase, Phase::Copying);
     assert!(app.take_effects().is_empty());
@@ -3637,18 +3732,104 @@ fn invalid_wake_token_does_not_mutate_pending_tasks() {
 }
 
 #[test]
+fn central_worker_message_decoder_validates_every_token_shape() {
+    let token = 0x1234_5678usize;
+    let wparam_messages = [
+        MSG_CAPTURE_READY,
+        MSG_COPY_READY,
+        MSG_SAVE_READY,
+        MSG_PIN_CLIPBOARD_READY,
+        MSG_PIN_COPY_READY,
+        MSG_PIN_SAVE_READY,
+        MSG_UPDATE_READY,
+        MSG_WINDOW_REFINED,
+        MSG_HISTORY_PREVIEW_READY,
+        MSG_HISTORY_THUMBNAIL_READY,
+        MSG_HISTORY_BACKDROP_READY,
+        MSG_PIN_ZOOM_READY,
+        MSG_HISTORY_COPY_READY,
+        MSG_CLIPBOARD_HISTORY_READY,
+        MSG_HISTORY_ANCHOR_READY,
+    ];
+    for message in wparam_messages {
+        assert!(decode_app_message(message, token, 0, token).is_ok());
+        assert!(decode_app_message(message, token.wrapping_add(1), 0, token).is_err());
+    }
+    for message in [
+        dimple_win::text_input::MSG_TEXT_COMMIT,
+        dimple_win::text_input::MSG_TEXT_CANCEL,
+    ] {
+        assert!(decode_app_message(message, 0, token as isize, token).is_ok());
+        assert!(decode_app_message(message, 0, token as isize + 1, token).is_err());
+    }
+
+    let moved_wparam = (token << 32) | 42usize;
+    assert_eq!(
+        decode_app_message(
+            dimple_win::text_input::MSG_TEXT_MOVED,
+            moved_wparam,
+            -7,
+            token
+        ),
+        Ok(Some(AppMessage::TextMoved { x: 42, y: -7 }))
+    );
+    assert!(
+        decode_app_message(
+            dimple_win::text_input::MSG_TEXT_MOVED,
+            ((token.wrapping_add(1)) << 32) | 42usize,
+            -7,
+            token
+        )
+        .is_err()
+    );
+    assert_eq!(decode_app_message(0x8000 + 999, 0, 0, token), Ok(None));
+}
+
+#[test]
+fn update_worker_spawn_failure_clears_busy_state_and_reports() {
+    let (mut app, dir) = app_for_update_test("update-spawn-failure");
+    app.update.available = Some(release_info("0.2.0"));
+    app.update.busy = true;
+    app.shell.settings = Some(app.build_settings_ui());
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    app.update.pending = Some(receiver);
+
+    app.fail_update_spawn("检查更新", "无法创建工作线程".to_owned());
+
+    assert!(!app.update.busy);
+    assert!(app.update.pending.is_none());
+    assert_eq!(app.update_action_label(), "下载并更新 v0.2.0");
+    assert_eq!(
+        app.shell
+            .settings
+            .as_ref()
+            .expect("settings ui")
+            .update_label,
+        "下载并更新 v0.2.0"
+    );
+    let effects = app.take_effects();
+    assert!(effects.iter().any(
+        |effect| matches!(effect, Effect::Alert { title, message, .. }
+            if title == "Dimple 更新"
+                && message.contains("检查更新失败")
+                && message.contains("无法创建工作线程"))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn update_check_hides_previously_installed_version() {
     let (mut app, dir) = app_for_update_test("update-confirmed");
     app.context.config.updated_to = Some("0.2.0".to_owned());
-    app.update_busy = true;
+    app.update.busy = true;
     let (sender, receiver) = std::sync::mpsc::channel();
     sender
         .send(UpdateOutcome::Check(Ok(Some(release_info("0.2.0")))))
         .expect("queue check outcome");
-    app.pending_update = Some(receiver);
+    app.update.pending = Some(receiver);
     app.on_update_ready();
-    assert!(app.update_available.is_none());
-    assert!(!app.update_busy);
+    assert!(app.update.available.is_none());
+    assert!(!app.update.busy);
     let effects = app.take_effects();
     assert!(
         effects
@@ -4207,7 +4388,7 @@ fn overlay_interaction_frame_benchmark_without_vsync_1080p_and_4k() {
 fn oversized_text_commit_keeps_native_editor_open() {
     let (mut app, dir) = app_with_hidden_overlay("text-commit-limit", Phase::Editing);
     let overlay_handle = app.capture.as_ref().expect("capture").slots[0].handle;
-    app.main_handle = Some(overlay_handle);
+    app.shell.main_handle = Some(overlay_handle);
     app.begin_text_edit(
         PointI::new(4, 4),
         18,
@@ -4260,6 +4441,6 @@ fn oversized_text_commit_keeps_native_editor_open() {
         1
     );
     app.finish_capture("测试结束");
-    app.main_handle = None;
+    app.shell.main_handle = None;
     let _ = fs::remove_dir_all(&dir);
 }

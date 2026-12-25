@@ -86,9 +86,9 @@ pub fn encode_png(image: &Bitmap) -> Result<Vec<u8>, RenderError> {
         height: image.height(),
     })?;
     let straight;
-    let pixels = if image.data().chunks_exact(4).any(|p| p[3] != 255) {
+    let pixels = if image.data().as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
         let mut converted = image.data().to_vec();
-        for pixel in converted.chunks_exact_mut(4) {
+        for pixel in converted.as_chunks_mut::<4>().0 {
             let alpha = pixel[3] as u32;
             if alpha == 255 {
                 continue;
@@ -511,7 +511,7 @@ mod tests {
         // SAFETY: This test thread initializes COM before calling WIC.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let mut data = vec![0u8; 4 * 2 * 4];
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&[40, 120, 220, 255]);
         }
         let image = Bitmap::from_bgra8(4, 2, data).expect("valid image");
@@ -600,7 +600,7 @@ mod tests {
         // SAFETY: This test thread initializes COM before calling WIC.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let mut data = vec![0u8; 2 * 2 * 4];
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&[10, 20, 30, 255]);
         }
         let image = Bitmap::from_bgra8(2, 2, data).expect("image");

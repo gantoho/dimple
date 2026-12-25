@@ -11,7 +11,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.9"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 
 [workspace.dependencies]
@@ -38,4 +38,3 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
-

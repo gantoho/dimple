@@ -757,29 +757,29 @@ pub(in crate::app) fn hit_test_toolbar_controls(
     panel: Option<&ToolbarPanelLayout>,
     point: PointI,
 ) -> Option<ToolbarHit> {
-    if let Some(panel) = panel {
-        if panel.bounds.contains_point(point) {
-            if panel
-                .slider
-                .as_ref()
-                .is_some_and(|slider| slider.hit_bounds.contains_point(point))
-            {
-                return Some(ToolbarHit::Slider);
-            }
-            if let Some(picker) = panel.color_picker.as_ref() {
-                if picker.hue_hit.contains_point(point) {
-                    return Some(ToolbarHit::HueBar);
-                }
-                if picker.area.contains_point(point) {
-                    return Some(ToolbarHit::ColorArea);
-                }
-            }
-            return panel
-                .items
-                .iter()
-                .position(|item| item.bounds.contains_point(point))
-                .map(ToolbarHit::Panel);
+    if let Some(panel) = panel
+        && panel.bounds.contains_point(point)
+    {
+        if panel
+            .slider
+            .as_ref()
+            .is_some_and(|slider| slider.hit_bounds.contains_point(point))
+        {
+            return Some(ToolbarHit::Slider);
         }
+        if let Some(picker) = panel.color_picker.as_ref() {
+            if picker.hue_hit.contains_point(point) {
+                return Some(ToolbarHit::HueBar);
+            }
+            if picker.area.contains_point(point) {
+                return Some(ToolbarHit::ColorArea);
+            }
+        }
+        return panel
+            .items
+            .iter()
+            .position(|item| item.bounds.contains_point(point))
+            .map(ToolbarHit::Panel);
     }
     buttons
         .iter()
