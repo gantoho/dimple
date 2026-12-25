@@ -2670,13 +2670,13 @@ pub use history::{
     COMPACT_CLIPBOARD_ANCHOR_GAP_DIP, COMPACT_CLIPBOARD_MARGIN_DIP, COMPACT_CLIPBOARD_WIDTH_DIP,
     CompactClipboardSurface, HISTORY_LIST_WIDTH_DIP, HISTORY_OVERLAY_BACKDROP_ALPHA,
     HISTORY_PREVIEW_ZOOM_MAX, HISTORY_PREVIEW_ZOOM_MIN, HISTORY_PREVIEW_ZOOM_STEP,
-    HISTORY_THUMBNAIL_AREA_HEIGHT_DIP, HistoryAction, HistoryPanelLayout, HistoryPanelRow,
-    HistoryPanelSurface, HistoryPreviewContent, HistoryScrollbarGeometry,
+    HISTORY_THUMBNAIL_AREA_HEIGHT_DIP, HistoryAction, HistoryEditLayout, HistoryPanelLayout,
+    HistoryPanelRow, HistoryPanelSurface, HistoryPreviewContent, HistoryScrollbarGeometry,
     clamp_history_preview_pan, clamp_history_preview_zoom, compact_clipboard_bounds_for,
     compact_clipboard_bounds_near, compact_clipboard_height_dip, compact_clipboard_layout,
-    history_panel_layout, history_preview_fit_rect, history_preview_viewport,
-    history_preview_zoom_percent, history_scrollbar_geometry, render_compact_clipboard,
-    render_history_panel,
+    history_edit_background, history_edit_layout, history_edit_text_color, history_panel_layout,
+    history_preview_fit_rect, history_preview_viewport, history_preview_zoom_percent,
+    history_scrollbar_geometry, render_compact_clipboard, render_history_panel,
 };
 
 #[cfg(test)]

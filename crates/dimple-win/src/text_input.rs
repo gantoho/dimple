@@ -37,14 +37,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, ES_MULTILINE,
-    ES_NOHIDESEL, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, LWA_COLORKEY, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, WINDOW_STYLE, WM_CHAR, WM_CLEAR, WM_CUT, WM_IME_CHAR, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_PASTE,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFONT, WM_SETTEXT, WM_UNDO, WNDPROC, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LWA_COLORKEY,
+    PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_STYLE,
+    WM_CHAR, WM_CLEAR, WM_CUT, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_PASTE, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETFONT, WM_SETTEXT, WM_UNDO, WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -65,24 +66,26 @@ pub const MSG_TEXT_CANCEL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
 pub const MSG_TEXT_MOVED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 22;
 
 thread_local! {
-    /// Colors of the active text input. `WM_CTLCOLOREDIT` is delivered to the
-    /// input's owner window (see `owner_ctl_color`), not to the EDIT itself.
-    static ACTIVE_COLORS: std::cell::Cell<Option<(usize, u32)>> =
+    /// Colors of the active text input: (background brush handle, text color,
+    /// background color). `WM_CTLCOLOREDIT` is delivered to the input's owner
+    /// window (see `owner_ctl_color`), not to the EDIT itself.
+    static ACTIVE_COLORS: std::cell::Cell<Option<(usize, u32, u32)>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// Paints the active text input transparently in its annotation color.
+/// Paints the active text input in its configured text and background colors.
 ///
 /// Called from the owner window's `WM_CTLCOLOREDIT` handling; returns the
-/// color-keyed brush that makes the input float on the frozen screenshot.
+/// brush matching the background (color-keyed for transparent annotation
+/// inputs, solid for opaque boxed inputs such as history text editing).
 pub(crate) fn owner_ctl_color(hdc: HDC) -> Option<LRESULT> {
     ACTIVE_COLORS.with(|colors| {
-        let (brush, text_color) = colors.get()?;
+        let (brush, text_color, background_color) = colors.get()?;
         // SAFETY: The DC belongs to the control being painted; the brush is
         // owned by the active `TextInput` for the duration of its lifetime.
         unsafe {
             let _ = SetTextColor(hdc, COLORREF(text_color));
-            let _ = SetBkColor(hdc, key_color_for(COLORREF(text_color)));
+            let _ = SetBkColor(hdc, COLORREF(background_color));
         }
         Some(LRESULT(brush as isize))
     })
@@ -327,6 +330,9 @@ struct SubclassState {
     message_token: usize,
     composing: bool,
     suppress_commit_newline: bool,
+    /// Transparent annotation input grows with its content; opaque boxed
+    /// inputs keep their caller-provided bounds and scroll instead.
+    auto_size: bool,
     key_brush: HBRUSH,
     font: HFONT,
     font_px: i32,
@@ -449,7 +455,8 @@ impl TextInput {
             ));
         }
 
-        ACTIVE_COLORS.with(|colors| colors.set(Some((key_brush.0 as usize, text_color.0))));
+        ACTIVE_COLORS
+            .with(|colors| colors.set(Some((key_brush.0 as usize, text_color.0, key_color.0))));
 
         let state = Box::into_raw(Box::new(SubclassState {
             original: None,
@@ -457,6 +464,7 @@ impl TextInput {
             message_token,
             composing: false,
             suppress_commit_newline: false,
+            auto_size: true,
             key_brush,
             font,
             font_px,
@@ -475,6 +483,132 @@ impl TextInput {
             (*state).original = Some(previous);
         }
         update_layout(hwnd, font, font_px, false);
+        Ok(Self { hwnd, state })
+    }
+
+    /// Creates an opaque, fixed-size multi-line EDIT popup with its own
+    /// background and scrollbar, used for re-editing history text without
+    /// resizing or exceeding the panel. Commit/cancel shortcuts and IME
+    /// behavior match [`TextInput::create`].
+    pub fn create_box(
+        parent: WindowHandle,
+        bounds: RectI,
+        font_px: i32,
+        text_color_argb: u32,
+        background_argb: u32,
+        notify: WindowHandle,
+        message_token: usize,
+    ) -> Result<Self, WinError> {
+        // SAFETY: A null module name asks for this executable's module handle,
+        // which is process-lifetime and only converted to HINSTANCE.
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }
+            .context("GetModuleHandleW(text input)")?
+            .into();
+        let font_px = font_px.max(1);
+        let style = WINDOW_STYLE(
+            (WS_POPUP | WS_VISIBLE | WS_VSCROLL).0
+                | (ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN) as u32,
+        );
+        // SAFETY: All string pointers are live for the call; `parent` owns the
+        // popup and `bounds` is a fixed physical-pixel rectangle.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                w!("EDIT"),
+                w!(""),
+                style,
+                bounds.left,
+                bounds.top,
+                bounds.width().max(1),
+                bounds.height().max(1),
+                Some(parent.hwnd()),
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .context("CreateWindowExW(EDIT box)")?;
+
+        // SAFETY: The font parameters are plain values; the handle is owned by
+        // the subclass state and deleted on destroy.
+        let font = unsafe {
+            windows::Win32::Graphics::Gdi::CreateFontW(
+                -font_px,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                w!("Microsoft YaHei UI"),
+            )
+        };
+        // SAFETY: The font handle is valid for this control's lifetime.
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+
+        let text_color = colorref_from_argb(text_color_argb);
+        let background_color = colorref_from_argb(background_argb);
+        // SAFETY: The brush is a plain GDI object owned by the subclass state.
+        let background_brush = unsafe { CreateSolidBrush(background_color) };
+        if font.is_invalid() || background_brush.is_invalid() {
+            // SAFETY: The window was created just above and is still owned;
+            // delete whichever GDI objects were created.
+            unsafe {
+                if !background_brush.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(background_brush.0));
+                }
+                if !font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(WinError::last_os_error("Create text input box resources"));
+        }
+
+        ACTIVE_COLORS.with(|colors| {
+            colors.set(Some((
+                background_brush.0 as usize,
+                text_color.0,
+                background_color.0,
+            )))
+        });
+
+        let state = Box::into_raw(Box::new(SubclassState {
+            original: None,
+            notify: notify.hwnd(),
+            message_token,
+            composing: false,
+            suppress_commit_newline: false,
+            auto_size: false,
+            key_brush: background_brush,
+            font,
+            font_px,
+            dragging: false,
+            drag_moved: false,
+            last_mouse: (0, 0),
+        }));
+        // SAFETY: Same subclass installation contract as `create`.
+        unsafe {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            let previous =
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass_proc as *const () as isize);
+            let previous: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                std::mem::transmute(previous);
+            (*state).original = Some(previous);
+        }
         Ok(Self { hwnd, state })
     }
 
@@ -497,11 +631,13 @@ impl TextInput {
         unsafe { SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr())) }
             .context("SetWindowTextW(text input)")?;
         // SAFETY: The subclass state lives as long as the control.
-        let (font, font_px, composing) = unsafe {
+        let (font, font_px, composing, auto_size) = unsafe {
             let state = &*self.state;
-            (state.font, state.font_px, state.composing)
+            (state.font, state.font_px, state.composing, state.auto_size)
         };
-        update_layout(self.hwnd, font, font_px, composing);
+        if auto_size {
+            update_layout(self.hwnd, font, font_px, composing);
+        }
         // SAFETY: Selects through the end of the text; EM_SETSEL treats -1 as
         // "end of text".
         unsafe {
@@ -513,6 +649,23 @@ impl TextInput {
             );
         }
         Ok(())
+    }
+
+    /// Moves or resizes the control without activating it or changing its
+    /// z-order, e.g. to follow a repositioned host panel.
+    pub fn move_to(&self, bounds: RectI) {
+        // SAFETY: The control is live while this struct owns it.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                bounds.left,
+                bounds.top,
+                bounds.width().max(1),
+                bounds.height().max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
 
     /// Gives the control keyboard focus and scrolls the caret into view.
@@ -635,13 +788,17 @@ unsafe extern "system" fn subclass_proc(
                 (*state_ptr).composing = false;
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
                 let state = &*state_ptr;
-                update_layout(hwnd, state.font, state.font_px, state.composing);
+                if state.auto_size {
+                    update_layout(hwnd, state.font, state.font_px, state.composing);
+                }
                 return result;
             }
             WM_IME_COMPOSITION => {
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
                 let state = &*state_ptr;
-                update_layout(hwnd, state.font, state.font_px, state.composing);
+                if state.auto_size {
+                    update_layout(hwnd, state.font, state.font_px, state.composing);
+                }
                 return result;
             }
             WM_CHAR => {
@@ -654,7 +811,9 @@ unsafe extern "system" fn subclass_proc(
                 }
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
                 let state = &*state_ptr;
-                update_layout(hwnd, state.font, state.font_px, state.composing);
+                if state.auto_size {
+                    update_layout(hwnd, state.font, state.font_px, state.composing);
+                }
                 return result;
             }
             WM_KEYUP if wparam.0 as u32 == VK_RETURN.0 as u32 => {
@@ -664,13 +823,15 @@ unsafe extern "system" fn subclass_proc(
             WM_IME_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | WM_SETTEXT => {
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
                 let state = &*state_ptr;
-                update_layout(hwnd, state.font, state.font_px, state.composing);
+                if state.auto_size {
+                    update_layout(hwnd, state.font, state.font_px, state.composing);
+                }
                 return result;
             }
             // Right-dragging the input moves it over the frozen screenshot; a
             // right-click without dragging cancels the edit (interaction spec
-            // 3.5/3.6).
-            WM_RBUTTONDOWN => {
+            // 3.5/3.6). Opaque boxed inputs keep the default EDIT behavior.
+            WM_RBUTTONDOWN if (*state_ptr).auto_size => {
                 (*state_ptr).dragging = true;
                 (*state_ptr).drag_moved = false;
                 (*state_ptr).last_mouse = (
@@ -762,7 +923,7 @@ unsafe extern "system" fn subclass_proc(
                 }
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
                 let state = &*state_ptr;
-                if !state.composing {
+                if state.auto_size && !state.composing {
                     update_layout(hwnd, state.font, state.font_px, false);
                 }
                 return result;

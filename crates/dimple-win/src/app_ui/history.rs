@@ -59,6 +59,7 @@ const HISTORY_ZOOM_BUTTON_WIDTH_DIP: i32 = 30;
 const HISTORY_ZOOM_VALUE_WIDTH_DIP: i32 = 52;
 const HISTORY_ZOOM_GAP_DIP: i32 = 4;
 const HISTORY_COPY_WIDTH_DIP: i32 = 56;
+const HISTORY_EDIT_WIDTH_DIP: i32 = 56;
 const HISTORY_DELETE_WIDTH_DIP: i32 = 68;
 const HISTORY_PIN_WIDTH_DIP: i32 = 78;
 
@@ -68,6 +69,7 @@ pub enum HistoryAction {
     Close,
     Select(usize),
     Copy,
+    Edit,
     ZoomOut,
     ZoomReset,
     ZoomIn,
@@ -85,6 +87,7 @@ pub struct HistoryPanelLayout {
     clear_button: RectI,
     close_button: RectI,
     copy_button: RectI,
+    edit_button: RectI,
     zoom_out_button: RectI,
     zoom_reset_button: RectI,
     zoom_in_button: RectI,
@@ -108,6 +111,7 @@ impl HistoryPanelLayout {
             (self.clear_button, HistoryAction::Clear),
             (self.close_button, HistoryAction::Close),
             (self.copy_button, HistoryAction::Copy),
+            (self.edit_button, HistoryAction::Edit),
             (self.zoom_out_button, HistoryAction::ZoomOut),
             (self.zoom_reset_button, HistoryAction::ZoomReset),
             (self.zoom_in_button, HistoryAction::ZoomIn),
@@ -135,6 +139,7 @@ impl HistoryPanelLayout {
             HistoryAction::Clear => self.clear_button,
             HistoryAction::Close => self.close_button,
             HistoryAction::Copy => self.copy_button,
+            HistoryAction::Edit => self.edit_button,
             HistoryAction::ZoomOut => self.zoom_out_button,
             HistoryAction::ZoomReset => self.zoom_reset_button,
             HistoryAction::ZoomIn => self.zoom_in_button,
@@ -166,6 +171,7 @@ pub struct CompactClipboardSurface<'a> {
     pub pressed: Option<HistoryAction>,
     pub clear_confirm: bool,
     pub clear_enabled: bool,
+    pub editing: bool,
     pub status: &'a str,
 }
 
@@ -214,6 +220,8 @@ pub struct HistoryPanelSurface<'a> {
     pub clear_confirm: bool,
     pub clear_enabled: bool,
     pub copy_enabled: bool,
+    pub edit_enabled: bool,
+    pub editing: bool,
     pub delete_enabled: bool,
     pub pin_enabled: bool,
     pub zoom_enabled: bool,
@@ -333,6 +341,9 @@ pub fn history_panel_layout(
     let zoom_in_button = clamp_left_button(zoom_in_left, zoom_in_left + zoom_button_width);
     let copy_left = zoom_in_button.right + action_gap;
     let copy_button = clamp_left_button(copy_left, copy_left + copy_width);
+    let edit_left = copy_button.right + action_gap;
+    let edit_width = dip_px(HISTORY_EDIT_WIDTH_DIP, dpi);
+    let edit_button = clamp_left_button(edit_left, edit_left + edit_width);
     let status_bottom = (action_top - section_gap).max(preview_rect.top);
     let status_top = (status_bottom - status_height).max(preview_rect.top);
     let preview_status_rect =
@@ -352,6 +363,7 @@ pub fn history_panel_layout(
         clear_button,
         close_button,
         copy_button,
+        edit_button,
         zoom_out_button,
         zoom_reset_button,
         zoom_in_button,
@@ -359,6 +371,86 @@ pub fn history_panel_layout(
         pin_button,
         row_start,
         rows,
+    }
+}
+
+/// Geometry of the text re-edit card shown over either history panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryEditLayout {
+    pub card: RectI,
+    pub title: RectI,
+    pub input: RectI,
+    pub hint: RectI,
+}
+
+/// Computes the centered edit card and its inner text area for the current
+/// panel geometry. The native EDIT popup is positioned over `input`; the
+/// renderer draws the surrounding card, title and hint.
+pub fn history_edit_layout(width: u32, height: u32, dpi: u32, compact: bool) -> HistoryEditLayout {
+    let dpi = dpi.max(96);
+    let width_i = i32::try_from(width).unwrap_or(0).max(0);
+    let height_i = i32::try_from(height).unwrap_or(0).max(0);
+    let (margin, padding, title_height, hint_height, gap, max_width, max_height) = if compact {
+        (6, 10, 22, 16, 4, 0, 0)
+    } else {
+        (24, 16, 26, 18, 8, 560, 320)
+    };
+    let margin = dip_px(margin, dpi);
+    let padding = dip_px(padding, dpi);
+    let title_height = dip_px(title_height, dpi);
+    let hint_height = dip_px(hint_height, dpi);
+    let gap = dip_px(gap, dpi);
+    let available_width = (width_i - margin * 2).max(1);
+    let available_height = (height_i - margin * 2).max(1);
+    let card_width = if compact {
+        available_width
+    } else {
+        dip_px(max_width, dpi).min(available_width).max(1)
+    };
+    let card_height = if compact {
+        available_height
+    } else {
+        dip_px(max_height, dpi).min(available_height).max(1)
+    };
+    let card_left = ((width_i - card_width) / 2).max(0);
+    let card_top = ((height_i - card_height) / 2).max(0);
+    let card = RectI::new(
+        card_left,
+        card_top,
+        card_left + card_width,
+        card_top + card_height,
+    );
+    let inner_left = (card.left + padding).min(card.right);
+    let inner_right = (card.right - padding).max(inner_left);
+    let title_top = (card.top + padding).min(card.bottom);
+    let title_bottom = (title_top + title_height).min(card.bottom);
+    let hint_bottom = (card.bottom - padding).max(title_bottom);
+    let hint_top = (hint_bottom - hint_height).max(title_bottom);
+    let input_top = (title_bottom + gap).min(hint_top);
+    let input_bottom = (hint_top - gap).max(input_top);
+    HistoryEditLayout {
+        card,
+        title: RectI::new(inner_left, title_top, inner_right, title_bottom),
+        input: RectI::new(inner_left, input_top, inner_right, input_bottom),
+        hint: RectI::new(inner_left, hint_top, inner_right, hint_bottom),
+    }
+}
+
+/// Background ARGB of the native EDIT popup used for history text editing;
+/// matches `preview_bg` in the rendered edit card for each theme.
+pub const fn history_edit_background(theme: Theme) -> u32 {
+    match theme {
+        Theme::Light => 0xFFF1_F3F6,
+        Theme::Dark => 0xFF1E_2126,
+    }
+}
+
+/// Text ARGB of the native EDIT popup used for history text editing; matches
+/// `text_primary` in the rendered edit card for each theme.
+pub const fn history_edit_text_color(theme: Theme) -> u32 {
+    match theme {
+        Theme::Light => 0xFF14_161A,
+        Theme::Dark => 0xFFF6_F7F9,
     }
 }
 
@@ -519,6 +611,7 @@ pub fn compact_clipboard_layout(
         clear_button,
         close_button,
         copy_button: empty,
+        edit_button: empty,
         zoom_out_button: empty,
         zoom_reset_button: empty,
         zoom_in_button: empty,
@@ -1317,6 +1410,81 @@ fn draw_preview_bitmap_ss(
 
 /// Renders the compact clipboard panel with transparent rounded corners
 /// (ADR-0057). Content follows the current light/dark theme.
+fn draw_history_edit_card(
+    dc: HDC,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    unit: f32,
+    fonts: &Fonts,
+    compact: bool,
+) -> Result<(), WinError> {
+    let edit = history_edit_layout(width, height, dpi, compact);
+    let border_px = (1.0 * unit).round().max(1.0) as i32;
+    fill_round_rect_ss(
+        dc,
+        ss(edit.card.left),
+        ss(edit.card.top),
+        ss(edit.card.right),
+        ss(edit.card.bottom),
+        12.0 * unit,
+        col!(card_bg),
+    )?;
+    stroke_round_rect_ss(
+        dc,
+        ss(edit.card.left),
+        ss(edit.card.top),
+        ss(edit.card.right),
+        ss(edit.card.bottom),
+        12.0 * unit,
+        col!(accent),
+        border_px,
+    )?;
+    fill_round_rect_ss(
+        dc,
+        ss(edit.input.left),
+        ss(edit.input.top),
+        ss(edit.input.right),
+        ss(edit.input.bottom),
+        6.0 * unit,
+        col!(preview_bg),
+    )?;
+    let outline = dip_px(1, dpi);
+    stroke_round_rect_ss(
+        dc,
+        ss(edit.input.left - outline),
+        ss(edit.input.top - outline),
+        ss(edit.input.right + outline),
+        ss(edit.input.bottom + outline),
+        6.0 * unit,
+        col!(divider),
+        border_px,
+    )?;
+    draw_text_ss(
+        dc,
+        "编辑文字",
+        ss(edit.title.left),
+        ss(edit.title.top),
+        ss(edit.title.right),
+        ss(edit.title.bottom),
+        &fonts.heading,
+        col!(text_primary),
+        single_left_vcenter(),
+    )?;
+    draw_text_ss(
+        dc,
+        "Ctrl+Enter 确定 · Esc 取消",
+        ss(edit.hint.left),
+        ss(edit.hint.top),
+        ss(edit.hint.right),
+        ss(edit.hint.bottom),
+        &fonts.status,
+        col!(text_secondary),
+        single_left_vcenter(),
+    )?;
+    Ok(())
+}
+
 pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result<Bitmap, WinError> {
     set_palette(surface.theme);
     if surface.width == 0 || surface.height == 0 {
@@ -1482,7 +1650,7 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
         } else if surface.rows.is_empty() {
             "复制文字或图片后会记录在这里"
         } else {
-            "点击粘贴 · 右键贴图/删除"
+            "点击粘贴 · F2/右键编辑，右键贴图/删除"
         };
         let footer_color = if !surface.status.is_empty() && warning_status(surface.status) {
             col!(warning_text)
@@ -1502,6 +1670,9 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
             footer_color,
             single_left_vcenter_ellipsis(),
         )?;
+        if surface.editing {
+            draw_history_edit_card(dc, surface.width, surface.height, dpi, unit, &fonts, true)?;
+        }
         Ok(())
     };
 
@@ -1973,6 +2144,20 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
             copy_hovered,
             copy_pressed,
         )?;
+        let edit_hovered = surface.hovered == Some(HistoryAction::Edit);
+        let edit_pressed = surface.pressed == Some(HistoryAction::Edit) && edit_hovered;
+        draw_history_button(
+            dc,
+            layout.rect(HistoryAction::Edit),
+            unit,
+            &fonts,
+            "编辑",
+            false,
+            false,
+            surface.edit_enabled,
+            edit_hovered,
+            edit_pressed,
+        )?;
         let delete_hovered = surface.hovered == Some(HistoryAction::Delete);
         let delete_pressed = surface.pressed == Some(HistoryAction::Delete) && delete_hovered;
         draw_history_button(
@@ -2001,6 +2186,9 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
             pin_hovered,
             pin_pressed,
         )?;
+        if surface.editing {
+            draw_history_edit_card(dc, surface.width, surface.height, dpi, unit, &fonts, false)?;
+        }
 
         Ok(())
     };
@@ -2070,6 +2258,8 @@ mod tests {
             clear_confirm: false,
             clear_enabled: !rows.is_empty(),
             copy_enabled: !rows.is_empty(),
+            edit_enabled: !rows.is_empty(),
+            editing: false,
             delete_enabled: !rows.is_empty(),
             pin_enabled: !rows.is_empty(),
             zoom_enabled,
@@ -2121,6 +2311,8 @@ mod tests {
         assert_eq!(layout.zoom_in_button.right, 152);
         assert_eq!(layout.copy_button.left, 160);
         assert_eq!(layout.copy_button.right, 216);
+        assert_eq!(layout.edit_button.left, 224);
+        assert_eq!(layout.edit_button.right, 280);
         assert_eq!(layout.delete_button.left, 702);
         assert_eq!(layout.delete_button.right, 770);
         assert_eq!(layout.pin_button.left, 778);
@@ -2142,6 +2334,7 @@ mod tests {
             (layout.zoom_reset_button, HistoryAction::ZoomReset),
             (layout.zoom_in_button, HistoryAction::ZoomIn),
             (layout.copy_button, HistoryAction::Copy),
+            (layout.edit_button, HistoryAction::Edit),
             (layout.delete_button, HistoryAction::Delete),
             (layout.pin_button, HistoryAction::Pin),
         ] {
@@ -2431,6 +2624,7 @@ mod tests {
             pressed: None,
             clear_confirm: false,
             clear_enabled: true,
+            editing: false,
             status: "",
         };
         let frame = render_compact_clipboard(&surface).expect("render compact clipboard");
@@ -2562,5 +2756,36 @@ mod tests {
         let empty_frame = render_history_panel(&empty).expect("render empty history panel");
         assert_eq!(empty_frame.data()[3], 255);
         assert!((i32::from(empty_frame.data()[2]) - 110).abs() <= 1);
+    }
+
+    #[test]
+    fn edit_card_layout_and_rendering_cover_both_panels() {
+        let full = history_edit_layout(1280, 720, 96, false);
+        assert_eq!(full.card.width(), 560);
+        assert_eq!(full.card.height(), 320);
+        assert!(full.input.width() > 0 && full.input.height() > 0);
+        assert!(full.card.left <= full.title.left);
+        assert!(full.title.bottom <= full.input.top);
+        assert!(full.input.bottom <= full.hint.top);
+        assert!(full.hint.bottom <= full.card.bottom);
+
+        let compact = history_edit_layout(360, 226, 96, true);
+        assert_eq!(compact.card.left, 6);
+        assert_eq!(compact.card.top, 6);
+        assert_eq!(compact.card.right, 354);
+        assert_eq!(compact.card.bottom, 220);
+        assert!(compact.input.height() >= 100);
+
+        let rows = sample_history_rows();
+        let mut surface = sample_history_surface(
+            &rows,
+            Some(HistoryPreviewContent::Text {
+                text: "一段复制的文字摘要",
+            }),
+        );
+        surface.editing = true;
+        let frame = render_history_panel(&surface).expect("render history edit card");
+        assert_eq!(frame.width(), 1280);
+        assert_eq!(frame.height(), 720);
     }
 }

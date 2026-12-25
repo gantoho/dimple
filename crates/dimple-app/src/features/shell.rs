@@ -1253,7 +1253,11 @@ impl App {
                 log::warn!("ignored text commit with an invalid token");
                 return;
             }
-            self.commit_text_edit();
+            if self.history_edit.is_some() {
+                self.commit_history_edit();
+            } else {
+                self.commit_text_edit();
+            }
             return;
         }
         if message == text_input::MSG_TEXT_CANCEL {
@@ -1261,7 +1265,11 @@ impl App {
                 log::warn!("ignored text cancel with an invalid token");
                 return;
             }
-            self.cancel_text_edit();
+            if self.history_edit.is_some() {
+                self.cancel_history_edit(true);
+            } else {
+                self.cancel_text_edit();
+            }
             return;
         }
         if message == text_input::MSG_TEXT_MOVED {
@@ -1853,7 +1861,7 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 let state = app.borrow();
                 state.history_menu_state(&key)
             };
-            let Some((is_image, allow_copy, allow_pin, allow_delete)) = prepared else {
+            let Some((is_image, allow_edit, allow_copy, allow_pin, allow_delete)) = prepared else {
                 return;
             };
             let menu_result = {
@@ -1861,6 +1869,7 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 history_menu::show_history_menu(
                     owner,
                     is_image,
+                    allow_edit,
                     allow_copy,
                     allow_pin,
                     allow_delete,

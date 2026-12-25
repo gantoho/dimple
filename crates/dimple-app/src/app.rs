@@ -31,9 +31,10 @@ use dimple_win::window::{Window, WindowHandle, run_message_loop};
 use crate::app::features::capture::{CaptureResult, CaptureState, PendingRefinement};
 use crate::app::features::editor::{AnnotationTool, TextEditInfo};
 use crate::app::features::history::{
-    CopyHistory, HistoryBackdrop, HistoryKey, HistoryPreviewDrag, HistoryPreviewState,
-    HistoryThumbnailEntry, ImageFingerprint, PendingClipboardImage, PendingHistoryAnchor,
-    PendingHistoryBackdrop, PendingHistoryCopy, PendingHistoryPreview, PendingHistoryThumbnail,
+    CopyHistory, HistoryBackdrop, HistoryEditState, HistoryKey, HistoryPreviewDrag,
+    HistoryPreviewState, HistoryThumbnailEntry, ImageFingerprint, PendingClipboardImage,
+    PendingHistoryAnchor, PendingHistoryBackdrop, PendingHistoryCopy, PendingHistoryPreview,
+    PendingHistoryThumbnail,
 };
 use crate::app::features::pin::{
     PendingPinRequest, PendingPinSave, PendingPinZoom, PinCopyState, PinState,
@@ -281,6 +282,7 @@ struct App {
     _history_window: Option<Window>,
     history_handle: Option<WindowHandle>,
     history_visible: bool,
+    history_edit: Option<HistoryEditState>,
     /// True while the history window is showing the compact clipboard panel
     /// (ADR-0057).
     history_compact: bool,
@@ -402,6 +404,7 @@ impl App {
             _history_window: None,
             history_handle: None,
             history_visible: false,
+            history_edit: None,
             history_compact: false,
             history_close_after_copy: false,
             history_scroll_drag: None,

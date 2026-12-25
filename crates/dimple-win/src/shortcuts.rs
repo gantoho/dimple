@@ -104,6 +104,10 @@ pub const FIXED_SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 keys: "Enter / Delete",
             },
             ShortcutItem {
+                action: "编辑选中文字",
+                keys: "F2",
+            },
+            ShortcutItem {
                 action: "取消确认 / 关闭",
                 keys: "Esc",
             },
@@ -236,6 +240,7 @@ mod tests {
             "Ctrl+滚轮 / Alt+滚轮",
             "↑ / ↓",
             "Home / End",
+            "F2",
             "Ctrl+C",
             "Ctrl+E",
             "Ctrl+0",

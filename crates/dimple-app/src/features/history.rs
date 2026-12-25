@@ -12,9 +12,10 @@ use dimple_win::app_ui::{
     CompactClipboardSurface, HISTORY_PREVIEW_ZOOM_STEP, HISTORY_THUMBNAIL_AREA_HEIGHT_DIP,
     HistoryAction, HistoryPanelRow, HistoryPanelSurface, HistoryPreviewContent,
     clamp_history_preview_pan, clamp_history_preview_zoom, compact_clipboard_bounds_for,
-    compact_clipboard_bounds_near, compact_clipboard_layout, history_panel_layout,
-    history_preview_fit_rect, history_preview_viewport, history_scrollbar_geometry,
-    render_compact_clipboard, render_history_panel,
+    compact_clipboard_bounds_near, compact_clipboard_layout, history_edit_background,
+    history_edit_layout, history_edit_text_color, history_panel_layout, history_preview_fit_rect,
+    history_preview_viewport, history_scrollbar_geometry, render_compact_clipboard,
+    render_history_panel,
 };
 use dimple_win::capture_gdi::capture_monitor;
 use dimple_win::clipboard::{self, ClipboardContent, ClipboardImageData, PublishError};
@@ -22,6 +23,8 @@ use dimple_win::history_menu::HistoryMenuChoice;
 use dimple_win::layered::update_layered_window;
 use dimple_win::monitor::enumerate_monitors;
 use dimple_win::os::{ComApartment, cursor_position, settle_desktop_composition};
+use dimple_win::text_input;
+use dimple_win::theme::Theme;
 use dimple_win::window::{
     KeyModifiers, Window, WindowEvent, WindowEventKind, foreground_input_anchor,
     foreground_paste_target, send_paste_shortcut,
@@ -40,6 +43,7 @@ use crate::jobs::JobHandle;
 use super::pin::{PinPrepareInput, PinRequestSource};
 
 const VK_0: u32 = 0x30;
+const VK_F2: u32 = 0x71;
 const VK_NUMPAD0: u32 = 0x60;
 const VK_ADD: u32 = 0x6B;
 const VK_SUBTRACT: u32 = 0x6D;
@@ -140,6 +144,12 @@ pub(in crate::app) struct PendingHistoryAnchor {
     pub(in crate::app) receiver: Receiver<Option<RectI>>,
     pub(in crate::app) job: JobHandle,
     pub(in crate::app) fallback: Option<RectI>,
+}
+
+/// Active native EDIT popup re-editing one text history entry.
+pub(in crate::app) struct HistoryEditState {
+    pub(in crate::app) key: HistoryKey,
+    pub(in crate::app) input: text_input::TextInput,
 }
 
 pub(in crate::app) enum HistoryThumbnailStatus {
@@ -245,6 +255,31 @@ impl CopyHistory {
         let entry = self.entries.remove(index)?;
         self.bytes = self.bytes.saturating_sub(entry.stored_bytes());
         Some(entry)
+    }
+
+    /// Replaces the text entry at `index` in place while keeping the history
+    /// byte budget. Returns false when the replacement would exceed the budget.
+    pub(in crate::app) fn replace(&mut self, index: usize, entry: CopyHistoryEntry) -> bool {
+        let Some(existing) = self.entries.get(index) else {
+            return false;
+        };
+        let old_bytes = existing.stored_bytes();
+        let new_bytes = entry.stored_bytes();
+        if new_bytes == 0
+            || self
+                .bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes)
+                > COPY_HISTORY_MAX_BYTES
+        {
+            return false;
+        }
+        self.bytes = self
+            .bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        self.entries[index] = entry;
+        true
     }
 
     pub(in crate::app) fn clear(&mut self) {
@@ -715,7 +750,187 @@ impl App {
         self.history_backdrop = None;
     }
 
+    pub(in crate::app) fn drop_history_edit(&mut self) {
+        if let Some(state) = self.history_edit.take()
+            && let Err(error) = state.input.destroy()
+        {
+            log::warn!("failed to release history text editor: {error}");
+        }
+    }
+
+    pub(in crate::app) fn restore_history_focus(&self) {
+        if let Some(handle) = self.history_handle
+            && self.history_visible
+        {
+            let _ = handle.activate();
+            let _ = handle.focus();
+        }
+    }
+
+    pub(in crate::app) fn cancel_history_edit(&mut self, restore_focus: bool) {
+        self.drop_history_edit();
+        if restore_focus {
+            self.restore_history_focus();
+        }
+        self.invalidate_history_panel();
+    }
+
+    pub(in crate::app) fn start_history_edit(&mut self) {
+        if self.exiting
+            || !self.history_visible
+            || self.history_edit.is_some()
+            || self.history_choice_pending()
+        {
+            return;
+        }
+        let Some(index) = self.history_selected_index() else {
+            return;
+        };
+        let Some(CopyHistoryEntry::Text { text, .. }) = self.copy_history.get(index).cloned()
+        else {
+            return;
+        };
+        let Some(handle) = self.history_handle else {
+            return;
+        };
+        let Some(main_handle) = self.main_handle else {
+            return;
+        };
+        let Ok(size) = handle.client_size() else {
+            return;
+        };
+        let dpi = handle.dpi().max(96);
+        let bounds = self.history_bounds();
+        let edit = history_edit_layout(size.width, size.height, dpi, self.history_compact);
+        let input_bounds = RectI::new(
+            bounds.left + edit.input.left,
+            bounds.top + edit.input.top,
+            bounds.left + edit.input.right,
+            bounds.top + edit.input.bottom,
+        );
+        let theme = if self.history_compact {
+            self.theme
+        } else {
+            Theme::Dark
+        };
+        let font_px = scale_dip(15, dpi).max(10);
+        let input = match text_input::TextInput::create_box(
+            handle,
+            input_bounds,
+            font_px,
+            history_edit_text_color(theme),
+            history_edit_background(theme),
+            main_handle,
+            self.message_token,
+        ) {
+            Ok(input) => input,
+            Err(error) => {
+                log::warn!("failed to open history text editor: {error}");
+                self.history_status = format!("无法打开文字编辑：{error}");
+                self.invalidate_history_panel();
+                return;
+            }
+        };
+        if let Err(error) = input.set_text(&text) {
+            log::warn!("failed to pre-fill history text editor: {error}");
+            let _ = input.destroy();
+            self.history_status = "无法载入待编辑文字。".to_owned();
+            self.invalidate_history_panel();
+            return;
+        }
+        self.history_edit = Some(HistoryEditState {
+            key: HistoryKey::Text(text.as_ref().clone()),
+            input,
+        });
+        if let Some(state) = self.history_edit.as_ref() {
+            state.input.focus();
+        }
+        self.history_hovered = None;
+        self.history_pressed = None;
+        self.history_clear_confirm = false;
+        self.history_status.clear();
+        self.invalidate_history_panel();
+        log::info!("history text edit started");
+    }
+
+    pub(in crate::app) fn commit_history_edit(&mut self) {
+        let Some(state) = self.history_edit.as_ref() else {
+            return;
+        };
+        let new_text = state.input.text();
+        if new_text.trim().is_empty() {
+            self.drop_history_edit();
+            self.history_status = "文字不能为空，已取消编辑。".to_owned();
+            self.restore_history_focus();
+            self.invalidate_history_panel();
+            return;
+        }
+        let key = state.key.clone();
+        let Some(index) = self.copy_history.index_of(&key) else {
+            self.drop_history_edit();
+            self.restore_history_focus();
+            self.invalidate_history_panel();
+            return;
+        };
+        let Some(CopyHistoryEntry::Text { text, .. }) = self.copy_history.get(index).cloned()
+        else {
+            self.drop_history_edit();
+            self.restore_history_focus();
+            self.invalidate_history_panel();
+            return;
+        };
+        if new_text == text.as_str() {
+            self.drop_history_edit();
+            self.history_status = "文字未修改。".to_owned();
+            self.restore_history_focus();
+            self.invalidate_history_panel();
+            return;
+        }
+        let new_key = HistoryKey::Text(new_text.clone());
+        let new_entry = CopyHistoryEntry::Text {
+            text: Arc::new(new_text),
+            rich: None,
+        };
+        let old_bytes = self
+            .copy_history
+            .get(index)
+            .map_or(0, |entry| entry.stored_bytes());
+        let new_bytes = new_entry.stored_bytes();
+        let remaining = self.copy_history.bytes.saturating_sub(old_bytes);
+        if new_bytes == 0 || remaining.saturating_add(new_bytes) > COPY_HISTORY_MAX_BYTES {
+            self.queue_alert(
+                "Dimple 复制历史",
+                "编辑后的文字过大，无法保存；请缩短内容后重试。",
+            );
+            return;
+        }
+        self.drop_history_edit();
+        if let Some(other) = self.copy_history.index_of(&new_key)
+            && other != index
+        {
+            self.copy_history.remove(index);
+            let merged_index = if index < other { other - 1 } else { other };
+            self.history_selected = Some(new_key);
+            self.reset_history_preview_view();
+            self.ensure_history_index_visible(merged_index);
+            self.start_history_preview();
+            self.history_status = "已合并相同文字记录。".to_owned();
+        } else if self.copy_history.replace(index, new_entry) {
+            self.history_selected = Some(new_key);
+            self.reset_history_preview_view();
+            self.start_history_preview();
+            self.ensure_history_index_visible(index);
+            self.history_status = "已保存文字编辑。".to_owned();
+        } else {
+            self.history_status = "保存文字编辑失败。".to_owned();
+        }
+        self.restore_history_focus();
+        self.invalidate_history_panel();
+        log::info!("history text edit committed");
+    }
+
     pub(in crate::app) fn hide_history_panel(&mut self) {
+        self.drop_history_edit();
         if let Some(handle) = self.history_handle {
             handle.hide();
         }
@@ -743,6 +958,18 @@ impl App {
         let bounds = self.history_bounds();
         if let Some(handle) = self.history_handle {
             let _ = handle.move_to(bounds);
+            if let Some(state) = self.history_edit.as_ref()
+                && let Ok(size) = handle.client_size()
+            {
+                let dpi = handle.dpi().max(96);
+                let edit = history_edit_layout(size.width, size.height, dpi, self.history_compact);
+                state.input.move_to(RectI::new(
+                    bounds.left + edit.input.left,
+                    bounds.top + edit.input.top,
+                    bounds.left + edit.input.right,
+                    bounds.top + edit.input.bottom,
+                ));
+            }
         }
         if !self.history_compact
             && self
@@ -895,6 +1122,7 @@ impl App {
                 }
             }
             HistoryAction::Copy => self.copy_history_selected(),
+            HistoryAction::Edit => self.start_history_edit(),
             HistoryAction::ZoomOut => self.zoom_history_preview_by(-1),
             HistoryAction::ZoomReset => self.reset_history_preview_zoom(),
             HistoryAction::ZoomIn => self.zoom_history_preview_by(1),
@@ -1450,7 +1678,7 @@ impl App {
     pub(in crate::app) fn history_menu_state(
         &self,
         key: &HistoryKey,
-    ) -> Option<(bool, bool, bool, bool)> {
+    ) -> Option<(bool, bool, bool, bool, bool)> {
         if !self.history_visible {
             return None;
         }
@@ -1462,6 +1690,7 @@ impl App {
         let choice_pending = self.history_choice_pending();
         Some((
             is_image,
+            !is_image && !choice_pending && self.history_edit.is_none(),
             self.pending_history_copy.is_none(),
             self.pending_pin_clipboard.is_none() && !choice_pending,
             !choice_pending,
@@ -1486,6 +1715,7 @@ impl App {
             self.start_history_preview();
         }
         match choice {
+            HistoryMenuChoice::Edit => self.start_history_edit(),
             HistoryMenuChoice::Copy => self.copy_history_selected(),
             HistoryMenuChoice::Pin => self.try_pin_history_selected(),
             HistoryMenuChoice::Delete => self.delete_history_selected(),
@@ -1919,6 +2149,25 @@ impl App {
         if self.exiting {
             return;
         }
+        if self.history_edit.is_some() {
+            match event.kind {
+                WindowEventKind::Paint => self.paint_history_panel(),
+                WindowEventKind::Close => {
+                    self.cancel_history_edit(false);
+                    self.hide_history_panel();
+                }
+                WindowEventKind::SettingChanged
+                | WindowEventKind::DisplayChanged
+                | WindowEventKind::DpiChanged { .. } => {
+                    self.cancel_history_edit(true);
+                    self.refresh_theme();
+                    self.reposition_history_panel();
+                    self.invalidate_history_panel();
+                }
+                _ => {}
+            }
+            return;
+        }
         match event.kind {
             WindowEventKind::Close => self.hide_history_panel(),
             WindowEventKind::Paint => self.paint_history_panel(),
@@ -2070,6 +2319,9 @@ impl App {
     }
 
     pub(in crate::app) fn on_history_key(&mut self, virtual_key: u32, modifiers: KeyModifiers) {
+        if self.history_edit.is_some() {
+            return;
+        }
         if modifiers.control && virtual_key == VK_C {
             self.history_close_after_copy = false;
             self.copy_history_selected();
@@ -2092,6 +2344,7 @@ impl App {
                 }
             }
             VK_DELETE => self.delete_history_selected(),
+            VK_F2 => self.start_history_edit(),
             VK_OEM_PLUS | VK_ADD => self.zoom_history_preview_by(1),
             VK_OEM_MINUS | VK_SUBTRACT => self.zoom_history_preview_by(-1),
             VK_0 | VK_NUMPAD0 => self.reset_history_preview_zoom(),
@@ -2258,6 +2511,7 @@ impl App {
                 pressed: self.history_pressed,
                 clear_confirm: self.history_clear_confirm,
                 clear_enabled: !self.copy_history.is_empty() && !choice_pending,
+                editing: self.history_edit.is_some(),
                 status: &self.history_status,
             };
             match render_compact_clipboard(&surface) {
@@ -2365,6 +2619,12 @@ impl App {
             clear_confirm: self.history_clear_confirm,
             clear_enabled: !self.copy_history.is_empty() && !choice_pending,
             copy_enabled: selected_index.is_some() && self.pending_history_copy.is_none(),
+            edit_enabled: selected_index
+                .and_then(|index| self.copy_history.get(index))
+                .is_some_and(|entry| matches!(entry, CopyHistoryEntry::Text { .. }))
+                && !choice_pending
+                && self.history_edit.is_none(),
+            editing: self.history_edit.is_some(),
             delete_enabled: selected_index.is_some() && !choice_pending,
             pin_enabled: selected_index.is_some() && self.pending_pin_clipboard.is_none(),
             zoom_enabled: self.history_preview_zoom_enabled(),
@@ -2389,6 +2649,7 @@ impl App {
     }
 
     pub(in crate::app) fn release_history_panel(&mut self) {
+        self.drop_history_edit();
         self.hide_history_panel();
         self.history_selected = None;
         self.history_scroll = 0;

@@ -14,11 +14,13 @@ use crate::window::WindowHandle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoryMenuChoice {
+    Edit,
     Copy,
     Pin,
     Delete,
 }
 
+const MENU_EDIT: u32 = 304;
 const MENU_COPY: u32 = 301;
 const MENU_PIN: u32 = 302;
 const MENU_DELETE: u32 = 303;
@@ -28,6 +30,7 @@ const MENU_DELETE: u32 = 303;
 pub fn show_history_menu(
     owner: WindowHandle,
     is_image: bool,
+    allow_edit: bool,
     allow_copy: bool,
     allow_pin: bool,
     allow_delete: bool,
@@ -36,6 +39,16 @@ pub fn show_history_menu(
     // SAFETY: CreatePopupMenu takes no arguments and returns an owned menu handle.
     let menu: HMENU = unsafe { CreatePopupMenu() }.context("CreatePopupMenu")?;
     let result = (|| -> Result<Option<HistoryMenuChoice>, WinError> {
+        if !is_image {
+            let edit_flags = if allow_edit {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            // SAFETY: The label is a static UTF-16 literal and `menu` is valid.
+            unsafe { AppendMenuW(menu, edit_flags, MENU_EDIT as usize, w!("编辑文字")) }
+                .context("AppendMenuW(history edit)")?;
+        }
         let copy_label = if is_image {
             w!("复制图片")
         } else {
@@ -113,6 +126,7 @@ pub fn show_history_menu(
             }
         }
         Ok(match selected.0 as u32 {
+            MENU_EDIT => Some(HistoryMenuChoice::Edit),
             MENU_COPY => Some(HistoryMenuChoice::Copy),
             MENU_PIN => Some(HistoryMenuChoice::Pin),
             MENU_DELETE => Some(HistoryMenuChoice::Delete),

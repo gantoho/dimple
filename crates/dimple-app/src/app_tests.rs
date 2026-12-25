@@ -3259,3 +3259,28 @@ fn immediate_hotkey_recording_applies_and_defers_conflict_reminder() {
     app.borrow_mut().shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn copy_history_replace_updates_bytes_and_respects_budget() {
+    let mut history = CopyHistory::default();
+    history.record(CopyHistoryEntry::text("first".to_owned(), None));
+    history.record(CopyHistoryEntry::text("second".to_owned(), None));
+    assert_eq!(history.entries.len(), 2);
+    let old_bytes = history.entries[0].stored_bytes();
+    let replacement = CopyHistoryEntry::text("edited second text".to_owned(), None);
+    let new_bytes = replacement.stored_bytes();
+    let before = history.bytes;
+    assert!(history.replace(0, replacement));
+    assert_eq!(history.entries.len(), 2);
+    assert_eq!(history.bytes, before - old_bytes + new_bytes);
+    assert_eq!(
+        history.entries[0].key(),
+        HistoryKey::Text("edited second text".to_owned())
+    );
+
+    let before = history.bytes;
+    let oversized = CopyHistoryEntry::text("x".repeat(COPY_HISTORY_MAX_BYTES + 1), None);
+    assert!(!history.replace(0, oversized));
+    assert_eq!(history.bytes, before);
+    assert!(!history.replace(9, CopyHistoryEntry::text("x".to_owned(), None)));
+}
