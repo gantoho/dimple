@@ -210,8 +210,19 @@ fn hotkey_layout_hit_tests_every_control() {
 
 #[test]
 fn settings_layout_hit_tests_every_control() {
-    assert_eq!(settings_max_scroll_px(96), 306);
-    assert_eq!(settings_max_scroll_px(144), 459);
+    let height = MAIN_CLIENT_HEIGHT_DIP;
+    let footer_top = height - FOOTER_BOTTOM_DIP - FOOTER_BUTTON_HEIGHT_DIP;
+    let viewport_bottom = footer_top - SETTINGS_FOOTER_GAP_DIP;
+    let content_height = CONTENT_TOP_DIP
+        + SETTINGS_ROW_COUNT as i32 * SETTINGS_ROW_HEIGHT_DIP
+        + (SETTINGS_GROUP_COUNT as i32 - 1) * SETTINGS_GROUP_GAP_DIP
+        + SETTINGS_BOTTOM_MARGIN_DIP;
+    let max_scroll = content_height - viewport_bottom;
+    assert_eq!(settings_max_scroll_px(96), max_scroll);
+    assert_eq!(
+        settings_max_scroll_px(144),
+        dip_px(content_height, 144) - dip_px(viewport_bottom, 144)
+    );
     let layout = settings_layout(
         SETTINGS_CLIENT_WIDTH_DIP as u32,
         SETTINGS_CLIENT_HEIGHT_DIP as u32,
@@ -305,15 +316,17 @@ fn settings_layout_hit_tests_every_control() {
     assert_eq!(layout.pin_opacity_decrease.left, 268);
     assert_eq!(layout.pin_opacity_increase.right, 370);
     // The content scrolls below the 102 DIP header and above the fixed footer
-    // inside the 480 DIP window (ADR-0053, ADR-0063).
-    assert_eq!(MAIN_CLIENT_HEIGHT_DIP, 480);
+    // plus its visible gap (ADR-0053, ADR-0063).
     assert_eq!(layout.viewport.top, 102);
-    assert_eq!(layout.viewport.bottom, 422);
+    assert_eq!(layout.viewport.bottom, viewport_bottom);
     assert_eq!(layout.scroll_px, 0);
     assert_eq!(layout.restore_defaults.left, 288);
     assert_eq!(layout.restore_defaults.right, 384);
-    assert_eq!(layout.restore_defaults.top, 434);
-    assert_eq!(layout.restore_defaults.bottom, 470);
+    assert_eq!(layout.restore_defaults.top, footer_top);
+    assert_eq!(
+        layout.restore_defaults.bottom,
+        footer_top + FOOTER_BUTTON_HEIGHT_DIP
+    );
     let restore_center = PointI::new(
         layout.restore_defaults.left + layout.restore_defaults.width() / 2,
         layout.restore_defaults.top + layout.restore_defaults.height() / 2,
@@ -323,7 +336,7 @@ fn settings_layout_hit_tests_every_control() {
         Some(SettingsControl::RestoreDefaults)
     );
     let mut seen = [false; 18];
-    for scroll in [0, 306] {
+    for scroll in [0, max_scroll] {
         let scrolled = settings_layout(
             SETTINGS_CLIENT_WIDTH_DIP as u32,
             SETTINGS_CLIENT_HEIGHT_DIP as u32,
@@ -357,7 +370,7 @@ fn settings_layout_hit_tests_every_control() {
     }
     assert!(seen.iter().all(|hit| *hit));
     assert_eq!(layout.hit_test(PointI::new(4, 4)), None);
-    assert_eq!(layout.hit_test(PointI::new(300, 500)), None);
+    assert_eq!(layout.hit_test(PointI::new(300, height + 10)), None);
     assert!(layout.autostart.bottom < layout.hide_ui.top);
     // The scroll offset is clamped to the maximum.
     let clamped = settings_layout(
@@ -366,8 +379,11 @@ fn settings_layout_hit_tests_every_control() {
         96,
         9999,
     );
-    assert_eq!(clamped.scroll_px, 306);
-    assert_eq!(clamped.autostart.bottom, layout.autostart.bottom - 306);
+    assert_eq!(clamped.scroll_px, max_scroll);
+    assert_eq!(
+        clamped.autostart.bottom,
+        layout.autostart.bottom - max_scroll
+    );
     let scaled = settings_layout(780, 450, 144, 0);
     assert_eq!(scaled.autostart.left, 24);
     assert_eq!(scaled.autostart.right, 780 - 24);
@@ -734,14 +750,18 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         96,
         0,
     );
-    // At scroll 0 the viewport bottom still shows the pin/history card
-    // clipped above the footer gap, not the page background.
-    let bottom_pixel = &settings.data()[(418 * settings.width() as usize + 200) * 4..][..3];
-    let margin_pixel = &settings.data()[(418 * settings.width() as usize + 8) * 4..][..3];
+    // At scroll 0 the viewport bottom still shows a content row clipped above
+    // the footer gap, not the page background.
+    let viewport_check_y = settings_geometry.viewport.bottom as usize - 4;
+    let bottom_pixel =
+        &settings.data()[(viewport_check_y * settings.width() as usize + 200) * 4..][..3];
+    let margin_pixel =
+        &settings.data()[(viewport_check_y * settings.width() as usize + 8) * 4..][..3];
     assert_ne!(bottom_pixel, margin_pixel);
     // A visible gap separates the clipped viewport from the footer button.
-    let gap_pixel = &settings.data()[(428 * settings.width() as usize + 200) * 4..][..3];
-    let gap_margin_pixel = &settings.data()[(428 * settings.width() as usize + 8) * 4..][..3];
+    let gap_y = settings_geometry.viewport.bottom as usize + 2;
+    let gap_pixel = &settings.data()[(gap_y * settings.width() as usize + 200) * 4..][..3];
+    let gap_margin_pixel = &settings.data()[(gap_y * settings.width() as usize + 8) * 4..][..3];
     assert_eq!(gap_pixel, gap_margin_pixel);
     // The fixed footer carries the secondary "恢复默认" button on the right.
     let restore_pixel = (settings_geometry.restore_defaults.left as usize + 12) * 4;
@@ -762,8 +782,9 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
         settings_max_scroll_px(96),
     );
     assert_accent_at(&scrolled, scrolled_geometry.exit_program);
-    let bottom_pixel = &scrolled.data()[(424 * scrolled.width() as usize + 200) * 4..][..3];
-    let margin_pixel = &scrolled.data()[(424 * scrolled.width() as usize + 8) * 4..][..3];
+    let bottom_y = scrolled_geometry.viewport.bottom as usize - 4;
+    let bottom_pixel = &scrolled.data()[(bottom_y * scrolled.width() as usize + 200) * 4..][..3];
+    let margin_pixel = &scrolled.data()[(bottom_y * scrolled.width() as usize + 8) * 4..][..3];
     assert_eq!(bottom_pixel, margin_pixel);
     // The scrollbar track/thumb is drawn in the right margin.
     let bar_index = (300 * scrolled.width() as usize + 392) * 4;

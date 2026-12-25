@@ -337,6 +337,12 @@ pub fn render_text_pin(text: &str, dpi: u32) -> Result<Bitmap, RenderError> {
         let _ = SetTextColor(memory.0, COLORREF(TEXT_COLOR));
     }
     for (index, line) in lines.iter().enumerate() {
+        // Empty logical lines still reserve a line of height, but must not be
+        // passed to DrawTextW: an empty Vec's dangling pointer is not a valid
+        // text buffer and GDI raises an access violation for it.
+        if line.is_empty() {
+            continue;
+        }
         let mut line = line.clone();
         let mut rect = RECT {
             left: padding,
@@ -837,6 +843,31 @@ mod tests {
         let wrapped = render_text_pin(&long_line, 96).expect("wrapped card");
         assert!(wrapped.height() > 3 * 20);
         assert!(wrapped.width() <= (MAX_CONTENT_WIDTH_DIP + PADDING_DIP * 2) as u32);
+    }
+
+    #[test]
+    fn renders_blank_lines_between_text_lines() {
+        let card = render_text_pin("1\n\n2", 96).expect("render text pin with blank line");
+        assert!(card.width() >= MIN_CARD_WIDTH_DIP as u32);
+        assert!(card.height() > 44);
+        assert!(card.data().chunks_exact(4).all(|pixel| pixel[3] == 255));
+
+        let html = concat!(
+            "<div style=\"color:#ffffff;background-color:#1e1e1e;font-family:Consolas;",
+            "white-space:pre;\"><div>1</div><div><br></div><div>2</div></div>"
+        );
+        let doc = RichTextDoc::from_html(html, "1\n\n2").expect("rich doc with blank line");
+        assert_eq!(doc.styled_text(), "1\n\n2");
+        let rich_card =
+            render_rich_text_pin(&doc, 96).expect("render rich text pin with blank line");
+        assert!(rich_card.width() >= MIN_CARD_WIDTH_DIP as u32);
+        assert!(rich_card.height() > 44);
+        assert!(
+            rich_card
+                .data()
+                .chunks_exact(4)
+                .all(|pixel| pixel[3] == 255)
+        );
     }
 
     #[test]
