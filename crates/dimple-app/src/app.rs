@@ -163,6 +163,11 @@ enum Effect {
         message: String,
         icon: DialogIcon,
     },
+    /// Ask before starting the detached updater for an already downloaded
+    /// release. Executed only after the App borrow is released (ADR-0066).
+    ConfirmUpdateInstall {
+        version: String,
+    },
     SaveDialog {
         owner: WindowHandle,
     },
@@ -212,7 +217,7 @@ impl std::fmt::Display for GraphicsFailure {
 
 /// Update flow state kept separate from capture and pin state. The receiver
 /// and its job handle describe the single in-flight network task; `prepared`
-/// is the verified download waiting for an idle UI before installation.
+/// is the downloaded package waiting for explicit user confirmation.
 #[derive(Default)]
 struct UpdateUiState {
     pending: Option<Receiver<UpdateOutcome>>,
@@ -220,9 +225,13 @@ struct UpdateUiState {
     /// A newer published release found by the update check (ADR-0024).
     available: Option<ReleaseInfo>,
     busy: bool,
+    /// True while `busy` denotes a download rather than a metadata check.
+    downloading: bool,
     /// Whether the in-flight update check was started silently at startup.
     check_quiet: bool,
     prepared: Option<PreparedUpdate>,
+    downloaded: u64,
+    download_total: Option<u64>,
 }
 
 /// All live pin windows and their bounded background work. Keeping these

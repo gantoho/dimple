@@ -23,8 +23,8 @@ use dimple_win::os::{local_file_timestamp, random_u64};
 use dimple_win::paths::pictures_dir;
 use dimple_win::tray::{TrayEvent, TrayHotkeys, TrayIcon, TrayMenuChoice};
 use dimple_win::window::{
-    KeyModifiers, ModalScope, Window, WindowConfig, WindowEvent, WindowEventKind, WindowKind,
-    offscreen_helper_bounds, outer_size_for_client, request_quit,
+    KeyModifiers, ModalScope, Window, WindowConfig, WindowEvent, WindowEventKind, WindowHandle,
+    WindowKind, offscreen_helper_bounds, outer_size_for_client, request_quit,
 };
 use dimple_win::{
     autostart, filedialog, history_menu, hotkey, pin, shortcuts, single_instance, text_input,
@@ -1725,6 +1725,20 @@ pub(in crate::app) fn setting_control_of(control: Option<MainControl>) -> Option
     }
 }
 
+fn dialog_owner(state: &App) -> Option<WindowHandle> {
+    if state.exiting {
+        return None;
+    }
+    // The copy history panel is topmost; own native dialogs by it while
+    // visible so the dialog is never covered (ADR-0056).
+    let history_owner = if state.history.visible {
+        state.history.handle.filter(|handle| handle.is_valid())
+    } else {
+        None
+    };
+    history_owner.or_else(|| state.shell.main_handle.filter(|_| state.shell.main_visible))
+}
+
 pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
     match effect {
         Effect::Alert {
@@ -1734,19 +1748,7 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
         } => {
             let owner = {
                 let state = app.borrow();
-                if state.exiting {
-                    None
-                } else {
-                    // The copy history panel is topmost; own native dialogs by
-                    // it while visible so the dialog is never covered (ADR-0056).
-                    let history_owner = if state.history.visible {
-                        state.history.handle.filter(|handle| handle.is_valid())
-                    } else {
-                        None
-                    };
-                    history_owner
-                        .or_else(|| state.shell.main_handle.filter(|_| state.shell.main_visible))
-                }
+                dialog_owner(&state)
             };
             {
                 let _modal = ModalScope::enter();
@@ -1755,6 +1757,47 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
             if let Some(handle) = owner {
                 let _ = handle.activate();
                 let _ = handle.focus();
+            }
+        }
+        Effect::ConfirmUpdateInstall { version } => {
+            let (owner, can_confirm) = {
+                let state = app.borrow();
+                (
+                    dialog_owner(&state),
+                    !state.exiting
+                        && state.phase == Phase::Idle
+                        && state
+                            .update
+                            .prepared
+                            .as_ref()
+                            .is_some_and(|prepared| prepared.version == version),
+                )
+            };
+            if !can_confirm {
+                return;
+            }
+            let accepted = {
+                let _modal = ModalScope::enter();
+                dialog::show_confirm(
+                    owner,
+                    "Dimple 更新",
+                    &format!("新版本 v{version} 已下载。是否立即安装并重启 Dimple？"),
+                    DialogIcon::Question,
+                )
+            };
+            if let Some(handle) = owner {
+                let _ = handle.activate();
+                let _ = handle.focus();
+            }
+            if accepted {
+                let effects = {
+                    let mut state = app.borrow_mut();
+                    state.accept_update_install(&version);
+                    state.take_effects()
+                };
+                for effect in effects {
+                    run_effect(app, effect);
+                }
             }
         }
         Effect::TrayMenu { anchor } => {

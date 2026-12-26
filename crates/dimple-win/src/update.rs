@@ -16,10 +16,11 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_LOCATION,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetTimeouts,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
@@ -39,7 +40,7 @@ pub const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 /// user sees why the previous update did not complete.
 pub const UPDATE_RESULT_FILE: &str = "update-result.txt";
 
-type BodySink<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), WinError>;
+type BodySink<'a> = &'a mut dyn FnMut(&[u8], Option<u64>) -> Result<(), WinError>;
 
 /// Path of the updater failure receipt inside the update cache directory.
 pub fn update_result_path(directory: &Path) -> PathBuf {
@@ -155,9 +156,21 @@ fn parse_release(body: &[u8], current: &str) -> Result<Option<ReleaseInfo>, WinE
 /// 5xx responses are common enough to retry (interaction spec 3.8: failures
 /// stay visible and never touch the existing installation).
 pub fn download(url: &str, dest: &Path) -> Result<(), WinError> {
+    download_with_progress(url, dest, |_, _| {})
+}
+
+/// Downloads `url` into `dest` while reporting the number of bytes written and
+/// the final response's Content-Length (when the server provides a positive
+/// value). Redirect hops are followed before progress starts; a retry restarts
+/// progress from zero, matching the bytes actually written by the new attempt.
+pub fn download_with_progress(
+    url: &str,
+    dest: &Path,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), WinError> {
     let mut last = Err(WinError::update("下载失败"));
     for attempt in 0..2 {
-        match download_once(url, dest) {
+        match download_once(url, dest, &mut progress) {
             Ok(()) => return Ok(()),
             Err(error) => last = Err(error),
         }
@@ -172,7 +185,11 @@ pub fn download(url: &str, dest: &Path) -> Result<(), WinError> {
 /// without buffering the asset in memory. Only a fully written archive is
 /// renamed over `dest`; every failure removes the partial file and leaves an
 /// earlier archive at `dest` intact.
-fn download_once(url: &str, dest: &Path) -> Result<(), WinError> {
+fn download_once(
+    url: &str,
+    dest: &Path,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(), WinError> {
     let partial = partial_download_path(dest);
     let result = (|| {
         let mut current = url.to_owned();
@@ -181,8 +198,14 @@ fn download_once(url: &str, dest: &Path) -> Result<(), WinError> {
                 WinError::update(format!("无法写入 {}：{error}", dest.display()))
             })?;
             let mut writer = LimitedWriter::new(file, MAX_UPDATE_DOWNLOAD_BYTES);
-            let (status, location) =
-                request(&current, Some(&mut |chunk| writer.write_chunk(chunk)))?;
+            let (status, location) = request(
+                &current,
+                Some(&mut |chunk, total| {
+                    writer.write_chunk(chunk)?;
+                    progress(writer.written(), total);
+                    Ok(())
+                }),
+            )?;
             if (300..400).contains(&status) {
                 let Some(location) = location else {
                     return Err(WinError::update(format!(
@@ -258,6 +281,10 @@ impl<W: Write> LimitedWriter<W> {
 
     fn into_inner(self) -> W {
         self.inner
+    }
+
+    fn written(&self) -> u64 {
+        self.written
     }
 }
 
@@ -373,7 +400,7 @@ fn get_limited(url: &str, limit: usize) -> Result<(u16, Vec<u8>), WinError> {
         let mut body = Vec::new();
         let (status, location) = request(
             &current,
-            Some(&mut |chunk| append_limited(&mut body, chunk, limit)),
+            Some(&mut |chunk, _total| append_limited(&mut body, chunk, limit)),
         )?;
         if (300..400).contains(&status) {
             if let Some(location) = location {
@@ -473,6 +500,10 @@ fn request(url: &str, mut sink: Option<BodySink<'_>>) -> Result<(u16, Option<Str
                     if (200..300).contains(&status)
                         && let Some(callback) = sink.as_deref_mut()
                     {
+                        let content_length = response_content_length(request);
+                        // Publish the total before the first chunk so the UI can
+                        // show "0%" as soon as response headers arrive.
+                        callback(&[], content_length)?;
                         let mut buffer = vec![0u8; 64 * 1024];
                         loop {
                             let mut available = 0u32;
@@ -493,7 +524,7 @@ fn request(url: &str, mut sink: Option<BodySink<'_>>) -> Result<(u16, Option<Str
                             if read == 0 {
                                 return Err(WinError::update("下载提前结束"));
                             }
-                            callback(&buffer[..read as usize])?;
+                            callback(&buffer[..read as usize], content_length)?;
                         }
                     }
                     Ok((status, location))
@@ -506,6 +537,28 @@ fn request(url: &str, mut sink: Option<BodySink<'_>>) -> Result<(u16, Option<Str
         })();
         let _ = WinHttpCloseHandle(session);
         result
+    }
+}
+
+/// Reads a positive 64-bit `Content-Length` from the final response. Missing,
+/// malformed, or zero values mean progress percentage is unavailable.
+fn response_content_length(request: *mut core::ffi::c_void) -> Option<u64> {
+    // SAFETY: The output buffer is a u64 and the API writes at most the
+    // size provided through the in/out length parameter.
+    unsafe {
+        let mut length: u64 = 0;
+        let mut size = std::mem::size_of::<u64>() as u32;
+        let mut index = 0u32;
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
+            PCWSTR::null(),
+            Some(&mut length as *mut u64 as *mut core::ffi::c_void),
+            &mut size,
+            &mut index,
+        )
+        .ok()?;
+        (length > 0).then_some(length)
     }
 }
 

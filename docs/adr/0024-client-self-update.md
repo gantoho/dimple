@@ -1,6 +1,6 @@
 # ADR-0024：客户端更新检查与自更新（v1 无网络约束的有限例外）
 
-- **状态**：已接受
+- **状态**：已接受（更新按钮文案、下载进度与安装确认时机由 [ADR-0066](0066-update-progress-and-install-choice.md) 修订）
 - **日期**：2026-12-20
 - **决策者**：项目所有者提出，编码代理实施
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[发布说明维护规范](../releases/README.md)

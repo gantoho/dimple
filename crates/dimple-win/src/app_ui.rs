@@ -629,7 +629,8 @@ pub struct SettingsWindowSurface<'a> {
     pub auto_update: bool,
     /// Version shown as the update row title, e.g. `当前版本 0.1.0`.
     pub update_title: &'a str,
-    /// Label of the update action, e.g. `检查更新` or `下载并更新 v0.2.0`.
+    /// Label of the update action, e.g. `检查更新`, `下载 v0.2.0`,
+    /// `下载 42%`, or `安装 v0.2.0`.
     pub update_label: &'a str,
     pub hovered: Option<SettingsControl>,
     pub pressed: Option<SettingsControl>,
@@ -1610,6 +1611,12 @@ fn single_center_vcenter() -> DRAW_TEXT_FORMAT {
     DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0)
 }
 
+fn single_center_vcenter_ellipsis() -> DRAW_TEXT_FORMAT {
+    DRAW_TEXT_FORMAT(
+        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_END_ELLIPSIS.0,
+    )
+}
+
 fn wrap_left_top() -> DRAW_TEXT_FORMAT {
     DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_TOP.0 | DT_WORDBREAK.0 | DT_NOPREFIX.0)
 }
@@ -1816,7 +1823,7 @@ fn draw_primary_button(
         bottom,
         font,
         col!(white),
-        single_center_vcenter(),
+        single_center_vcenter_ellipsis(),
     )
 }
 

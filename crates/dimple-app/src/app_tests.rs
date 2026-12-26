@@ -3548,6 +3548,159 @@ fn grouped_app_state_starts_with_the_documented_defaults() {
 }
 
 #[test]
+fn update_action_label_reports_progress_and_short_install_texts() {
+    let (mut app, dir) = app_for_update_test("update-label-states");
+    assert_eq!(app.update_action_label(), "检查更新");
+
+    app.update.available = Some(release_info("0.2.0"));
+    assert_eq!(app.update_action_label(), "下载 v0.2.0");
+
+    app.update.busy = true;
+    app.update.downloading = true;
+    assert_eq!(app.update_action_label(), "下载中…");
+    app.update.downloaded = 32;
+    app.update.download_total = Some(64);
+    assert_eq!(app.update_action_label(), "下载 50%");
+    app.update.downloaded = 65;
+    assert_eq!(app.update_action_label(), "下载 100%");
+
+    app.update.downloading = false;
+    assert_eq!(app.update_action_label(), "检查中…");
+    app.update.busy = false;
+    app.update.prepared = Some(PreparedUpdate {
+        version: "0.2.0".to_owned(),
+        zip: dir.join("dimple-0.2.0-windows-x64.zip"),
+        sha256_file: dir.join("dimple-0.2.0-windows-x64.zip.sha256"),
+    });
+    assert_eq!(app.update_action_label(), "安装 v0.2.0");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_progress_updates_label_and_keeps_the_task_in_flight() {
+    let (mut app, dir) = app_for_update_test("update-progress");
+    app.update.available = Some(release_info("0.2.0"));
+    app.update.busy = true;
+    app.update.downloading = true;
+    app.shell.settings = Some(app.build_settings_ui());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.update.pending = Some(receiver);
+
+    sender
+        .send(UpdateOutcome::DownloadProgress {
+            downloaded: 50,
+            total: Some(200),
+        })
+        .expect("queue update progress");
+    app.on_update_ready();
+    assert!(app.update.busy);
+    assert!(app.update.downloading);
+    assert!(app.update.pending.is_some());
+    assert_eq!(app.update.downloaded, 50);
+    assert_eq!(app.update.download_total, Some(200));
+    assert_eq!(app.update_action_label(), "下载 25%");
+    assert_eq!(
+        app.shell
+            .settings
+            .as_ref()
+            .expect("settings ui")
+            .update_label,
+        "下载 25%"
+    );
+    assert!(app.take_effects().is_empty());
+
+    sender
+        .send(UpdateOutcome::DownloadProgress {
+            downloaded: 0,
+            total: None,
+        })
+        .expect("queue unknown-length progress");
+    app.on_update_ready();
+    assert_eq!(app.update_action_label(), "下载中…");
+    assert_eq!(app.update.downloaded, 0);
+    assert_eq!(app.update.download_total, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idle_update_download_asks_for_confirmation_instead_of_installing() {
+    let (mut app, dir) = app_for_update_test("update-confirm");
+    app.update.available = Some(release_info("0.2.0"));
+    app.update.busy = true;
+    app.update.downloading = true;
+    app.update.downloaded = 200;
+    app.update.download_total = Some(200);
+    app.shell.settings = Some(app.build_settings_ui());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender
+        .send(UpdateOutcome::Download(Ok((
+            dir.join("dimple-0.2.0-windows-x64.zip"),
+            dir.join("dimple-0.2.0-windows-x64.zip.sha256"),
+        ))))
+        .expect("queue completed download");
+    app.update.pending = Some(receiver);
+
+    app.on_update_ready();
+
+    assert!(!app.exiting, "download completion must not exit the app");
+    assert!(!app.update.busy);
+    assert!(!app.update.downloading);
+    assert!(app.update.prepared.is_some());
+    assert_eq!(app.context.config.pending_update, None);
+    assert_eq!(app.update_action_label(), "安装 v0.2.0");
+    assert_eq!(
+        app.shell
+            .settings
+            .as_ref()
+            .expect("settings ui")
+            .update_label,
+        "安装 v0.2.0"
+    );
+    let effects = app.take_effects();
+    assert!(effects.iter().any(
+        |effect| matches!(effect, Effect::ConfirmUpdateInstall { version } if version == "0.2.0")
+    ));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Alert { .. }))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_or_non_idle_update_confirmation_never_starts_installation() {
+    let (mut app, dir) = app_for_update_test("update-confirm-guard");
+    app.update.prepared = Some(PreparedUpdate {
+        version: "0.2.0".to_owned(),
+        zip: dir.join("dimple-0.2.0-windows-x64.zip"),
+        sha256_file: dir.join("dimple-0.2.0-windows-x64.zip.sha256"),
+    });
+
+    app.accept_update_install("0.2.1");
+    assert!(app.update.prepared.is_some());
+    assert!(!app.exiting);
+    assert!(app.take_effects().is_empty());
+
+    app.phase = Phase::Editing;
+    app.accept_update_install("0.2.0");
+    assert!(app.update.prepared.is_some());
+    assert!(!app.exiting);
+    let effects = app.take_effects();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Alert { message, .. }
+            if message.contains("请先结束当前截图")))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn update_download_while_editing_defers_install_and_keeps_prepared() {
     let (mut app, dir) = app_for_update_test("update-deferred");
     app.phase = Phase::Editing;
@@ -3573,20 +3726,25 @@ fn update_download_while_editing_defers_install_and_keeps_prepared() {
             .as_ref()
             .is_some_and(|prepared| prepared.version == "0.2.0")
     );
-    assert_eq!(app.update_action_label(), "重启并安装 v0.2.0");
+    assert_eq!(app.update_action_label(), "安装 v0.2.0");
     assert_eq!(
         app.shell
             .settings
             .as_ref()
             .expect("settings ui")
             .update_label,
-        "重启并安装 v0.2.0"
+        "安装 v0.2.0"
     );
     let effects = app.take_effects();
     assert!(effects.iter().any(
         |effect| matches!(effect, Effect::Alert { title, message, .. }
             if title == "Dimple 更新" && message.contains("已下载"))
     ));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ConfirmUpdateInstall { .. }))
+    );
 
     // Triggering the install action during a session keeps the prepared update.
     app.on_update_action();
@@ -3634,20 +3792,25 @@ fn background_task_completion_is_consumed_while_modal_scope_is_active() {
             .as_ref()
             .is_some_and(|prepared| prepared.version == "0.2.0")
     );
-    assert_eq!(app.update_action_label(), "重启并安装 v0.2.0");
+    assert_eq!(app.update_action_label(), "安装 v0.2.0");
     assert_eq!(
         app.shell
             .settings
             .as_ref()
             .expect("settings ui")
             .update_label,
-        "重启并安装 v0.2.0"
+        "安装 v0.2.0"
     );
     let effects = app.take_effects();
     assert!(effects.iter().any(
         |effect| matches!(effect, Effect::Alert { title, message, .. }
             if title == "Dimple 更新" && message.contains("已下载"))
     ));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ConfirmUpdateInstall { .. }))
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -3686,6 +3849,9 @@ fn update_download_failure_reports_and_clears_busy() {
     app.phase = Phase::Editing;
     app.update.available = Some(release_info("0.2.0"));
     app.update.busy = true;
+    app.update.downloading = true;
+    app.update.downloaded = 128;
+    app.update.download_total = Some(200);
     let (sender, receiver) = std::sync::mpsc::channel();
     sender
         .send(UpdateOutcome::Download(Err("网络中断".to_owned())))
@@ -3695,6 +3861,10 @@ fn update_download_failure_reports_and_clears_busy() {
     assert!(!app.exiting);
     assert_eq!(app.phase, Phase::Editing);
     assert!(!app.update.busy);
+    assert!(!app.update.downloading);
+    assert_eq!(app.update.downloaded, 0);
+    assert_eq!(app.update.download_total, None);
+    assert_eq!(app.update_action_label(), "下载 v0.2.0");
     assert!(app.update.prepared.is_none());
     assert!(app.update.available.is_some());
     let effects = app.take_effects();
@@ -3710,6 +3880,9 @@ fn invalid_wake_token_does_not_mutate_pending_tasks() {
     let (mut app, dir) = app_for_update_test("wake-token");
     app.message_token = 0x1234_5678;
     app.update.busy = true;
+    app.update.downloading = true;
+    app.update.downloaded = 50;
+    app.update.download_total = Some(100);
     let (_update_sender, update_receiver) = std::sync::mpsc::channel();
     app.update.pending = Some(update_receiver);
     app.phase = Phase::Copying;
@@ -3721,6 +3894,9 @@ fn invalid_wake_token_does_not_mutate_pending_tasks() {
     app.on_app_message(0x8000 + 999, 0, 0);
     assert!(app.update.pending.is_some());
     assert!(app.update.busy);
+    assert!(app.update.downloading);
+    assert_eq!(app.update.downloaded, 50);
+    assert_eq!(app.update.download_total, Some(100));
     assert!(app.pending_copy.is_some());
     assert_eq!(app.phase, Phase::Copying);
     assert!(app.take_effects().is_empty());
@@ -3798,14 +3974,14 @@ fn update_worker_spawn_failure_clears_busy_state_and_reports() {
 
     assert!(!app.update.busy);
     assert!(app.update.pending.is_none());
-    assert_eq!(app.update_action_label(), "下载并更新 v0.2.0");
+    assert_eq!(app.update_action_label(), "下载 v0.2.0");
     assert_eq!(
         app.shell
             .settings
             .as_ref()
             .expect("settings ui")
             .update_label,
-        "下载并更新 v0.2.0"
+        "下载 v0.2.0"
     );
     let effects = app.take_effects();
     assert!(effects.iter().any(

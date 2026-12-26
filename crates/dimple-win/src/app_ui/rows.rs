@@ -611,7 +611,7 @@ pub(super) fn draw_option_row(
 }
 
 /// Row whose right side carries a filled accent pill button (e.g. 检查更新 /
-/// 下载并更新 vX.Y.Z) instead of a switch.
+/// 下载 vX.Y.Z / 安装 vX.Y.Z) instead of a switch.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_action_row(
     dc: HDC,

@@ -139,7 +139,8 @@ jobs:
         run: |
           $manifest = Get-Content 'Cargo.toml' -Raw
           if ($manifest -notmatch '(?m)^version = "([^"]+)"') { throw 'version not found in Cargo.toml' }
-          $tag = "v$($Matches[1])"
+          $version = $Matches[1]
+          $tag = "v$version"
           $notesPath = "docs/releases/$tag.md"
           if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf)) {
             throw "missing release notes for $tag at $notesPath"

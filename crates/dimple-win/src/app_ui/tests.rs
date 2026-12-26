@@ -2,6 +2,14 @@
 use super::*;
 
 #[test]
+fn primary_button_text_uses_single_line_end_ellipsis() {
+    let format = single_center_vcenter_ellipsis();
+    assert_ne!(format.0 & DT_END_ELLIPSIS.0, 0);
+    assert_eq!(format.0 & DT_CENTER.0, DT_CENTER.0);
+    assert_eq!(format.0 & DT_SINGLELINE.0, DT_SINGLELINE.0);
+}
+
+#[test]
 fn tab_bar_layout_hit_tests_every_tab_and_scales_with_dpi() {
     let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
     assert_eq!(tabs.bar.left, 16);

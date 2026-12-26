@@ -39,8 +39,8 @@ cargo test --workspace --locked -- --ignored --test-threads=1 --nocapture
 
 | ID | 结果 | 实际观察与证据 |
 | --- | --- | --- |
-| T-03 | 自动通过（真实网络待复核） | `update_download_while_editing_defers_install_and_keeps_prepared` 增加设置页 `update_label` 断言并通过：Selecting/Editing/Copying/Saving 阶段下载完成不打断会话、不丢文档，结束后可“重启并安装”。真实 GitHub Release 下载完成时机未在本机注入（当前无更高版本资产）。 |
-| T-04 | 部分通过 | 原生“Dimple 启动”模态弹窗显示期间注入全局 `Alt+Q`：关闭弹窗后未出现 `Dimple 截图` 窗口（模态期间热键被忽略）；`Esc` 只关闭模态、应用继续存活；托盘/主窗口仍可经 `--settings` 到达。队列保活/模态过滤单测通过。新增 `app::tests::background_task_completion_is_consumed_while_modal_scope_is_active` 通过：`ModalScope` 生效期间更新下载完成消息仍被消费（`pending_update` 清空、`update_busy=false`、按钮与设置标签为“重启并安装 v0.2.0”）。真实保存对话框打开期间后台任务完成、托盘/贴图/历史弹出菜单期间按全局热键的实机回归仍待手测。 |
+| T-03 | 自动通过（真实网络待复核） | `update_download_while_editing_defers_install_and_keeps_prepared` 增加设置页 `update_label` 断言并通过：Selecting/Editing/Copying/Saving 阶段下载完成不打断会话、不丢文档，结束后按钮显示“安装 v0.2.0”并由用户点击安装。下载完成不再自动退出；真实 GitHub Release 进度文案与确认框 Yes/No 交互待手测。 |
+| T-04 | 部分通过 | 原生“Dimple 启动”模态弹窗显示期间注入全局 `Alt+Q`：关闭弹窗后未出现 `Dimple 截图` 窗口（模态期间热键被忽略）；`Esc` 只关闭模态、应用继续存活；托盘/主窗口仍可经 `--settings` 到达。队列保活/模态过滤单测通过。`background_task_completion_is_consumed_while_modal_scope_is_active` 通过：`ModalScope` 生效期间更新下载完成消息仍被消费（`pending_update` 清空、`update_busy=false`、按钮与设置标签为“安装 v0.2.0”）。真实保存对话框打开期间后台任务完成、托盘/贴图/历史弹出菜单期间按全局热键的实机回归仍待手测。 |
 | T-05 | 通过 | ① `schema_version: 2`：启动弹出“Dimple 启动”提示“配置文件来自更高版本（schema_version 2），本次以默认设置启动，未修改原配置。”，配置文件 SHA256 与测试前一致；六项热键与托盘正常注册。② `settings.json` 为不可读目录：弹出“无法读取配置文件（PermissionDenied），本次以默认设置启动。”，路径类型与内容未被改写，托盘/热键仍正常注册。测试后已恢复原配置。 |
 | T-06 | 部分通过 | 新增 `dimple-render gpu::tests::{falls_back_to_warp_when_hardware_creation_fails, reports_both_driver_errors_when_warp_fails_too}` 通过：硬件创建失败时回退 WARP（`is_software()==true`），硬件与 WARP 均失败时返回 `DeviceUnavailable` 且保留双方原因；既有 `can_create_a_warp_device_stack` 在当前参考机真实创建 WARP 设备通过。真实 TDR/设备移除、硬件适配器实际创建失败注入与运行中 WARP 失效需专项测试机（E6），未执行。 |
 | T-07 | 部分通过 | 新增 ignored `dimple-win window::tests::display_and_dpi_messages_are_queued_for_overlay_windows` 通过：向真实隐藏 Overlay/Toolbar/Pin/Canvas/HistoryPanel 窗口发送 `WM_DISPLAYCHANGE` 与 `WM_DPICHANGED`（120 DPI），均入队产生 `DisplayChanged` / `DpiChanged { dpi: 120 }`；配合 `app::tests::display_or_dpi_change_during_copy_or_save_clears_real_capture` 覆盖 Copying/Saving 收到事件后清空真实 capture 且迟到完成不复活编辑。通过系统设置实际修改分辨率/DPI 与混合 DPI 场景仍待手测（E1/E5）。 |
@@ -51,6 +51,8 @@ cargo test --workspace --locked -- --ignored --test-threads=1 --nocapture
 
 T-01/T-02 阻塞：经 GitHub API 查询最新 Release 仍为 v0.1.8（低于本机 v0.1.9），需先发布 v0.1.9 真实资产后再执行端到端更新与只读目录失败回执验证。
 
+补充更新进度验证（ADR-0066）：本机用临时示例连接真实 GitHub Release，`download_with_progress` 对 629,376 字节 zip 收到 108 次回调并读到 Content-Length 总量，完成后无 `.part` 残留；设置页百分比文案和空闲确认框 Yes/No 的真实界面点击仍待按 §2 手测。
+
 ## 2. 功能回归清单（发布前人工过一遍）
 
 - [ ] 托盘左键显示主窗口；右键菜单顺序为“显示主窗口 / 截图 / 将剪贴板内容贴图 / 复制历史 / 设置… / 快捷键一览子菜单 / 退出”；根菜单逐项可用，子菜单全部快捷键只读且完整（ADR-0039）；开机自启写入/取消
@@ -60,7 +62,7 @@ T-01/T-02 阻塞：经 GitHub API 查询最新 Release 仍为 v0.1.8（低于本
 - [ ] 复制（DIBV5+PNG、序号保护）、保存（目录记忆）、贴图（缩放/菜单/多贴图）
 - [ ] 贴图缩放后台渲染（ADR-0042）：大图连续滚轮缩放时主窗口与其他贴图仍可交互、连击步进不丢失、松手停在最新比例；边缘/角拖拽跟随指针；缩放渲染期间关闭贴图、切换显示器/DPI、进入贴图编辑不会回弹旧比例或旧帧
 - [ ] 取消语义：Esc 分层、右键取消手势、焦点/拓扑变化自动取消
-- [ ] 更新：检查/下载/替换/重启、失败提示、启动时检查开关
+- [ ] 更新（ADR-0024、ADR-0066）：检查 / 下载中百分比 / 下载完成不自动安装 / 空闲确认框选择“是”安装并重启或“否”保留“安装 vX.Y.Z”按钮 / 非空闲仅提示待安装 / 失败提示 / 启动时检查开关
 - [ ] 设置页“恢复默认”（ADR-0063）：修改多项设置并开启开机自启后点击底栏“恢复默认”，全部设置页字段恢复默认并持久化，六项热键、更新器状态与最近取色不变；底栏按钮在顶部/底部滚动位置始终可见可点，`Tab` 焦点循环包含“恢复默认”且不改变滚动位置；模拟开机自启或配置写入失败时回滚旧值并用原生弹窗说明
 - [ ] 复制历史浮层：托盘“复制历史”打开全屏半透明浮层、最多 16 条列表、点击图片/文字预览、删除单条/两步清空与取消、点击背景关闭、显式贴图成功/重复/失败、隐藏与恢复规则、深浅主题/DPI/显示变化、退出清理（详见第 6 节）
 - [ ] 历史文字再次编辑（ADR-0064）：全屏“编辑”按钮、右键“编辑文字”与 `F2` 进入编辑卡片，原生多行输入法/选择/复制粘贴/撤销/换行/滚动正常，`Ctrl+Enter` 原地保存并刷新预览、`Esc` 取消，空/未修改/重复合并/超预算与图片条目无编辑入口（详见 6.1）
@@ -169,4 +171,3 @@ T-01/T-02 阻塞：经 GitHub API 查询最新 Release 仍为 v0.1.8（低于本
 | 参考卡片与录制/状态共存 | 录制中、待保存、保存失败等状态区文本显示时参考卡片下移避让状态区且不遮挡底栏；状态消失后卡片恢复扩展；滚轮滚动不提交、不取消录制、不改写配置；录键盘时滚轮不干扰录制 | ⏳ 待手测 |
 | 紧凑布局与热键标题 | 主窗口客户区 `300 × 456` DIP；首页主操作卡与主按钮、快捷键页五行热键标题（“截图热键”“贴图热键”“历史热键”“窗口热键”“关闭贴图”完整显示）与设置页四行选项/更新卡片/底栏间距紧凑且无重叠裁切；皮肤样式与配色不变（ADR-0040、ADR-0041） | ⏳ 待手测 |
 | 深浅主题与 DPI | 参考卡片与托盘子菜单在浅色/深色主题、100%/150% DPI 下文字可读、省略号与滚动条正常，无重叠或溢出 | ⏳ 待手测 |
-
