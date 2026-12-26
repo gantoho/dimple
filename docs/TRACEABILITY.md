@@ -4,7 +4,7 @@
 | --- | --- |
 | 状态 | 持续维护（架构评审 F-13/F-14/F-15 证据链） |
 | 更新日期 | 2026-12-26 |
-| 基线 | v0.1.9 工作区（`Cargo.toml`） |
+| 基线 | v0.1.10 工作区（`Cargo.toml`） |
 | 上游 | [交互规范](INTERACTION_SPEC.md)、[架构设计](ARCHITECTURE.md)、[Windows 兼容性规范](WINDOWS_COMPATIBILITY.md)、[手动测试矩阵](MANUAL_TESTING.md) |
 
 本表把规范条款映射到自动测试、桌面依赖测试与手测条目，避免“CI 绿但桌面路径未验证”。

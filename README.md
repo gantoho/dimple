@@ -31,7 +31,7 @@
 - [实施计划](docs/IMPLEMENTATION_PLAN.md)：M0–M20 里程碑、风险登记和每阶段退出条件；当前实现状态以[架构设计 §1.1](docs/ARCHITECTURE.md#11-当前实现现状单一事实源)为准。
 - [规范条款追溯表](docs/TRACEABILITY.md)：交互规范/架构条款 → 自动测试、桌面测试与手测用例的追踪入口。
 - [Windows 安装程序](docs/installer.md)：Inno Setup 安装/升级/卸载契约、本地构建、冒烟测试和发布资产。
-- [发布说明维护规范](docs/releases/README.md)：按版本独立维护的发布正文、模板与发布门禁；当前版本见 [v0.1.9 发布说明](docs/releases/v0.1.9.md)。
+- [发布说明维护规范](docs/releases/README.md)：按版本独立维护的发布正文、模板与发布门禁；当前版本见 [v0.1.10 发布说明](docs/releases/v0.1.10.md)。
 - [M0 验证记录](docs/M0_REPORT.md)：已实现的工程部分、实测数据、M0 退出条件对照和未覆盖的环境项。
 - [ADR-0001：截图模式识别并选中顶层窗口](docs/adr/0001-top-level-window-auto-region.md)：窗口自动识别的范围、快照数据和手势规则。
 - [ADR-0018：主窗口暗黑主题与双热键布局](docs/adr/0018-main-window-dark-theme-and-dual-hotkey-layout.md)：系统主题跟随、标题栏回退、快捷键页双字段与 300 DIP 布局。

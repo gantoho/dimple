@@ -153,6 +153,24 @@ jobs:
           if (-not $changes.Success -or $changes.Groups[1].Value -notmatch '(?m)^\s*-\s+\S') {
             throw "$notesPath must contain at least one bullet under '## 本次更新'"
           }
+          $readme = Get-Content 'README.md' -Raw -Encoding UTF8
+          if ($readme -notmatch [regex]::Escape("docs/releases/$tag.md")) {
+            throw "README.md must link the current release notes docs/releases/$tag.md"
+          }
+          $rc = Get-Content 'crates/dimple-app/windows/dimple.rc' -Raw -Encoding UTF8
+          $parts = @($version -split '\.')
+          if ($parts.Count -ne 3) { throw "version must have three numeric segments: $version" }
+          $numericVersion = "$($parts[0]),$($parts[1]),$($parts[2]),0"
+          foreach ($field in @('FILEVERSION', 'PRODUCTVERSION')) {
+            if ($rc -notmatch [regex]::Escape("$field $numericVersion")) {
+              throw "dimple.rc $field must match Cargo.toml version $numericVersion"
+            }
+          }
+          foreach ($field in @('FileVersion', 'ProductVersion')) {
+            if ($rc -notmatch [regex]::Escape("VALUE `"$field`", `"$version`"")) {
+              throw "dimple.rc $field string must match Cargo.toml version $version"
+            }
+          }
           Write-Output "versioned release notes OK: $notesPath"
 
       - name: Format

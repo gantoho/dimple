@@ -209,13 +209,15 @@ mod tests {
     }
 
     fn write_record(logger: &FileLogger, message: &str) {
-        let args = format_args!("{message}");
-        let record = Record::builder()
-            .args(args)
-            .level(log::Level::Info)
-            .target("dimple-test")
-            .build();
-        logger.log(&record);
+        // Keep `format_args!` in the call expression: its temporary arguments
+        // cannot outlive a local binding on older compilers (MSRV 1.88).
+        logger.log(
+            &Record::builder()
+                .args(format_args!("{message}"))
+                .level(log::Level::Info)
+                .target("dimple-test")
+                .build(),
+        );
     }
 
     #[test]
