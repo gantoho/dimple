@@ -60,6 +60,11 @@ const FOOTER_BOTTOM_DIP: i32 = 10;
 const ROW_HEIGHT_DIP: i32 = 48;
 const HOME_ROW_HEIGHT_DIP: i32 = 72;
 const SETTINGS_ROW_HEIGHT_DIP: i32 = 48;
+/// Hotkey-page cards grouped by purpose, matching the settings-page visual
+/// grammar (ADR-0068). Ranges index the six fixed hotkey rows in order.
+const HOTKEY_GROUP_COUNT: usize = 4;
+const HOTKEY_GROUP_GAP_DIP: i32 = 8;
+const HOTKEY_GROUP_RANGES: [(usize, usize); HOTKEY_GROUP_COUNT] = [(0, 1), (1, 3), (3, 5), (5, 6)];
 /// Number of newest copy-history entries shown on the home page (ADR-0067).
 pub const HOME_RECENT_COUNT: usize = 3;
 const HOME_SECTION_GAP_DIP: i32 = 14;
@@ -452,7 +457,7 @@ pub struct HotkeyLayout {
     pub open_settings_hotkey_title: RectI,
     pub shortcuts: RectI,
     pub restore_defaults: RectI,
-    pub group_card: RectI,
+    pub group_cards: [RectI; HOTKEY_GROUP_COUNT],
     hotkey_cards: [RectI; 6],
 }
 
@@ -925,22 +930,32 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
     let mut cards = [RectI::new(left, row_top, left, row_top); 6];
     let mut keys = [RectI::new(left, row_top, left, row_top); 6];
     let mut titles = [RectI::new(left, row_top, left, row_top); 6];
-    for index in 0..6 {
-        let top = row_top + index as i32 * row_height;
-        let card = RectI::new(left, top, right, top + row_height);
-        cards[index] = card;
-        let key_right = (card.right - dip_px(CARD_CONTROL_INSET_DIP, dpi)).max(card.left);
-        let key_left = (key_right - keycap_width).max(card.left);
-        let key_top = card.top + (row_height - keycap_height).max(0) / 2;
-        keys[index] = RectI::new(
-            key_left,
-            key_top,
-            key_left + keycap_width,
-            key_top + keycap_height,
-        );
-        let title_left = card.left + padding + tile + label_gap;
-        let title_right = (key_left - label_gap).max(title_left);
-        titles[index] = RectI::new(title_left, card.top, title_right, card.bottom);
+    let mut group_cards = [RectI::new(left, row_top, left, row_top); HOTKEY_GROUP_COUNT];
+    let mut top = row_top;
+    let group_gap = dip_px(HOTKEY_GROUP_GAP_DIP, dpi);
+    for (group_index, (start, end)) in HOTKEY_GROUP_RANGES.into_iter().enumerate() {
+        if group_index > 0 {
+            top += group_gap;
+        }
+        let group_top = top;
+        for index in start..end {
+            let card = RectI::new(left, top, right, top + row_height);
+            cards[index] = card;
+            let key_right = (card.right - dip_px(CARD_CONTROL_INSET_DIP, dpi)).max(card.left);
+            let key_left = (key_right - keycap_width).max(card.left);
+            let key_top = card.top + (row_height - keycap_height).max(0) / 2;
+            keys[index] = RectI::new(
+                key_left,
+                key_top,
+                key_left + keycap_width,
+                key_top + keycap_height,
+            );
+            let title_left = card.left + padding + tile + label_gap;
+            let title_right = (key_left - label_gap).max(title_left);
+            titles[index] = RectI::new(title_left, card.top, title_right, card.bottom);
+            top += row_height;
+        }
+        group_cards[group_index] = RectI::new(left, group_top, right, top);
     }
     let [
         hotkey,
@@ -958,7 +973,6 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
         close_pins_hotkey_title,
         open_settings_hotkey_title,
     ] = titles;
-    let group_card = RectI::new(left, row_top, right, row_top + 6 * row_height);
     let footer_top = footer_top(height, dpi);
     let button_height = dip_px(FOOTER_BUTTON_HEIGHT_DIP, dpi);
     // Footer entries (ADR-0048): native shortcut reference on the left,
@@ -990,7 +1004,7 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
         open_settings_hotkey_title,
         shortcuts,
         restore_defaults,
-        group_card,
+        group_cards,
         hotkey_cards: cards,
     }
 }
@@ -2361,7 +2375,9 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
         ),
     ];
     let gap = dip_px(CARD_LABEL_GAP_DIP, dpi);
-    draw_group_card(dc, layout.group_card, unit)?;
+    for group in layout.group_cards {
+        draw_group_card(dc, group, unit)?;
+    }
     for (index, row) in hotkey_rows.into_iter().enumerate() {
         let (
             title,

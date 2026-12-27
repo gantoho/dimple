@@ -194,18 +194,24 @@ fn hotkey_layout_hit_tests_every_control() {
     assert_eq!(layout.row_card(0).right, MAIN_CLIENT_WIDTH_DIP - 16);
     assert_eq!(layout.row_card(0).top, 102);
     assert_eq!(layout.row_card(0).bottom, 150);
-    assert_eq!(layout.row_card(4).top, 294);
-    assert_eq!(layout.row_card(4).bottom, 342);
-    assert_eq!(layout.row_card(5).top, 342);
-    assert_eq!(layout.row_card(5).bottom, 390);
-    assert_eq!(layout.group_card.left, 16);
-    assert_eq!(layout.group_card.right, MAIN_CLIENT_WIDTH_DIP - 16);
-    assert_eq!(layout.group_card.top, 102);
-    assert_eq!(layout.group_card.bottom, 390);
-    for index in 1..6 {
+    assert_eq!(layout.row_card(1).top, 158);
+    assert_eq!(layout.row_card(1).bottom, 206);
+    assert_eq!(layout.row_card(2).top, 206);
+    assert_eq!(layout.row_card(2).bottom, 254);
+    assert_eq!(layout.row_card(3).top, 262);
+    assert_eq!(layout.row_card(3).bottom, 310);
+    assert_eq!(layout.row_card(4).top, 310);
+    assert_eq!(layout.row_card(4).bottom, 358);
+    assert_eq!(layout.row_card(5).top, 366);
+    assert_eq!(layout.row_card(5).bottom, 414);
+    assert_eq!(layout.group_cards[0], RectI::new(16, 102, 384, 150));
+    assert_eq!(layout.group_cards[1], RectI::new(16, 158, 384, 254));
+    assert_eq!(layout.group_cards[2], RectI::new(16, 262, 384, 358));
+    assert_eq!(layout.group_cards[3], RectI::new(16, 366, 384, 414));
+    for index in 1..layout.group_cards.len() {
         assert_eq!(
-            layout.row_card(index).top,
-            layout.row_card(index - 1).bottom
+            layout.group_cards[index].top,
+            layout.group_cards[index - 1].bottom + 8
         );
     }
     assert_eq!(layout.hotkey_title.left, 72);
@@ -221,12 +227,12 @@ fn hotkey_layout_hit_tests_every_control() {
     assert_eq!(layout.hotkey.height(), 32);
     assert_eq!(layout.hotkey.top, 110);
     assert_eq!(layout.hotkey.bottom, 142);
-    assert_eq!(layout.pin_hotkey.top, 158);
-    assert_eq!(layout.history_hotkey.top, 206);
-    assert_eq!(layout.toggle_main_hotkey.top, 254);
-    assert_eq!(layout.close_pins_hotkey.top, 302);
-    assert_eq!(layout.open_settings_hotkey.top, 350);
-    assert_eq!(layout.open_settings_hotkey.bottom, 382);
+    assert_eq!(layout.pin_hotkey.top, 166);
+    assert_eq!(layout.history_hotkey.top, 214);
+    assert_eq!(layout.toggle_main_hotkey.top, 270);
+    assert_eq!(layout.close_pins_hotkey.top, 318);
+    assert_eq!(layout.open_settings_hotkey.top, 374);
+    assert_eq!(layout.open_settings_hotkey.bottom, 406);
     for control in [
         HotkeyControl::Hotkey,
         HotkeyControl::PinHotkey,
@@ -265,8 +271,9 @@ fn hotkey_layout_hit_tests_every_control() {
     assert_eq!(scaled.hotkey.height(), 48);
     assert_eq!(scaled.row_card(0).left, 24);
     assert_eq!(scaled.row_card(0).right, 756);
-    assert_eq!(scaled.pin_hotkey.top, scaled.hotkey.top + 72);
+    assert_eq!(scaled.pin_hotkey.top, scaled.hotkey.top + 84);
     assert_eq!(scaled.history_hotkey.top, scaled.pin_hotkey.top + 72);
+    assert_eq!(scaled.group_cards[1].top - scaled.group_cards[0].bottom, 12);
     let center = PointI::new(
         scaled.hotkey.left + scaled.hotkey.width() / 2,
         scaled.hotkey.top + scaled.hotkey.height() / 2,
