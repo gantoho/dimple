@@ -687,7 +687,7 @@ fn is_managed_temp_path(path: &Path) -> bool {
 fn pending_save_cleanup_path(content: &[u8]) -> Option<PathBuf> {
     let candidate =
         |path: PathBuf| (path.is_absolute() && is_managed_temp_path(&path)).then_some(path);
-    if let Some(path) = decode_path_bytes(content).and_then(&candidate) {
+    if let Some(path) = decode_path_bytes(content).and_then(candidate) {
         return Some(path);
     }
     std::str::from_utf8(content)

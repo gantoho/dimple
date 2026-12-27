@@ -17,7 +17,9 @@ use dimple_render::{
     GpuContext, MAX_TEXT_PIN_CHARS, MAX_TEXT_PIN_LINES, OverlayRenderer, OverlayScene,
     measure_text, rasterize_annotations,
 };
-use dimple_win::app_ui::{MainTab, hotkey_layout, tab_bar_layout};
+use dimple_win::app_ui::{
+    HOME_RECENT_COUNT, MainAction, MainTab, RecentCopyKind, hotkey_layout, tab_bar_layout,
+};
 use dimple_win::hotkey::HotkeyBinding;
 use dimple_win::monitor::MonitorInfo;
 use dimple_win::os::ComApartment;
@@ -2512,6 +2514,55 @@ fn history_image(first: u64, bytes: usize) -> CopyHistoryEntry {
 
 fn history_text(text: &str) -> CopyHistoryEntry {
     CopyHistoryEntry::text(text.to_owned(), None)
+}
+
+#[test]
+fn home_recent_views_expose_only_type_metadata_for_newest_three_entries() {
+    let (mut app, dir) = app_for_update_test("home-recent-views");
+    app.history.store.record(history_image(1, 10));
+    app.history.store.record(history_text("secret words"));
+    app.history.store.record(history_image(2, 10));
+    app.history.store.record(history_text("last"));
+
+    let views = app.home_recent_views(HOME_RECENT_COUNT);
+    assert_eq!(views.len(), 3);
+    assert_eq!(views[0].kind, RecentCopyKind::Text);
+    assert_eq!(views[0].title, "文字 · 4 字");
+    assert!(!views[0].title.contains("last"));
+    assert_eq!(views[1].kind, RecentCopyKind::Image);
+    assert_eq!(views[1].title, "图片 · 2 × 2");
+    assert_eq!(views[2].kind, RecentCopyKind::Text);
+    assert_eq!(views[2].title, "文字 · 12 字");
+    assert!(!views[2].title.contains("secret words"));
+    assert!(app.home_recent_views(0).is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn home_recent_action_selects_the_clicked_history_entry_and_ignores_invalid_indices() {
+    let (mut app, dir) = app_for_update_test("home-recent-open");
+    app.history.store.record(history_image(1, 10));
+    app.history.store.record(history_text("first"));
+    app.history.store.record(history_text("second"));
+    let target = app.history.store.key_at(2).expect("third history entry");
+
+    app.invoke_main_action(MainAction::OpenRecent(2));
+    assert_eq!(app.history.selected.as_ref(), Some(&target));
+    assert_eq!(app.history.scroll, 2);
+
+    app.invoke_main_action(MainAction::OpenRecent(9));
+    assert_eq!(app.history.selected.as_ref(), Some(&target));
+    assert_eq!(app.history.scroll, 2);
+
+    app.history.selected = None;
+    app.history.scroll = 0;
+    app.phase = Phase::Editing;
+    app.invoke_main_action(MainAction::OpenRecent(0));
+    assert!(app.history.selected.is_none());
+    assert_eq!(app.history.scroll, 0);
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

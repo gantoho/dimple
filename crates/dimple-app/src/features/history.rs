@@ -10,12 +10,12 @@ use dimple_render::{
 };
 use dimple_win::app_ui::{
     CompactClipboardSurface, HISTORY_PREVIEW_ZOOM_STEP, HISTORY_THUMBNAIL_AREA_HEIGHT_DIP,
-    HistoryAction, HistoryPanelRow, HistoryPanelSurface, HistoryPreviewContent,
-    clamp_history_preview_pan, clamp_history_preview_zoom, compact_clipboard_bounds_for,
-    compact_clipboard_bounds_near, compact_clipboard_layout, history_edit_background,
-    history_edit_layout, history_edit_text_color, history_panel_layout, history_preview_fit_rect,
-    history_preview_viewport, history_scrollbar_geometry, render_compact_clipboard,
-    render_history_panel,
+    HOME_RECENT_COUNT, HistoryAction, HistoryPanelRow, HistoryPanelSurface, HistoryPreviewContent,
+    RecentCopyKind, RecentCopyView, clamp_history_preview_pan, clamp_history_preview_zoom,
+    compact_clipboard_bounds_for, compact_clipboard_bounds_near, compact_clipboard_layout,
+    history_edit_background, history_edit_layout, history_edit_text_color, history_panel_layout,
+    history_preview_fit_rect, history_preview_viewport, history_scrollbar_geometry,
+    render_compact_clipboard, render_history_panel,
 };
 use dimple_win::capture_gdi::capture_monitor;
 use dimple_win::clipboard::{self, ClipboardContent, ClipboardImageData, PublishError};
@@ -404,6 +404,43 @@ fn upscale_blurred_backdrop(source: &Bitmap, width: u32, height: u32) -> Result<
 }
 
 impl App {
+    /// Type-only summaries of the newest in-memory copy-history entries shown
+    /// on the home page (ADR-0067). Text content is never copied into the
+    /// view; only the character count and image dimensions are exposed.
+    pub(in crate::app) fn home_recent_views(&self, limit: usize) -> Vec<RecentCopyView> {
+        self.history
+            .store
+            .entries
+            .iter()
+            .take(limit.min(HOME_RECENT_COUNT))
+            .map(|entry| match entry {
+                CopyHistoryEntry::Image { fingerprint, .. } => RecentCopyView {
+                    kind: RecentCopyKind::Image,
+                    title: format!("图片 · {} × {}", fingerprint.width, fingerprint.height),
+                },
+                CopyHistoryEntry::Text { text, .. } => RecentCopyView {
+                    kind: RecentCopyKind::Text,
+                    title: format!("文字 · {} 字", text.chars().count()),
+                },
+            })
+            .collect()
+    }
+
+    /// Opens the existing history panel with the clicked recent entry
+    /// selected, so the pointer shortcut lands on the requested item even in
+    /// the one-row compact clipboard panel.
+    pub(in crate::app) fn open_history_entry(&mut self, index: usize) {
+        if self.exiting || self.phase != Phase::Idle {
+            return;
+        }
+        let Some(key) = self.history.store.key_at(index) else {
+            return;
+        };
+        self.history.selected = Some(key);
+        self.history.scroll = index;
+        self.open_history_panel();
+    }
+
     pub(in crate::app) fn open_history_panel(&mut self) {
         if self.exiting || self.phase != Phase::Idle {
             return;
@@ -947,6 +984,7 @@ impl App {
         }
         self.restore_history_focus();
         self.invalidate_history_panel();
+        self.invalidate_main();
         log::info!("history text edit committed");
     }
 
@@ -1213,6 +1251,7 @@ impl App {
             self.reposition_history_panel();
         }
         self.invalidate_history_panel();
+        self.invalidate_main();
         log::info!("copy history cleared");
     }
 
@@ -1256,6 +1295,7 @@ impl App {
             self.reposition_history_panel();
         }
         self.invalidate_history_panel();
+        self.invalidate_main();
         log::info!("copy history entry deleted; remaining {remaining}");
     }
 
@@ -2109,6 +2149,7 @@ impl App {
             self.sync_history_thumbnails();
             self.invalidate_history_panel();
         }
+        self.invalidate_main();
     }
 
     /// Starts dragging the history/compact scrollbar thumb or jumps to the

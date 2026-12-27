@@ -8,7 +8,7 @@ use dimple_core::{PointI, RectI};
 use dimple_render::clear_text_raster_cache;
 use dimple_render::overlay::{normalize_loupe_zoom, stepped_loupe_zoom};
 use dimple_win::app_ui::{
-    HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
+    HOME_RECENT_COUNT, HeaderSurface, HotkeyControl, HotkeyWindowSurface, MAIN_CLIENT_HEIGHT_DIP,
     MAIN_CLIENT_WIDTH_DIP, MainAction, MainControl, MainTab, MainWindowSurface,
     SETTINGS_SCROLL_STEP_DIP, SettingsControl, SettingsWindowSurface, WindowAction,
     header_actions_layout, hotkey_layout, main_layout, render_hotkey_window, render_main_window,
@@ -1112,6 +1112,9 @@ impl App {
     pub(in crate::app) fn invoke_main_action(&mut self, action: MainAction) {
         match action {
             MainAction::StartCapture => self.start_capture(),
+            MainAction::PinClipboard => self.try_pin_from_clipboard(),
+            MainAction::OpenHistory => self.open_history_panel(),
+            MainAction::OpenRecent(index) => self.open_history_entry(index),
         }
     }
 
@@ -1127,9 +1130,12 @@ impl App {
             return Some(MainControl::Window(action));
         }
         match self.shell.active_tab {
-            MainTab::Home => main_layout(size.width, size.height, dpi)
-                .hit_test(point)
-                .map(MainControl::Home),
+            MainTab::Home => {
+                let recent_count = self.history.store.len().min(HOME_RECENT_COUNT);
+                main_layout(size.width, size.height, dpi)
+                    .hit_test_with_recent(point, recent_count)
+                    .map(MainControl::Home)
+            }
             MainTab::Hotkey => {
                 self.shell.settings.as_ref()?;
                 hotkey_layout(size.width, size.height, dpi)
@@ -1172,6 +1178,17 @@ impl App {
         let header = self.header_surface();
         let frame = match self.shell.active_tab {
             MainTab::Home => {
+                let pin_hotkey = self
+                    .hotkeys
+                    .pin
+                    .map(|binding| binding.to_string())
+                    .unwrap_or_else(|| "未设置".to_owned());
+                let history_hotkey = self
+                    .hotkeys
+                    .history
+                    .map(|binding| binding.to_string())
+                    .unwrap_or_else(|| "未设置".to_owned());
+                let recent_copies = self.home_recent_views(HOME_RECENT_COUNT);
                 let surface = MainWindowSurface {
                     width: size.width,
                     height: size.height,
@@ -1181,6 +1198,9 @@ impl App {
                     hovered: home_action_of(self.shell.main_hovered),
                     pressed: home_action_of(self.shell.main_pressed),
                     focused: home_action_of(self.shell.main_focused),
+                    quick_pin_hotkey: &pin_hotkey,
+                    quick_history_hotkey: &history_hotkey,
+                    recent_copies: &recent_copies,
                 };
                 render_main_window(&surface)
             }

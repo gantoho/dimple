@@ -105,14 +105,66 @@ fn main_layout_hit_tests_actions_and_scales_with_dpi() {
     assert_eq!(layout.hero.right, MAIN_CLIENT_WIDTH_DIP - 16);
     assert_eq!(layout.hero.top, 102);
     assert_eq!(layout.hero.bottom, 174);
+    assert_eq!(layout.quick_label.left, 24);
+    assert_eq!(layout.quick_label.top, 188);
+    assert_eq!(layout.quick_label.bottom, 206);
+    assert_eq!(layout.quick_card.top, 212);
+    assert_eq!(layout.quick_card.bottom, 316);
+    assert_eq!(layout.quick_pin.top, 212);
+    assert_eq!(layout.quick_pin.bottom, 264);
+    assert_eq!(layout.quick_history.top, 264);
+    assert_eq!(layout.quick_history.bottom, 316);
+    assert_eq!(layout.quick_card.left, 16);
+    assert_eq!(layout.quick_card.right, MAIN_CLIENT_WIDTH_DIP - 16);
+    assert_eq!(layout.recent_label.top, 330);
+    assert_eq!(layout.recent_label.bottom, 348);
+    assert_eq!(layout.recent_rows[0].top, 354);
+    assert_eq!(layout.recent_rows[0].bottom, 402);
+    assert_eq!(layout.recent_rows[2].top, 450);
+    assert_eq!(layout.recent_rows[2].bottom, 498);
+    assert_eq!(layout.recent_card.bottom, 498);
+    assert_eq!(home_recent_card_rect(&layout, 0, 96).height(), 84);
+    assert_eq!(home_recent_card_rect(&layout, 1, 96).height(), 48);
+    assert_eq!(home_recent_card_rect(&layout, 3, 96).height(), 144);
     let center = PointI::new(
         layout.start.left + layout.start.width() / 2,
         layout.start.top + layout.start.height() / 2,
     );
     assert_eq!(layout.hit_test(center), Some(MainAction::StartCapture));
+    for action in [
+        MainAction::PinClipboard,
+        MainAction::OpenHistory,
+        MainAction::OpenRecent(0),
+        MainAction::OpenRecent(1),
+        MainAction::OpenRecent(2),
+    ] {
+        let rect = layout.rect(action);
+        let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
+        assert_eq!(layout.hit_test(center), Some(action));
+    }
+    let first_recent = layout.rect(MainAction::OpenRecent(0));
+    let second_recent = layout.rect(MainAction::OpenRecent(1));
+    let first_center = PointI::new(
+        first_recent.left + first_recent.width() / 2,
+        first_recent.top + first_recent.height() / 2,
+    );
+    let second_center = PointI::new(
+        second_recent.left + second_recent.width() / 2,
+        second_recent.top + second_recent.height() / 2,
+    );
+    assert_eq!(layout.hit_test_with_recent(first_center, 0), None);
+    assert_eq!(
+        layout.hit_test_with_recent(first_center, 1),
+        Some(MainAction::OpenRecent(0))
+    );
+    assert_eq!(layout.hit_test_with_recent(second_center, 1), None);
+    assert_eq!(
+        layout.hit_test_with_recent(second_center, 2),
+        Some(MainAction::OpenRecent(1))
+    );
     assert_eq!(layout.hit_test(PointI::new(2, 2)), None);
     assert_eq!(layout.hit_test(PointI::new(100, 140)), None);
-    assert_eq!(layout.hit_test(PointI::new(100, 400)), None);
+    assert_eq!(layout.hit_test(PointI::new(100, 520)), None);
 
     let scaled = main_layout(600, 420, 144);
     assert_eq!(scaled.hero.left, 24);
@@ -123,6 +175,12 @@ fn main_layout_hit_tests_actions_and_scales_with_dpi() {
     assert_eq!(scaled.start.height(), 48);
     assert_eq!(scaled.hero_title.left, 117);
     assert!(scaled.hero.bottom > scaled.hero.top);
+    assert_eq!(scaled.quick_card.left, 24);
+    assert_eq!(scaled.quick_card.right, 576);
+    assert_eq!(scaled.quick_pin.height(), 78);
+    assert_eq!(scaled.quick_history.height(), 78);
+    assert_eq!(scaled.recent_rows[0].top, 531);
+    assert_eq!(scaled.recent_rows[2].bottom, 747);
 }
 
 #[test]
@@ -498,7 +556,7 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         MainControl::last_for_tab(MainTab::Home),
-        MainControl::Home(MainAction::StartCapture)
+        MainControl::Home(MainAction::OpenHistory)
     );
     assert_eq!(
         MainControl::Tab(MainTab::Home).next_in_tab(MainTab::Home, false),
@@ -506,7 +564,7 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         MainControl::Tab(MainTab::Home).next_in_tab(MainTab::Home, true),
-        MainControl::Home(MainAction::StartCapture)
+        MainControl::Home(MainAction::OpenHistory)
     );
     assert_eq!(
         MainControl::Tab(MainTab::Hotkey).next_in_tab(MainTab::Home, false),
@@ -526,11 +584,27 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         MainControl::Home(MainAction::StartCapture).next_in_tab(MainTab::Home, false),
+        MainControl::Home(MainAction::PinClipboard)
+    );
+    assert_eq!(
+        MainControl::Home(MainAction::PinClipboard).next_in_tab(MainTab::Home, false),
+        MainControl::Home(MainAction::OpenHistory)
+    );
+    assert_eq!(
+        MainControl::Home(MainAction::OpenHistory).next_in_tab(MainTab::Home, false),
         MainControl::Tab(MainTab::Home)
     );
     assert_eq!(
         MainControl::Home(MainAction::StartCapture).next_in_tab(MainTab::Home, true),
         MainControl::Window(WindowAction::Exit)
+    );
+    assert_eq!(
+        MainControl::Home(MainAction::PinClipboard).next_in_tab(MainTab::Home, true),
+        MainControl::Home(MainAction::StartCapture)
+    );
+    assert_eq!(
+        MainControl::Home(MainAction::OpenHistory).next_in_tab(MainTab::Home, true),
+        MainControl::Home(MainAction::PinClipboard)
     );
     assert_eq!(
         MainControl::Window(WindowAction::HideToTray).next_in_tab(MainTab::Home, true),
@@ -595,7 +669,7 @@ fn sample_header(active_tab: MainTab) -> HeaderSurface {
     }
 }
 
-fn sample_main_surface() -> MainWindowSurface {
+fn sample_main_surface_with_recent(recent_copies: &[RecentCopyView]) -> MainWindowSurface<'_> {
     MainWindowSurface {
         width: MAIN_CLIENT_WIDTH_DIP as u32,
         height: MAIN_CLIENT_HEIGHT_DIP as u32,
@@ -605,7 +679,14 @@ fn sample_main_surface() -> MainWindowSurface {
         hovered: Some(MainAction::StartCapture),
         pressed: None,
         focused: Some(MainAction::StartCapture),
+        quick_pin_hotkey: "Alt+E",
+        quick_history_hotkey: "Alt+V",
+        recent_copies,
     }
+}
+
+fn sample_main_surface() -> MainWindowSurface<'static> {
+    sample_main_surface_with_recent(&[])
 }
 
 pub(super) fn assert_accent_pixel(bitmap: &Bitmap, x: usize, y: usize) {
@@ -810,6 +891,39 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
     assert_eq!(
         settings_geometry.exit_action.width(),
         MAIN_CLIENT_WIDTH_DIP - 32
+    );
+}
+
+#[test]
+fn renders_home_quick_actions_and_up_to_three_recent_copies() {
+    let recent = vec![
+        RecentCopyView {
+            kind: RecentCopyKind::Image,
+            title: "图片 · 1920 × 1080".to_owned(),
+        },
+        RecentCopyView {
+            kind: RecentCopyKind::Text,
+            title: "文字 · 42 字".to_owned(),
+        },
+        RecentCopyView {
+            kind: RecentCopyKind::Text,
+            title: "文字 · 3 字".to_owned(),
+        },
+    ];
+    let mut surface = sample_main_surface_with_recent(&recent);
+    surface.hovered = Some(MainAction::OpenRecent(1));
+    surface.pressed = Some(MainAction::PinClipboard);
+    surface.focused = Some(MainAction::OpenHistory);
+    let frame = render_main_window(&surface).expect("render populated home");
+    assert_eq!(
+        (frame.width(), frame.height()),
+        (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
+    );
+
+    let empty = render_main_window(&sample_main_surface()).expect("render empty recent home");
+    assert_eq!(
+        (empty.width(), empty.height()),
+        (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
     );
 }
 

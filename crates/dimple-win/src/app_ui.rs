@@ -60,6 +60,17 @@ const FOOTER_BOTTOM_DIP: i32 = 10;
 const ROW_HEIGHT_DIP: i32 = 48;
 const HOME_ROW_HEIGHT_DIP: i32 = 72;
 const SETTINGS_ROW_HEIGHT_DIP: i32 = 48;
+/// Number of newest copy-history entries shown on the home page (ADR-0067).
+pub const HOME_RECENT_COUNT: usize = 3;
+const HOME_SECTION_GAP_DIP: i32 = 14;
+const HOME_SECTION_HEIGHT_DIP: i32 = 18;
+const HOME_SECTION_BODY_GAP_DIP: i32 = 6;
+const HOME_SECTION_INSET_DIP: i32 = 8;
+const HOME_QUICK_ROW_HEIGHT_DIP: i32 = 52;
+const HOME_RECENT_ROW_HEIGHT_DIP: i32 = 48;
+const HOME_RECENT_EMPTY_HEIGHT_DIP: i32 = 84;
+const HOME_QUICK_HOTKEY_WIDTH_DIP: i32 = 112;
+const HOME_QUICK_HOTKEY_HEIGHT_DIP: i32 = 28;
 /// Gap between settings section cards.
 const SETTINGS_GROUP_GAP_DIP: i32 = 8;
 /// Number of settings rows and section cards (ADR-0053).
@@ -293,10 +304,34 @@ impl MainTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MainAction {
     StartCapture,
+    PinClipboard,
+    OpenHistory,
+    OpenRecent(usize),
 }
 
 impl MainAction {
-    pub const ALL: [MainAction; 1] = [MainAction::StartCapture];
+    pub const ALL: [MainAction; 6] = [
+        MainAction::StartCapture,
+        MainAction::PinClipboard,
+        MainAction::OpenHistory,
+        MainAction::OpenRecent(0),
+        MainAction::OpenRecent(1),
+        MainAction::OpenRecent(2),
+    ];
+}
+
+/// Type-only representation of one copy-history entry on the home page
+/// (ADR-0067). It never contains text content or a decoded image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecentCopyKind {
+    Image,
+    Text,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentCopyView {
+    pub kind: RecentCopyKind,
+    pub title: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -304,24 +339,48 @@ pub struct MainLayout {
     pub start: RectI,
     pub hero_title: RectI,
     hero: RectI,
+    pub quick_label: RectI,
+    pub quick_card: RectI,
+    pub quick_pin: RectI,
+    pub quick_history: RectI,
+    pub recent_label: RectI,
+    pub recent_card: RectI,
+    pub recent_rows: [RectI; HOME_RECENT_COUNT],
 }
 
 impl MainLayout {
     pub fn rect(&self, action: MainAction) -> RectI {
         match action {
             MainAction::StartCapture => self.start,
+            MainAction::PinClipboard => self.quick_pin,
+            MainAction::OpenHistory => self.quick_history,
+            MainAction::OpenRecent(index) => self
+                .recent_rows
+                .get(index)
+                .copied()
+                .unwrap_or(RectI::default()),
         }
     }
 
     pub fn hit_test(&self, point: PointI) -> Option<MainAction> {
-        MainAction::ALL
-            .into_iter()
-            .find(|action| self.rect(*action).contains_point(point))
+        self.hit_test_with_recent(point, HOME_RECENT_COUNT)
+    }
+
+    /// Hit-tests only the recent rows that currently exist, so an empty slot
+    /// never behaves like a clickable control.
+    pub fn hit_test_with_recent(&self, point: PointI, recent_count: usize) -> Option<MainAction> {
+        MainAction::ALL.into_iter().find(|action| {
+            let available = match action {
+                MainAction::OpenRecent(index) => *index < recent_count.min(HOME_RECENT_COUNT),
+                _ => true,
+            };
+            available && self.rect(*action).contains_point(point)
+        })
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct MainWindowSurface {
+pub struct MainWindowSurface<'a> {
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
@@ -330,6 +389,9 @@ pub struct MainWindowSurface {
     pub hovered: Option<MainAction>,
     pub pressed: Option<MainAction>,
     pub focused: Option<MainAction>,
+    pub quick_pin_hotkey: &'a str,
+    pub quick_history_hotkey: &'a str,
+    pub recent_copies: &'a [RecentCopyView],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -648,13 +710,15 @@ pub enum MainControl {
 
 const HEADER_CONTROL_COUNT: usize = 5;
 
-const HOME_ORDER: [MainControl; 6] = [
+const HOME_ORDER: [MainControl; 8] = [
     MainControl::Tab(MainTab::Home),
     MainControl::Tab(MainTab::Hotkey),
     MainControl::Tab(MainTab::Settings),
     MainControl::Window(WindowAction::HideToTray),
     MainControl::Window(WindowAction::Exit),
     MainControl::Home(MainAction::StartCapture),
+    MainControl::Home(MainAction::PinClipboard),
+    MainControl::Home(MainAction::OpenHistory),
 ];
 
 const HOTKEY_ORDER: [MainControl; 12] = [
@@ -770,12 +834,74 @@ pub fn main_layout(width: u32, _height: u32, dpi: u32) -> MainLayout {
         start_left + start_width,
         start_top + start_height,
     );
+    let section_left = (left + dip_px(HOME_SECTION_INSET_DIP, dpi)).min(right);
+    let quick_label_top = hero.bottom + dip_px(HOME_SECTION_GAP_DIP, dpi);
+    let quick_label = RectI::new(
+        section_left,
+        quick_label_top,
+        right,
+        quick_label_top + dip_px(HOME_SECTION_HEIGHT_DIP, dpi),
+    );
+    let quick_top = quick_label.bottom + dip_px(HOME_SECTION_BODY_GAP_DIP, dpi);
+    let quick_row_height = dip_px(HOME_QUICK_ROW_HEIGHT_DIP, dpi);
+    let quick_pin = RectI::new(left, quick_top, right, quick_top + quick_row_height);
+    let quick_history = RectI::new(
+        left,
+        quick_pin.bottom,
+        right,
+        quick_pin.bottom + quick_row_height,
+    );
+    let quick_card = RectI::new(left, quick_top, right, quick_history.bottom);
+    let recent_label_top = quick_card.bottom + dip_px(HOME_SECTION_GAP_DIP, dpi);
+    let recent_label = RectI::new(
+        section_left,
+        recent_label_top,
+        right,
+        recent_label_top + dip_px(HOME_SECTION_HEIGHT_DIP, dpi),
+    );
+    let recent_top = recent_label.bottom + dip_px(HOME_SECTION_BODY_GAP_DIP, dpi);
+    let recent_row_height = dip_px(HOME_RECENT_ROW_HEIGHT_DIP, dpi);
+    let mut recent_rows = [RectI::new(left, recent_top, right, recent_top); HOME_RECENT_COUNT];
+    for (index, row) in recent_rows.iter_mut().enumerate() {
+        let top = recent_top + index as i32 * recent_row_height;
+        *row = RectI::new(left, top, right, top + recent_row_height);
+    }
+    let recent_card = RectI::new(
+        left,
+        recent_top,
+        right,
+        recent_rows[HOME_RECENT_COUNT - 1].bottom,
+    );
 
     MainLayout {
         start,
         hero_title,
         hero,
+        quick_label,
+        quick_card,
+        quick_pin,
+        quick_history,
+        recent_label,
+        recent_card,
+        recent_rows,
     }
+}
+
+/// Height-fitted recent-copy card: fixed empty state or one 48-DIP row per
+/// actual entry, never taller than the three-entry layout reservation.
+fn home_recent_card_rect(layout: &MainLayout, recent_count: usize, dpi: u32) -> RectI {
+    let count = recent_count.min(HOME_RECENT_COUNT);
+    let bottom = if count == 0 {
+        layout.recent_card.top + dip_px(HOME_RECENT_EMPTY_HEIGHT_DIP, dpi)
+    } else {
+        layout.recent_rows[count - 1].bottom
+    };
+    RectI::new(
+        layout.recent_card.left,
+        layout.recent_card.top,
+        layout.recent_card.right,
+        bottom,
+    )
 }
 
 fn footer_top(height: u32, dpi: u32) -> i32 {
@@ -1110,6 +1236,7 @@ struct Fonts {
     status: OwnedFont,
     caption: OwnedFont,
     keycap: OwnedFont,
+    section: OwnedFont,
 }
 
 impl Fonts {
@@ -1125,6 +1252,7 @@ impl Fonts {
             status: create_font(11.5, FW_NORMAL, unit)?,
             caption: create_font(10.5, FW_SEMIBOLD, unit)?,
             keycap: create_font(13.0, FW_SEMIBOLD, unit)?,
+            section: create_font(12.0, FW_SEMIBOLD, unit)?,
         })
     }
 }
@@ -1948,7 +2076,7 @@ fn downsample_canvas(canvas: &mut DibCanvas, width: u32, height: u32) -> Result<
     Bitmap::from_bgra8(width, height, data).map_err(|_| WinError::invalid("app ui bitmap"))
 }
 
-pub fn render_main_window(surface: &MainWindowSurface) -> Result<Bitmap, WinError> {
+pub fn render_main_window(surface: &MainWindowSurface<'_>) -> Result<Bitmap, WinError> {
     set_palette(surface.theme);
     if surface.width == 0 || surface.height == 0 {
         return Err(WinError::invalid("main window bitmap dimensions"));
@@ -1998,6 +2126,143 @@ pub fn render_main_window(surface: &MainWindowSurface) -> Result<Bitmap, WinErro
         start_focused,
         &fonts.label,
     )?;
+
+    // Home quick actions and recent copies (ADR-0067).
+    draw_text_ss(
+        dc,
+        "快捷操作",
+        ss(layout.quick_label.left),
+        ss(layout.quick_label.top),
+        ss(layout.quick_label.right),
+        ss(layout.quick_label.bottom),
+        &fonts.section,
+        col!(text_secondary),
+        single_left_vcenter(),
+    )?;
+    draw_group_card(dc, layout.quick_card, unit)?;
+    let control_inset = dip_px(CARD_CONTROL_INSET_DIP, dpi);
+    let quick_key_width = dip_px(HOME_QUICK_HOTKEY_WIDTH_DIP, dpi);
+    let quick_key_height = dip_px(HOME_QUICK_HOTKEY_HEIGHT_DIP, dpi);
+    let quick_rows = [
+        (
+            MainAction::PinClipboard,
+            layout.quick_pin,
+            RowGlyph::Pin,
+            TINT_VIOLET,
+            "贴图剪贴板",
+            "把剪贴板内容贴到屏幕上",
+            surface.quick_pin_hotkey,
+        ),
+        (
+            MainAction::OpenHistory,
+            layout.quick_history,
+            RowGlyph::History,
+            TINT_TEAL,
+            "复制历史",
+            "查看并复用最近复制的内容",
+            surface.quick_history_hotkey,
+        ),
+    ];
+    for (action, row, glyph, tint, title, subtitle, hotkey) in quick_rows {
+        let key_right = row.right - control_inset;
+        let key_left = key_right - quick_key_width;
+        let key_top = row.top + (row.height() - quick_key_height).max(0) / 2;
+        let key_rect = RectI::new(key_left, key_top, key_right, key_top + quick_key_height);
+        let hovered = surface.hovered == Some(action);
+        let pressed = surface.pressed == Some(action) && hovered;
+        let focused = surface.focused == Some(action);
+        draw_list_row(
+            dc,
+            row,
+            key_left - gap,
+            unit,
+            &fonts,
+            glyph,
+            tint,
+            title,
+            &fonts.row_title,
+            subtitle,
+            col!(text_secondary),
+            hovered,
+            pressed,
+            focused,
+        )?;
+        draw_shortcut_pill(dc, key_rect, unit, hotkey, &fonts.caption)?;
+    }
+
+    draw_text_ss(
+        dc,
+        "最近复制",
+        ss(layout.recent_label.left),
+        ss(layout.recent_label.top),
+        ss(layout.recent_label.right),
+        ss(layout.recent_label.bottom),
+        &fonts.section,
+        col!(text_secondary),
+        single_left_vcenter(),
+    )?;
+    let recent_count = surface.recent_copies.len().min(HOME_RECENT_COUNT);
+    if recent_count > 0 {
+        draw_text_ss(
+            dc,
+            "点击条目打开",
+            ss(layout.recent_label.left),
+            ss(layout.recent_label.top),
+            ss(layout.recent_label.right),
+            ss(layout.recent_label.bottom),
+            &fonts.row_sub,
+            col!(text_secondary),
+            single_right_vcenter_ellipsis(),
+        )?;
+    }
+    let recent_card = home_recent_card_rect(&layout, recent_count, dpi);
+    draw_group_card(dc, recent_card, unit)?;
+    if recent_count == 0 {
+        draw_text_ss(
+            dc,
+            "还没有最近复制的内容",
+            ss(recent_card.left),
+            ss(recent_card.top),
+            ss(recent_card.right),
+            ss(recent_card.bottom),
+            &fonts.status,
+            col!(text_secondary),
+            single_center_vcenter_ellipsis(),
+        )?;
+    } else {
+        for (index, view) in surface
+            .recent_copies
+            .iter()
+            .take(HOME_RECENT_COUNT)
+            .enumerate()
+        {
+            let row = layout.recent_rows[index];
+            let action = MainAction::OpenRecent(index);
+            let hovered = surface.hovered == Some(action);
+            let pressed = surface.pressed == Some(action) && hovered;
+            let focused = surface.focused == Some(action);
+            let (glyph, tint) = match view.kind {
+                RecentCopyKind::Image => (RowGlyph::Capture, TINT_BLUE),
+                RecentCopyKind::Text => (RowGlyph::Clipboard, TINT_AMBER),
+            };
+            draw_list_row(
+                dc,
+                row,
+                row.right - control_inset,
+                unit,
+                &fonts,
+                glyph,
+                tint,
+                &view.title,
+                &fonts.row_title,
+                "",
+                col!(text_secondary),
+                hovered,
+                pressed,
+                focused,
+            )?;
+        }
+    }
 
     downsample_canvas(&mut canvas, surface.width, surface.height)
 }
@@ -2670,7 +2935,7 @@ pub use header::{
 };
 use rows::{
     RowGlyph, draw_action_row, draw_group_card, draw_hotkey_keycap, draw_list_row, draw_option_row,
-    draw_stepper_row,
+    draw_shortcut_pill, draw_stepper_row,
 };
 
 pub use history::{

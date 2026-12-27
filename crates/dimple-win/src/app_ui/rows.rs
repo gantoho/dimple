@@ -503,6 +503,48 @@ pub(super) fn draw_list_row(
     )
 }
 
+/// Small read-only shortcut pill used by the home quick-action rows
+/// (ADR-0067). It shows the current effective binding or "未设置".
+pub(super) fn draw_shortcut_pill(
+    dc: HDC,
+    rect: RectI,
+    unit: f32,
+    label: &str,
+    font: &OwnedFont,
+) -> Result<(), WinError> {
+    if rect.is_empty() || rect.width() <= 0 || rect.height() <= 0 {
+        return Ok(());
+    }
+    let left = ss(rect.left);
+    let top = ss(rect.top);
+    let right = ss(rect.right);
+    let bottom = ss(rect.bottom);
+    let radius = (bottom - top) as f32 * 0.5;
+    fill_round_rect_ss(dc, left, top, right, bottom, radius, col!(button_bg))?;
+    stroke_round_rect_ss(
+        dc,
+        left,
+        top,
+        right,
+        bottom,
+        radius,
+        col!(button_border),
+        (1.0 * unit).round().max(1.0) as i32,
+    )?;
+    let pad = (7.0 * unit).round() as i32;
+    draw_text_ss(
+        dc,
+        label,
+        left + pad,
+        top,
+        (right - pad).max(left + pad),
+        bottom,
+        font,
+        col!(text_secondary),
+        single_center_vcenter_ellipsis(),
+    )
+}
+
 /// Pill toggle switch used by settings rows (replaces the old checkbox).
 fn draw_switch(
     dc: HDC,
