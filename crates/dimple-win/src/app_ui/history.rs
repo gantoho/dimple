@@ -32,8 +32,6 @@ const COMPACT_CLIPBOARD_FOOTER_HEIGHT_DIP: i32 = 18;
 const COMPACT_CLIPBOARD_FOOTER_GAP_DIP: i32 = 6;
 const COMPACT_CLIPBOARD_MAX_VISIBLE_ROWS: usize = 5;
 const COMPACT_CLIPBOARD_EMPTY_ROWS: usize = 2;
-const COMPACT_CLIPBOARD_CLEAR_WIDTH_DIP: i32 = 60;
-const COMPACT_CLIPBOARD_CLOSE_WIDTH_DIP: i32 = 48;
 const HISTORY_OVERLAY_MARGIN_DIP: i32 = 16;
 const HISTORY_CARD_GAP_DIP: i32 = 12;
 const HISTORY_LIST_PADDING_DIP: i32 = 12;
@@ -52,16 +50,8 @@ const HISTORY_PREVIEW_HEADER_GAP_DIP: i32 = 8;
 const HISTORY_PREVIEW_STATUS_DIP: i32 = 20;
 const HISTORY_PREVIEW_SECTION_GAP_DIP: i32 = 8;
 const HISTORY_BUTTON_HEIGHT_DIP: i32 = 32;
-const HISTORY_CLEAR_WIDTH_DIP: i32 = 92;
-const HISTORY_CLOSE_WIDTH_DIP: i32 = 56;
 const HISTORY_ACTION_GAP_DIP: i32 = 8;
-const HISTORY_ZOOM_BUTTON_WIDTH_DIP: i32 = 30;
-const HISTORY_ZOOM_VALUE_WIDTH_DIP: i32 = 52;
 const HISTORY_ZOOM_GAP_DIP: i32 = 4;
-const HISTORY_COPY_WIDTH_DIP: i32 = 56;
-const HISTORY_EDIT_WIDTH_DIP: i32 = 56;
-const HISTORY_DELETE_WIDTH_DIP: i32 = 68;
-const HISTORY_PIN_WIDTH_DIP: i32 = 78;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoryAction {
@@ -248,6 +238,8 @@ pub fn history_panel_layout(
     dpi: u32,
     entry_count: usize,
     scroll: usize,
+    clear_confirm: bool,
+    preview_zoom: f32,
 ) -> HistoryPanelLayout {
     let dpi = dpi.max(96);
     let width_i = i32::try_from(width).unwrap_or(0).max(0);
@@ -258,8 +250,13 @@ pub fn history_panel_layout(
     let header_height = dip_px(HISTORY_HEADER_HEIGHT_DIP, dpi);
     let header_gap = dip_px(HISTORY_HEADER_GAP_DIP, dpi);
     let action_gap = dip_px(HISTORY_ACTION_GAP_DIP, dpi);
-    let close_width = dip_px(HISTORY_CLOSE_WIDTH_DIP, dpi);
-    let clear_width = dip_px(HISTORY_CLEAR_WIDTH_DIP, dpi);
+    let close_width = dip_px(fit_content_button_width_dip("关闭", dpi), dpi);
+    let clear_label = if clear_confirm {
+        "确认清空？"
+    } else {
+        "清空"
+    };
+    let clear_width = dip_px(fit_content_button_width_dip(clear_label, dpi), dpi);
 
     let left = margin.min(width_i);
     let right = (width_i - margin).max(left);
@@ -317,12 +314,15 @@ pub fn history_panel_layout(
     let status_height = dip_px(HISTORY_PREVIEW_STATUS_DIP, dpi);
     let section_gap = dip_px(HISTORY_PREVIEW_SECTION_GAP_DIP, dpi);
     let button_height = dip_px(HISTORY_BUTTON_HEIGHT_DIP, dpi);
-    let delete_width = dip_px(HISTORY_DELETE_WIDTH_DIP, dpi);
-    let pin_width = dip_px(HISTORY_PIN_WIDTH_DIP, dpi);
-    let zoom_button_width = dip_px(HISTORY_ZOOM_BUTTON_WIDTH_DIP, dpi);
-    let zoom_value_width = dip_px(HISTORY_ZOOM_VALUE_WIDTH_DIP, dpi);
+    let delete_width = dip_px(fit_content_button_width_dip("删除", dpi), dpi);
+    let pin_width = dip_px(fit_content_button_width_dip("贴图", dpi), dpi);
+    let zoom_out_width = dip_px(symbol_button_width_dip("-", dpi), dpi);
+    let zoom_in_width = dip_px(symbol_button_width_dip("+", dpi), dpi);
+    let zoom_label = format!("{}%", history_preview_zoom_percent(preview_zoom));
+    let zoom_value_width = dip_px(fit_content_button_width_dip(&zoom_label, dpi), dpi);
     let zoom_gap = dip_px(HISTORY_ZOOM_GAP_DIP, dpi);
-    let copy_width = dip_px(HISTORY_COPY_WIDTH_DIP, dpi);
+    let copy_width = dip_px(fit_content_button_width_dip("复制", dpi), dpi);
+    let edit_width = dip_px(fit_content_button_width_dip("编辑", dpi), dpi);
     let preview_inner_left = (preview_rect.left + preview_padding).min(preview_rect.right);
     let inner_right = (preview_rect.right - preview_padding).max(preview_inner_left);
     let action_bottom = (preview_rect.bottom - preview_padding).max(preview_rect.top);
@@ -342,15 +342,14 @@ pub fn history_panel_layout(
         )
     };
     let zoom_out_left = preview_inner_left;
-    let zoom_out_button = clamp_left_button(zoom_out_left, zoom_out_left + zoom_button_width);
+    let zoom_out_button = clamp_left_button(zoom_out_left, zoom_out_left + zoom_out_width);
     let zoom_reset_left = zoom_out_button.right + zoom_gap;
     let zoom_reset_button = clamp_left_button(zoom_reset_left, zoom_reset_left + zoom_value_width);
     let zoom_in_left = zoom_reset_button.right + zoom_gap;
-    let zoom_in_button = clamp_left_button(zoom_in_left, zoom_in_left + zoom_button_width);
+    let zoom_in_button = clamp_left_button(zoom_in_left, zoom_in_left + zoom_in_width);
     let copy_left = zoom_in_button.right + action_gap;
     let copy_button = clamp_left_button(copy_left, copy_left + copy_width);
     let edit_left = copy_button.right + action_gap;
-    let edit_width = dip_px(HISTORY_EDIT_WIDTH_DIP, dpi);
     let edit_button = clamp_left_button(edit_left, edit_left + edit_width);
     let status_bottom = (action_top - section_gap).max(preview_rect.top);
     let status_top = (status_bottom - status_height).max(preview_rect.top);
@@ -555,6 +554,7 @@ pub fn compact_clipboard_layout(
     dpi: u32,
     entry_count: usize,
     scroll: usize,
+    clear_confirm: bool,
 ) -> HistoryPanelLayout {
     let dpi = dpi.max(96);
     let width_i = i32::try_from(width).unwrap_or(0).max(0);
@@ -566,8 +566,13 @@ pub fn compact_clipboard_layout(
     let footer_gap = dip_px(COMPACT_CLIPBOARD_FOOTER_GAP_DIP, dpi);
     let footer_height = dip_px(COMPACT_CLIPBOARD_FOOTER_HEIGHT_DIP, dpi);
     let action_gap = dip_px(6, dpi);
-    let close_width = dip_px(COMPACT_CLIPBOARD_CLOSE_WIDTH_DIP, dpi);
-    let clear_width = dip_px(COMPACT_CLIPBOARD_CLEAR_WIDTH_DIP, dpi);
+    let close_width = dip_px(fit_content_button_width_dip("关闭", dpi), dpi);
+    let clear_label = if clear_confirm {
+        "确认清空？"
+    } else {
+        "清空"
+    };
+    let clear_width = dip_px(fit_content_button_width_dip(clear_label, dpi), dpi);
 
     let inner_left = (list_rect.left + padding).min(list_rect.right);
     let inner_right = (list_rect.right - padding).max(list_rect.left);
@@ -730,6 +735,7 @@ fn draw_history_button(
     let right = ss(rect.right);
     let bottom = ss(rect.bottom);
     let radius = 8.0 * unit;
+    let (label_left, label_right) = button_label_horizontal_bounds(left, right, unit);
     if primary {
         let (background, text_color) = if !enabled {
             (col!(button_pressed_bg), col!(text_disabled))
@@ -746,13 +752,13 @@ fn draw_history_button(
         return draw_text_ss(
             dc,
             label,
-            left,
+            label_left,
             top,
-            right,
+            label_right,
             bottom,
             &fonts.label,
             text_color,
-            single_center_vcenter(),
+            single_center_vcenter_ellipsis(),
         );
     }
     let background = if !enabled {
@@ -792,13 +798,13 @@ fn draw_history_button(
     draw_text_ss(
         dc,
         label,
-        left,
+        label_left,
         top,
-        right,
+        label_right,
         bottom,
         &fonts.label,
         text_color,
-        single_center_vcenter(),
+        single_center_vcenter_ellipsis(),
     )
 }
 
@@ -1523,6 +1529,7 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
         dpi,
         surface.row_count,
         surface.scroll,
+        surface.clear_confirm,
     );
 
     let draw_contents = |dc: HDC| -> Result<(), WinError> {
@@ -1862,6 +1869,8 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
         dpi,
         surface.row_count,
         surface.scroll,
+        surface.clear_confirm,
+        surface.preview_zoom,
     );
 
     let draw_contents = |dc: HDC| -> Result<(), WinError> {
@@ -2295,13 +2304,21 @@ mod tests {
 
     #[test]
     fn history_panel_layout_hit_tests_controls_rows_and_scroll() {
-        let layout = history_panel_layout(1280, 720, 96, 16, 5);
+        let layout = history_panel_layout(1280, 720, 96, 16, 5, false, 1.0);
         assert_eq!(layout.visible_rows(), 4);
         assert_eq!(layout.row_start(), 5);
-        assert_eq!(layout.clear_button.left, 1096);
-        assert_eq!(layout.clear_button.right, 1188);
-        assert_eq!(layout.close_button.left, 1196);
+        let close_width = dip_px(fit_content_button_width_dip("关闭", 96), 96);
+        let clear_width = dip_px(fit_content_button_width_dip("清空", 96), 96);
+        assert_eq!(layout.close_button.width(), close_width);
         assert_eq!(layout.close_button.right, 1252);
+        assert_eq!(layout.close_button.left, 1252 - close_width);
+        assert_eq!(layout.clear_button.width(), clear_width);
+        assert_eq!(layout.clear_button.right, layout.close_button.left - 8);
+        assert_eq!(
+            layout.clear_button.left,
+            layout.clear_button.right - clear_width
+        );
+        assert_eq!(layout.clear_button.width(), close_width);
         assert_eq!(layout.clear_button.top, 28);
         assert_eq!(layout.clear_button.height(), 32);
         assert_eq!(layout.list_rect.left, 884);
@@ -2319,20 +2336,34 @@ mod tests {
         assert_eq!(layout.preview_image_rect.bottom, 620);
         assert_eq!(layout.preview_status_rect.top, 628);
         assert_eq!(layout.preview_status_rect.bottom, 648);
+        let zoom_out_width = dip_px(symbol_button_width_dip("-", 96), 96);
+        let zoom_in_width = dip_px(symbol_button_width_dip("+", 96), 96);
+        let zoom_label = format!("{}%", history_preview_zoom_percent(1.0));
+        let zoom_reset_width = dip_px(fit_content_button_width_dip(&zoom_label, 96), 96);
+        let copy_width = dip_px(fit_content_button_width_dip("复制", 96), 96);
+        let edit_width = dip_px(fit_content_button_width_dip("编辑", 96), 96);
+        let delete_width = dip_px(fit_content_button_width_dip("删除", 96), 96);
+        let pin_width = dip_px(fit_content_button_width_dip("贴图", 96), 96);
         assert_eq!(layout.zoom_out_button.left, 32);
-        assert_eq!(layout.zoom_out_button.right, 62);
-        assert_eq!(layout.zoom_reset_button.left, 66);
-        assert_eq!(layout.zoom_reset_button.right, 118);
-        assert_eq!(layout.zoom_in_button.left, 122);
-        assert_eq!(layout.zoom_in_button.right, 152);
-        assert_eq!(layout.copy_button.left, 160);
-        assert_eq!(layout.copy_button.right, 216);
-        assert_eq!(layout.edit_button.left, 224);
-        assert_eq!(layout.edit_button.right, 280);
-        assert_eq!(layout.delete_button.left, 702);
-        assert_eq!(layout.delete_button.right, 770);
-        assert_eq!(layout.pin_button.left, 778);
+        assert_eq!(layout.zoom_out_button.width(), zoom_out_width);
+        assert_eq!(
+            layout.zoom_reset_button.left,
+            layout.zoom_out_button.right + 4
+        );
+        assert_eq!(layout.zoom_reset_button.width(), zoom_reset_width);
+        assert_eq!(
+            layout.zoom_in_button.left,
+            layout.zoom_reset_button.right + 4
+        );
+        assert_eq!(layout.zoom_in_button.width(), zoom_in_width);
+        assert_eq!(layout.copy_button.left, layout.zoom_in_button.right + 8);
+        assert_eq!(layout.copy_button.width(), copy_width);
+        assert_eq!(layout.edit_button.left, layout.copy_button.right + 8);
+        assert_eq!(layout.edit_button.width(), edit_width);
         assert_eq!(layout.pin_button.right, 856);
+        assert_eq!(layout.pin_button.width(), pin_width);
+        assert_eq!(layout.delete_button.right, layout.pin_button.left - 8);
+        assert_eq!(layout.delete_button.width(), delete_width);
         assert_eq!(layout.delete_button.top, 656);
         assert_eq!(layout.delete_button.height(), 32);
         let viewport = history_preview_viewport(&layout, 96);
@@ -2386,7 +2417,7 @@ mod tests {
 
     #[test]
     fn history_panel_layout_clamps_scroll_and_scales_with_dpi() {
-        let three = history_panel_layout(1280, 720, 96, 3, 9);
+        let three = history_panel_layout(1280, 720, 96, 3, 9, false, 1.0);
         assert_eq!(three.row_start(), 0);
         assert_eq!(three.visible_rows(), 4);
         let row = three.rows[0];
@@ -2398,18 +2429,25 @@ mod tests {
             Some(HistoryAction::Select(0))
         );
 
-        let scaled = history_panel_layout(1920, 1080, 144, 16, 2);
+        let scaled = history_panel_layout(1920, 1080, 144, 16, 2, false, 1.0);
         assert_eq!(scaled.visible_rows(), 4);
         assert_eq!(scaled.row_start(), 2);
         assert_eq!(scaled.list_rect.left, 1326);
         assert_eq!(scaled.list_rect.right, 1896);
         assert_eq!(scaled.list_rect.top, 24);
-        assert_eq!(scaled.clear_button.left, 1644);
-        assert_eq!(scaled.clear_button.right, 1782);
         assert_eq!(scaled.clear_button.height(), 48);
-        assert_eq!(scaled.close_button.left, 1794);
-        assert_eq!(scaled.close_button.width(), 84);
-        assert_eq!(scaled.clear_button.width(), 138);
+        let scaled_close_width = dip_px(fit_content_button_width_dip("关闭", 144), 144);
+        let scaled_clear_width = dip_px(fit_content_button_width_dip("清空", 144), 144);
+        assert_eq!(scaled.close_button.width(), scaled_close_width);
+        assert_eq!(scaled.close_button.right, 1878);
+        assert_eq!(scaled.close_button.left, 1878 - scaled_close_width);
+        assert_eq!(scaled.clear_button.width(), scaled_clear_width);
+        assert_eq!(scaled.clear_button.width(), scaled_close_width);
+        assert_eq!(scaled.clear_button.right, scaled.close_button.left - 12);
+        assert_eq!(
+            scaled.clear_button.left,
+            scaled.clear_button.right - scaled_clear_width
+        );
         assert_eq!(scaled.preview_rect.left, 24);
         assert_eq!(scaled.preview_rect.right, 1308);
         let row = scaled.rows[0];
@@ -2421,13 +2459,13 @@ mod tests {
             Some(HistoryAction::Select(2))
         );
 
-        let short = history_panel_layout(800, 300, 96, 4, 0);
+        let short = history_panel_layout(800, 300, 96, 4, 0, false, 1.0);
         assert_eq!(short.visible_rows(), 1);
         assert_eq!(short.row_start(), 0);
         assert!(short.preview_image_rect.height() > 0);
         assert_eq!(short.list_rect.left, 404);
 
-        let tiny = history_panel_layout(800, 160, 96, 4, 0);
+        let tiny = history_panel_layout(800, 160, 96, 4, 0, false, 1.0);
         assert_eq!(tiny.visible_rows(), 1);
         assert_eq!(tiny.row_start(), 0);
         assert!(tiny.preview_image_rect.height() >= 0);
@@ -2435,7 +2473,7 @@ mod tests {
 
     #[test]
     fn history_preview_zoom_geometry_clamps_and_fits() {
-        let layout = history_panel_layout(1280, 720, 96, 2, 0);
+        let layout = history_panel_layout(1280, 720, 96, 2, 0, false, 1.0);
         let viewport = history_preview_viewport(&layout, 96);
         let fit = history_preview_fit_rect(viewport, 1920, 1080);
         assert_eq!(fit.width(), 808);
@@ -2473,7 +2511,7 @@ mod tests {
         assert_eq!((frame.width(), frame.height()), (1280, 720));
         assert_eq!(frame.data()[3], HISTORY_OVERLAY_BACKDROP_ALPHA);
         assert_eq!(&frame.data()[0..3], &[0, 0, 0]);
-        let layout = history_panel_layout(1280, 720, 96, rows.len(), 0);
+        let layout = history_panel_layout(1280, 720, 96, rows.len(), 0, true, 1.0);
         let image = layout.preview_image_rect;
         let x = image.left + image.width() / 2;
         let y = image.top + image.height() / 2;
@@ -2545,9 +2583,12 @@ mod tests {
         surface.status = "该文字已在贴图中。";
         let frame = render_history_panel(&surface).expect("render confirmed history panel");
         assert_eq!(frame.data()[3], HISTORY_OVERLAY_BACKDROP_ALPHA);
-        let layout = history_panel_layout(1280, 720, 96, rows.len(), 0);
+        let layout = history_panel_layout(1280, 720, 96, rows.len(), 0, false, 1.0);
         let clear = layout.rect(HistoryAction::Clear);
-        let probe = pixel(&frame, clear.left + 10, clear.top + clear.height() / 2);
+        // Sample the bottom-center fill below the centered white label glyphs;
+        // the label may start close to either horizontal edge now that the
+        // button width is exactly fit-content.
+        let probe = pixel(&frame, clear.left + clear.width() / 2, clear.bottom - 3);
         assert_eq!(probe[3], 255);
         assert!(
             probe[2] > probe[0] + 60,
@@ -2557,7 +2598,7 @@ mod tests {
 
     #[test]
     fn scrollbar_geometry_covers_track_and_scroll_range() {
-        let layout = history_panel_layout(1280, 720, 96, 16, 5);
+        let layout = history_panel_layout(1280, 720, 96, 16, 5, false, 1.0);
         let geometry = history_scrollbar_geometry(&layout, 96, 16, 4, 5)
             .expect("overflowing list has scrollbar");
         assert!(geometry.track.left >= layout.list_rect.left);
@@ -2577,7 +2618,7 @@ mod tests {
         assert!(history_scrollbar_geometry(&layout, 96, 4, 4, 0).is_none());
 
         let compact =
-            compact_clipboard_layout(360, compact_clipboard_height_dip(6) as u32, 96, 6, 0);
+            compact_clipboard_layout(360, compact_clipboard_height_dip(6) as u32, 96, 6, 0, false);
         let compact_geometry = history_scrollbar_geometry(&compact, 96, 6, 5, 0)
             .expect("overflowing compact list has scrollbar");
         assert!(compact_geometry.track.height() > compact_geometry.thumb.height());
@@ -2602,8 +2643,14 @@ mod tests {
             "height is capped at five rows"
         );
 
-        let layout =
-            compact_clipboard_layout(bounds.width() as u32, bounds.height() as u32, 96, 4, 0);
+        let layout = compact_clipboard_layout(
+            bounds.width() as u32,
+            bounds.height() as u32,
+            96,
+            4,
+            0,
+            false,
+        );
         assert_eq!(layout.visible_rows(), 4);
         assert_eq!(layout.row_start, 0);
         assert!(layout.preview_rect.is_empty());
@@ -2734,7 +2781,7 @@ mod tests {
         assert!((i32::from(frame.data()[1]) - 82).abs() <= 1);
         assert!((i32::from(frame.data()[2]) - 110).abs() <= 1);
 
-        let layout = history_panel_layout(1280, 720, 96, rows.len(), 0);
+        let layout = history_panel_layout(1280, 720, 96, rows.len(), 0, false, 1.0);
         let image_row = layout.rows[0];
         let content_left = image_row.left + 8;
         let content_right = image_row.right - 8;

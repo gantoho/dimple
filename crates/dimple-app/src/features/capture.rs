@@ -2136,6 +2136,21 @@ impl App {
                     );
                 }
             }
+            if let Some(saving) = self.history.pending_save.take() {
+                saving.job.cancel();
+                match saving.receiver.recv_timeout(EXIT_SAVE_GRACE) {
+                    Ok(Ok(temporary)) => {
+                        let _ = fs::remove_file(&temporary);
+                        clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
+                    }
+                    Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        log::warn!(
+                            "history save worker did not finish cleanup within the exit grace period"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2172,6 +2187,7 @@ impl App {
             pending.job.cancel();
         }
         self.discard_pending_pin_save();
+        self.discard_pending_history_save();
         self.cancel_history_preview();
         self.cancel_history_backdrop();
         self.cancel_history_thumbnails();

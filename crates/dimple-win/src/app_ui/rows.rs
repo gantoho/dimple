@@ -42,6 +42,7 @@ fn draw_step_button(
     let right = ss(rect.right);
     let bottom = ss(rect.bottom);
     let radius = (bottom - top) as f32 * 0.5;
+    let (label_left, label_right) = button_label_horizontal_bounds(left, right, unit);
     if focused {
         draw_focus_ring_ss(dc, left, top, right, bottom, radius, unit)?;
     }
@@ -84,13 +85,13 @@ fn draw_step_button(
     draw_text_ss(
         dc,
         label,
-        left,
+        label_left,
         top,
-        right,
+        label_right,
         bottom,
         font,
         text_color,
-        single_center_vcenter(),
+        single_center_vcenter_ellipsis(),
     )
 }
 
@@ -654,6 +655,22 @@ pub(super) fn draw_option_row(
 
 /// Row whose right side carries a filled accent pill button (e.g. 检查更新 /
 /// 下载 vX.Y.Z / 安装 vX.Y.Z) instead of a switch.
+pub(super) fn action_row_button_rect(row: RectI, action: &str, dpi: u32) -> RectI {
+    let dpi = dpi.max(96);
+    let button_width = dip_px(fit_content_button_width_dip(action, dpi), dpi);
+    let button_height = dip_px(30, dpi);
+    let inset = dip_px(CARD_CONTROL_INSET_DIP, dpi);
+    let button_right = (row.right - inset).max(row.left);
+    let button_left = (button_right - button_width).max(row.left);
+    let button_top = row.top + (row.height() - button_height).max(0) / 2;
+    RectI::new(
+        button_left,
+        button_top,
+        button_right,
+        button_top + button_height,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_action_row(
     dc: HDC,
@@ -673,19 +690,9 @@ pub(super) fn draw_action_row(
         return Ok(());
     }
     let dip = px_per_dip(unit);
-    let button_width = dip_px(96, dpi);
-    let button_height = dip_px(30, dpi);
-    let inset = dip_px(CARD_CONTROL_INSET_DIP, dpi);
-    let button_right = row.right - inset;
-    let button_left = button_right - button_width;
     let gap = (CARD_LABEL_GAP_DIP as f32 * dip).round() as i32;
-    let button_top = row.top + (row.height() - button_height).max(0) / 2;
-    let button = RectI::new(
-        button_left,
-        button_top,
-        button_right,
-        button_top + button_height,
-    );
+    let button = action_row_button_rect(row, action, dpi);
+    let button_left = button.left;
     draw_list_row(
         dc,
         row,
@@ -798,7 +805,7 @@ pub(super) fn draw_hotkey_keycap(
         caption_bottom,
         &fonts.caption,
         caption_color,
-        single_center_vcenter(),
+        single_center_vcenter_ellipsis(),
     )?;
     draw_text_ss(
         dc,
@@ -809,6 +816,6 @@ pub(super) fn draw_hotkey_keycap(
         bottom - (1.0 * unit).round() as i32,
         &fonts.keycap,
         value_color,
-        single_center_vcenter(),
+        single_center_vcenter_ellipsis(),
     )
 }

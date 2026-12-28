@@ -73,6 +73,10 @@
 - [ADR-0069：复制历史持久化、活动显示器展示与编辑回写](docs/adr/0069-history-persistence-active-monitor-and-edit-writeback.md)：开启记录复制历史时同步持久化并在启动恢复；历史浮层跟随鼠标所在显示器、紧凑面板回退到鼠标所在显示器；文字编辑成功保存后把纯文本写回剪贴板（条数/容量与惰性载荷由 ADR-0070 修订）。
 - [ADR-0070：分层有界复制历史、容量/时间保留与惰性载荷](docs/adr/0070-history-retention-and-lazy-payloads.md)：不设条数硬上限，自动条目按 30 天（可选 7/30/90）保留、总存储按 200 MiB（可选 50/100/200/500）限制并淘汰最旧未固定条目；固定条目有独立预算；单条图片 8 MiB、文字 2 MiB；索引与载荷分离、按需读取，v1 清单自动迁移为 v2。
 - [ADR-0071：复制历史富文本保格式再次编辑、图片条目编辑与紧凑面板自动粘贴](docs/adr/0071-history-rich-image-edit-and-auto-paste.md)：文字再次编辑按字符映射保留原富文本样式并重新生成 HTML；图片条目经预览解码后在既有捕获/标注覆盖层编辑并回写/合并历史；紧凑剪贴板文字编辑成功写入剪贴板后沿用既有目标自动粘贴，全屏模式仍只复制。
+- [ADR-0072：按钮按内容自适应（fit-content）、统一内边距与省略兜底](docs/adr/0072-button-label-padding-and-ellipsis.md)：除分段 Tab 等弹性布局平分容器外，所有文字动作按钮都按当前标签以实际字体实测宽度加内边距自动求宽，不设按钮专属固定宽度或最小宽度；覆盖主窗口开始截图、快捷键/设置页底栏与退出选项、步进 `-`/`+`、更新动作按钮、历史清空/关闭（正常态两字等宽、确认态“确认清空？”自动变宽并重排）、历史缩放/复制/编辑/删除/贴图。标签超宽时才用尾部省略号兜底，并用跨 DPI 的 GDI 字体测量测试回归。
+- [ADR-0073：应用 logo 更换为 Ferris 并重建多尺寸图标](docs/adr/0073-ferris-app-logo-and-icon-refresh.md)：以用户提供的 Ferris 小螃蟹图作为新 app logo，清理透明边距后生成唯一的 512 × 512 RGBA `assets/dimple_logo.png`，并重建含 16/20/24/32/40/48/64/128/256 帧的 `crates/dimple-app/windows/dimple.ico`，exe、窗口和托盘统一使用新图标；旧 `assets/dimple_logo_source.png` 与根目录临时原图已删除；其中 logo 图像内容后由 ADR-0075 更新为红色平面 Ferris。
+- [ADR-0074：复制历史/剪贴板图片另存为 PNG](docs/adr/0074-clipboard-history-save-as-image.md)：全屏复制历史与紧凑剪贴板的图片条目右键新增“另存为图片…”，选中图片时也可按 `Ctrl+S`；通过原生保存对话框保存原始 PNG 压缩字节（不解码重编码、不缩放），沿用上次目录/Pictures、`Dimple_{时间戳}.png` 命名与临时文件/崩溃恢复标记，成功/失败状态行反馈，同一时刻仅一个历史保存任务，退出时取消并清理。
+- [ADR-0075：应用 logo 更新为红色 Ferris 平面图](docs/adr/0075-red-ferris-app-logo.md)：以用户提供的 `Dimple_20261228_200521.png` 更新 app logo，裁去透明边距并居中生成 512 × 512 RGBA 的唯一源文件 `assets/dimple_logo.png`，同时重建 16/20/24/32/40/48/64/128/256 九尺寸 `crates/dimple-app/windows/dimple.ico`，exe、窗口和托盘统一使用新的红色平面 Ferris；处理后的根目录源图已删除。
 - [ADR 模板](docs/adr/TEMPLATE.md)：偏离或修改架构时使用。
 - [AGENTS.md](AGENTS.md)：人和编码代理在本仓库工作的强制约束。
 

@@ -37,7 +37,7 @@ use crate::app::features::history::{
     CopyHistory, HistoryBackdrop, HistoryEditState, HistoryImageEditState, HistoryKey,
     HistoryPreviewDrag, HistoryPreviewState, HistoryThumbnailEntry, ImageFingerprint,
     PendingClipboardImage, PendingHistoryAnchor, PendingHistoryBackdrop, PendingHistoryCopy,
-    PendingHistoryPreview, PendingHistoryThumbnail, now_unix_seconds,
+    PendingHistoryPreview, PendingHistorySave, PendingHistoryThumbnail, now_unix_seconds,
 };
 use crate::app::features::pin::{
     PendingPinRequest, PendingPinSave, PendingPinZoom, PinCopyState, PinState,
@@ -93,6 +93,7 @@ const MSG_PIN_ZOOM_READY: u32 = APP_MESSAGE_BASE + 32;
 const MSG_HISTORY_COPY_READY: u32 = APP_MESSAGE_BASE + 33;
 const MSG_CLIPBOARD_HISTORY_READY: u32 = APP_MESSAGE_BASE + 34;
 const MSG_HISTORY_ANCHOR_READY: u32 = APP_MESSAGE_BASE + 35;
+const MSG_HISTORY_SAVE_READY: u32 = APP_MESSAGE_BASE + 36;
 
 /// Pointer-drag state shared by the history and settings scrollbars.
 #[derive(Clone, Copy, Debug)]
@@ -183,6 +184,9 @@ enum Effect {
     },
     HistoryMenu {
         owner: WindowHandle,
+        key: HistoryKey,
+    },
+    HistorySaveDialog {
         key: HistoryKey,
     },
     TrayMenu {
@@ -309,6 +313,7 @@ struct HistoryUiState {
     preview_pan: PointI,
     preview_drag: Option<HistoryPreviewDrag>,
     pending_copy: Option<PendingHistoryCopy>,
+    pending_save: Option<PendingHistorySave>,
     backdrop: Option<HistoryBackdrop>,
     pending_backdrop: Option<PendingHistoryBackdrop>,
     pending_anchor: Option<PendingHistoryAnchor>,
@@ -346,6 +351,7 @@ impl Default for HistoryUiState {
             preview_pan: PointI::default(),
             preview_drag: None,
             pending_copy: None,
+            pending_save: None,
             backdrop: None,
             pending_backdrop: None,
             pending_anchor: None,
@@ -607,6 +613,18 @@ fn save_image_to_temp_with_cancel(
     })?;
     let png = encode_png(image)
         .map_err(|error| SaveFailure::new("PNG 编码失败", format!("PNG encode failed: {error}")))?;
+    save_png_bytes_to_temp_with_cancel(&png, destination, cancel, pending_root)
+}
+
+/// Writes already-encoded PNG bytes through the same sibling temporary file
+/// and crash-recovery marker path as capture/pin saves. History images use this
+/// to preserve their original compressed bytes without a decode/re-encode.
+fn save_png_bytes_to_temp_with_cancel(
+    png: &[u8],
+    destination: &Path,
+    cancel: Option<&JobToken>,
+    pending_root: Option<&Path>,
+) -> SaveResult {
     if cancel.is_some_and(JobToken::is_cancelled) {
         return Err(SaveFailure::new(
             "保存已取消",
@@ -617,7 +635,7 @@ fn save_image_to_temp_with_cancel(
     if let Some(root) = pending_root {
         register_pending_save(root, &temporary);
     }
-    if let Err(error) = fs::write(&temporary, &png) {
+    if let Err(error) = fs::write(&temporary, png) {
         let _ = fs::remove_file(&temporary);
         if let Some(root) = pending_root {
             clear_pending_save_marker(root, &temporary);

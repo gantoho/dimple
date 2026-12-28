@@ -914,6 +914,26 @@ fn save_worker_writes_a_png_temporary_file() {
 }
 
 #[test]
+fn history_save_worker_preserves_original_png_bytes() {
+    let dir = test_dir("history-save-worker");
+    let destination = dir.join("clipboard.png");
+    let original = b"\x89PNG\r\n\x1a\nhistory-original-compressed-bytes";
+    let root = test_pending_save_root();
+
+    let temporary = save_png_bytes_to_temp_with_cancel(original, &destination, None, Some(&root))
+        .expect("write original history PNG bytes");
+    assert!(temporary.exists());
+    assert!(!destination.exists());
+    assert_eq!(fs::read(&temporary).expect("read temporary PNG"), original);
+    assert!(pending_save_marker_path(&root, &temporary).exists());
+
+    clear_pending_save_marker(&root, &temporary);
+    assert!(!pending_save_marker_path(&root, &temporary).exists());
+    fs::remove_file(&temporary).expect("remove temporary PNG");
+    fs::remove_dir_all(dir).expect("remove history save test directory");
+}
+
+#[test]
 fn toolbar_layout_lists_all_actions_and_tracks_history_enablement() {
     let (buttons, width, height) = toolbar_buttons(false, false, false, 96);
     assert_eq!(buttons.len(), 18);
@@ -3348,6 +3368,41 @@ fn stale_history_thumbnail_results_are_filtered() {
 }
 
 #[test]
+fn visible_thumbnail_indices_follow_history_row_order_not_image_order() {
+    let entries = std::collections::VecDeque::from(vec![
+        history_text("first"),
+        history_image(1, 1),
+        history_text("middle"),
+        history_image(2, 1),
+        history_image(3, 1),
+    ]);
+    assert_eq!(
+        App::visible_history_thumbnail_indices(&entries, 0, 1),
+        Vec::<usize>::new()
+    );
+    assert_eq!(
+        App::visible_history_thumbnail_indices(&entries, 0, 2),
+        vec![1]
+    );
+    assert_eq!(
+        App::visible_history_thumbnail_indices(&entries, 2, 2),
+        vec![3]
+    );
+    assert_eq!(
+        App::visible_history_thumbnail_indices(&entries, 2, 3),
+        vec![3, 4]
+    );
+    assert_eq!(
+        App::visible_history_thumbnail_indices(&entries, 3, 10),
+        vec![3, 4]
+    );
+    assert_eq!(
+        App::visible_history_thumbnail_indices(&entries, 9, 3),
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
 fn history_preview_zoom_and_decode_dimensions_are_bounded() {
     assert_eq!(history_preview_decode_dimension(0, 0), 1);
     assert_eq!(history_preview_decode_dimension(1920, 1080), 1920);
@@ -4059,6 +4114,42 @@ fn copy_history_replace_updates_bytes_and_key() {
     );
 
     assert!(!history.replace(9, CopyHistoryEntry::text("x".to_owned(), None)));
+}
+
+#[test]
+fn history_save_as_menu_is_available_only_for_images() {
+    let (mut app, dir) = app_for_update_test("history-save-as-menu");
+    app.history.visible = true;
+    let text = CopyHistoryEntry::text("plain".to_owned(), None);
+    let text_key = text.key();
+    app.history.store.record(text);
+    let image = history_image(1, 1);
+    let image_key = image.key();
+    app.history.store.record(image);
+
+    let image_availability = app
+        .history_menu_state(&image_key)
+        .expect("image menu availability");
+    assert!(image_availability.is_image);
+    assert!(image_availability.allow_save_as);
+    let text_availability = app
+        .history_menu_state(&text_key)
+        .expect("text menu availability");
+    assert!(!text_availability.is_image);
+    assert!(!text_availability.allow_save_as);
+
+    app.queue_history_save_dialog(text_key);
+    assert!(app.take_effects().is_empty());
+    app.queue_history_save_dialog(image_key.clone());
+    assert!(matches!(
+        app.take_effects().as_slice(),
+        [Effect::HistorySaveDialog { key }] if *key == image_key
+    ));
+    app.history.visible = false;
+    app.queue_history_save_dialog(image_key);
+    assert!(app.take_effects().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 fn app_for_update_test(name: &str) -> (App, PathBuf) {

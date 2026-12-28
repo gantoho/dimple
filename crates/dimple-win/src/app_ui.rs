@@ -32,6 +32,13 @@ use crate::theme::Theme;
 use crate::util::wide_string;
 
 const SS: i32 = 4;
+/// Horizontal breathing room reserved on both sides of every pill-button
+/// label. Button text must never be allowed to touch or overhang its rounded
+/// edges (ADR-0072).
+const BUTTON_LABEL_PADDING_DIP: f32 = 6.0;
+/// Short symbol buttons (`-` / `+`) use wider padding so a one-glyph label
+/// still forms a comfortable hit target without a fixed width.
+const SYMBOL_BUTTON_PADDING_DIP: f32 = 11.0;
 
 /// Window width (ADR-0047): phone-style grouped cards with a large page title
 /// and a segmented page switcher.
@@ -52,8 +59,6 @@ const CARD_LABEL_GAP_DIP: i32 = 12;
 const CONTENT_MARGIN_DIP: i32 = 16;
 /// Shared footer button geometry: phone-style pill buttons.
 const FOOTER_BUTTON_HEIGHT_DIP: i32 = 36;
-const FOOTER_SHORTCUTS_WIDTH_DIP: i32 = 96;
-const FOOTER_RESTORE_DEFAULTS_WIDTH_DIP: i32 = 96;
 /// Distance from the window bottom to the footer buttons.
 const FOOTER_BOTTOM_DIP: i32 = 10;
 /// Row metrics: hotkey rows, the home hero row and settings rows.
@@ -852,7 +857,7 @@ pub fn main_layout(width: u32, _height: u32, dpi: u32) -> MainLayout {
     let tile = dip_px(HOME_TILE_DIP, dpi);
     let label_gap = dip_px(CARD_LABEL_GAP_DIP, dpi);
     let title_left = hero.left + padding + tile + label_gap;
-    let start_width = dip_px(96, dpi);
+    let start_width = dip_px(fit_content_button_width_dip("开始截图", dpi), dpi);
     let start_height = dip_px(32, dpi);
     let start_right = (hero.right - dip_px(CARD_LABEL_GAP_DIP, dpi)).max(title_left);
     let start_left = (start_right - start_width).max(title_left);
@@ -1010,11 +1015,11 @@ pub fn hotkey_layout(width: u32, height: u32, dpi: u32) -> HotkeyLayout {
     let shortcuts = RectI::new(
         left,
         footer_top,
-        left + dip_px(FOOTER_SHORTCUTS_WIDTH_DIP, dpi),
+        left + dip_px(fit_content_button_width_dip("快捷键一览", dpi), dpi),
         footer_top + button_height,
     );
     let restore_defaults = RectI::new(
-        (right - dip_px(FOOTER_RESTORE_DEFAULTS_WIDTH_DIP, dpi)).max(left),
+        (right - dip_px(fit_content_button_width_dip("恢复默认", dpi), dpi)).max(left),
         footer_top,
         right,
         footer_top + button_height,
@@ -1105,8 +1110,8 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
     let option_top = exit_action.top + (row_height - option_height).max(0) / 2;
     let option_gap = dip_px(4, dpi);
     let option_right = (exit_action.right - control_inset).max(exit_action.left);
-    let exit_tray_width = dip_px(112, dpi);
-    let exit_program_width = dip_px(84, dpi);
+    let exit_tray_width = dip_px(fit_content_button_width_dip("系统托盘", dpi), dpi);
+    let exit_program_width = dip_px(fit_content_button_width_dip("主程序", dpi), dpi);
     let exit_tray = RectI::new(
         (option_right - exit_tray_width).max(exit_action.left),
         option_top,
@@ -1123,12 +1128,13 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
     let stepper = |row: RectI| -> (RectI, RectI, RectI) {
         let step_height = dip_px(28, dpi);
         let step_top = row.top + (row_height - step_height).max(0) / 2;
-        let step_width = dip_px(28, dpi);
+        let decrease_width = dip_px(symbol_button_width_dip("-", dpi), dpi);
+        let increase_width = dip_px(symbol_button_width_dip("+", dpi), dpi);
         let step_value_width = dip_px(40, dpi);
         let step_gap = dip_px(3, dpi);
         let step_right = (row.right - control_inset).max(row.left);
         let increase = RectI::new(
-            (step_right - step_width).max(row.left),
+            (step_right - increase_width).max(row.left),
             step_top,
             step_right,
             step_top + step_height,
@@ -1140,7 +1146,7 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
             step_top + step_height,
         );
         let decrease = RectI::new(
-            (value.left - step_gap - step_width).max(row.left),
+            (value.left - step_gap - decrease_width).max(row.left),
             step_top,
             (value.left - step_gap).max(row.left),
             step_top + step_height,
@@ -1161,7 +1167,7 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
     let footer_button_top = footer_top(height, dpi);
     let footer_button_height = dip_px(FOOTER_BUTTON_HEIGHT_DIP, dpi);
     let restore_defaults = RectI::new(
-        (right - dip_px(FOOTER_RESTORE_DEFAULTS_WIDTH_DIP, dpi)).max(left),
+        (right - dip_px(fit_content_button_width_dip("恢复默认", dpi), dpi)).max(left),
         footer_button_top,
         right,
         footer_button_top + footer_button_height,
@@ -1803,6 +1809,83 @@ fn single_center_vcenter_ellipsis() -> DRAW_TEXT_FORMAT {
     )
 }
 
+fn button_label_horizontal_bounds(left: i32, right: i32, unit: f32) -> (i32, i32) {
+    let padding = (BUTTON_LABEL_PADDING_DIP * unit).round().max(1.0) as i32;
+    let label_left = left.saturating_add(padding);
+    let label_right = right.saturating_sub(padding).max(label_left);
+    (label_left, label_right)
+}
+
+/// CSS-like `width: fit-content` for a single-line text button at `dpi`.
+fn fit_content_button_width_dip(label: &str, dpi: u32) -> i32 {
+    fit_content_button_width_with_padding_dip(label, dpi, BUTTON_LABEL_PADDING_DIP)
+}
+
+fn symbol_button_width_dip(label: &str, dpi: u32) -> i32 {
+    fit_content_button_width_with_padding_dip(label, dpi, SYMBOL_BUTTON_PADDING_DIP)
+}
+
+fn fit_content_button_width_with_padding_dip(label: &str, dpi: u32, padding_dip: f32) -> i32 {
+    type ButtonWidthCache = std::sync::Mutex<std::collections::HashMap<(String, u32, u32), i32>>;
+    let dpi = dpi.max(96);
+    static CACHE: std::sync::OnceLock<ButtonWidthCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = (label.to_owned(), dpi, padding_dip.to_bits());
+    if let Ok(cache) = cache.lock()
+        && let Some(width) = cache.get(&key).copied()
+    {
+        return width;
+    }
+    let width = measure_button_label_width_dip(label, dpi, padding_dip).unwrap_or_else(|| {
+        // Pure fallback if the OS refuses even a temporary measuring DC:
+        // derive width from the current label's characters and label font size.
+        const LABEL_FONT_SIZE_DIP: f32 = 13.0;
+        let text_width: f32 = label
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii() {
+                    LABEL_FONT_SIZE_DIP * 0.6
+                } else {
+                    LABEL_FONT_SIZE_DIP
+                }
+            })
+            .sum();
+        (text_width + 2.0 * padding_dip).ceil() as i32 + 1
+    });
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(key, width);
+    }
+    width
+}
+
+fn measure_button_label_width_dip(label: &str, dpi: u32, padding_dip: f32) -> Option<i32> {
+    let unit = dpi as f32 / 96.0 * SS as f32;
+    let screen = ScreenDc::new().ok()?;
+    let memory = MemoryDc::new(screen.hdc).ok()?;
+    let fonts = Fonts::new(unit).ok()?;
+    let _selected = SelectedObject::select(
+        memory.hdc,
+        fonts.label.0.into(),
+        "measure history button label",
+    )
+    .ok()?;
+    let format = DRAW_TEXT_FORMAT(
+        windows::Win32::Graphics::Gdi::DT_CALCRECT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
+    );
+    let mut buffer: Vec<u16> = label.encode_utf16().collect();
+    let mut bounds = RECT::default();
+    // SAFETY: The selected font, memory DC, UTF-16 buffer and measurement
+    // rectangle remain live for this call.
+    unsafe {
+        let _ = DrawTextW(memory.hdc, &mut buffer, &mut bounds, format);
+    }
+    let label_ss = (bounds.right - bounds.left).max(0);
+    let padding_ss = (padding_dip * unit).round().max(1.0) as i32;
+    // Convert back to DIP and add one DIP of rounding headroom so the measured
+    // label still fits after dip_px() rounds the button rectangle.
+    Some(((label_ss + 2 * padding_ss) as f32 / unit).ceil() as i32 + 1)
+}
+
 fn wrap_left_top() -> DRAW_TEXT_FORMAT {
     DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_TOP.0 | DT_WORDBREAK.0 | DT_NOPREFIX.0)
 }
@@ -2000,12 +2083,13 @@ fn draw_primary_button(
         col!(accent)
     };
     fill_round_rect_ss(dc, left, top, right, bottom, radius, background)?;
+    let (label_left, label_right) = button_label_horizontal_bounds(left, right, unit);
     draw_text_ss(
         dc,
         label,
-        left,
+        label_left,
         top,
-        right,
+        label_right,
         bottom,
         font,
         col!(white),
@@ -2048,16 +2132,17 @@ fn draw_secondary_button(
     } else {
         col!(text_secondary)
     };
+    let (label_left, label_right) = button_label_horizontal_bounds(left, right, unit);
     draw_text_ss(
         dc,
         label,
-        left,
+        label_left,
         top,
-        right,
+        label_right,
         bottom,
         font,
         text_color,
-        single_center_vcenter(),
+        single_center_vcenter_ellipsis(),
     )
 }
 
@@ -3068,6 +3153,8 @@ pub use header::{
     HeaderActionsLayout, HeaderSurface, TabBarLayout, WindowAction, header_actions_layout,
     tab_bar_layout,
 };
+#[cfg(test)]
+use rows::action_row_button_rect;
 use rows::{
     RowGlyph, draw_action_row, draw_group_card, draw_hotkey_keycap, draw_list_row, draw_option_row,
     draw_shortcut_pill, draw_stepper_row,

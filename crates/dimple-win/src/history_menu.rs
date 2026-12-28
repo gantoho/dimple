@@ -16,6 +16,7 @@ use crate::window::WindowHandle;
 pub enum HistoryMenuChoice {
     Edit,
     Copy,
+    SaveAs,
     Pin,
     TogglePin,
     Delete,
@@ -26,6 +27,7 @@ pub struct HistoryMenuOptions {
     pub is_image: bool,
     pub allow_edit: bool,
     pub allow_copy: bool,
+    pub allow_save_as: bool,
     pub allow_pin: bool,
     pub allow_delete: bool,
     pub pinned: bool,
@@ -34,6 +36,7 @@ pub struct HistoryMenuOptions {
 
 const MENU_EDIT: u32 = 304;
 const MENU_COPY: u32 = 301;
+const MENU_SAVE_AS: u32 = 306;
 const MENU_PIN: u32 = 302;
 const MENU_DELETE: u32 = 303;
 const MENU_TOGGLE_PIN: u32 = 305;
@@ -48,6 +51,7 @@ pub fn show_history_menu(
         is_image,
         allow_edit,
         allow_copy,
+        allow_save_as,
         allow_pin,
         allow_delete,
         pinned,
@@ -83,6 +87,21 @@ pub fn show_history_menu(
         // SAFETY: The labels are static UTF-16 literals and `menu` is valid.
         unsafe { AppendMenuW(menu, copy_flags, MENU_COPY as usize, copy_label) }
             .context("AppendMenuW(history copy)")?;
+        let save_as_flags = if allow_save_as {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        // SAFETY: Same contract as above.
+        unsafe {
+            AppendMenuW(
+                menu,
+                save_as_flags,
+                MENU_SAVE_AS as usize,
+                w!("另存为图片…"),
+            )
+        }
+        .context("AppendMenuW(history save as)")?;
         let pin_flags = if allow_pin {
             MF_STRING
         } else {
@@ -169,6 +188,7 @@ pub fn show_history_menu(
         Ok(match selected.0 as u32 {
             MENU_EDIT => Some(HistoryMenuChoice::Edit),
             MENU_COPY => Some(HistoryMenuChoice::Copy),
+            MENU_SAVE_AS => Some(HistoryMenuChoice::SaveAs),
             MENU_PIN => Some(HistoryMenuChoice::Pin),
             MENU_TOGGLE_PIN => Some(HistoryMenuChoice::TogglePin),
             MENU_DELETE => Some(HistoryMenuChoice::Delete),

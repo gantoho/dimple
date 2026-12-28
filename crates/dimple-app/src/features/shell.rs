@@ -35,13 +35,14 @@ use crate::StartupError;
 use crate::app::{
     App, Effect, MSG_CAPTURE_READY, MSG_CLIPBOARD_HISTORY_READY, MSG_COPY_READY,
     MSG_HISTORY_ANCHOR_READY, MSG_HISTORY_BACKDROP_READY, MSG_HISTORY_COPY_READY,
-    MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_THUMBNAIL_READY, MSG_PIN_CLIPBOARD_READY,
-    MSG_PIN_COPY_READY, MSG_PIN_SAVE_READY, MSG_PIN_ZOOM_READY, MSG_SAVE_READY, MSG_UPDATE_READY,
-    MSG_WINDOW_REFINED, Phase, ScrollbarDrag, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB, scale_dip,
+    MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_SAVE_READY, MSG_HISTORY_THUMBNAIL_READY,
+    MSG_PIN_CLIPBOARD_READY, MSG_PIN_COPY_READY, MSG_PIN_SAVE_READY, MSG_PIN_ZOOM_READY,
+    MSG_SAVE_READY, MSG_UPDATE_READY, MSG_WINDOW_REFINED, Phase, ScrollbarDrag, VK_ESCAPE,
+    VK_RETURN, VK_SPACE, VK_TAB, scale_dip,
 };
 use crate::cli::StartupCommand;
 
-use super::history::history_panel_bounds;
+use super::history::{CopyHistoryEntry, history_panel_bounds};
 use super::pin::PIN_DEFAULT_ZOOM;
 use super::preferences::HotkeyField;
 
@@ -86,6 +87,7 @@ pub(in crate::app) enum AppMessage {
     HistoryBackdropReady,
     PinZoomReady,
     HistoryCopyReady,
+    HistorySaveReady,
     ClipboardHistoryReady,
     HistoryAnchorReady,
     TextCommit,
@@ -175,6 +177,12 @@ pub(in crate::app) fn decode_app_message(
             token,
             "ignored history copy wake with an invalid token",
             AppMessage::HistoryCopyReady,
+        ),
+        MSG_HISTORY_SAVE_READY => with_token(
+            wparam,
+            token,
+            "ignored history save wake with an invalid token",
+            AppMessage::HistorySaveReady,
         ),
         MSG_PIN_CLIPBOARD_READY => with_token(
             wparam,
@@ -1459,6 +1467,7 @@ impl App {
             AppMessage::HistoryBackdropReady => self.on_history_backdrop_ready(),
             AppMessage::PinZoomReady => self.on_pin_zoom_ready(),
             AppMessage::HistoryCopyReady => self.on_history_copy_ready(),
+            AppMessage::HistorySaveReady => self.on_history_save_ready(),
             AppMessage::ClipboardHistoryReady => self.on_clipboard_history_ready(),
             AppMessage::HistoryAnchorReady => self.on_history_anchor_ready(),
             AppMessage::TextCommit => {
@@ -2022,16 +2031,7 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 let state = app.borrow();
                 state.history_menu_state(&key)
             };
-            let Some((
-                is_image,
-                allow_edit,
-                allow_copy,
-                allow_pin,
-                allow_delete,
-                pinned,
-                allow_toggle_pin,
-            )) = prepared
-            else {
+            let Some(availability) = prepared else {
                 return;
             };
             let menu_result = {
@@ -2039,13 +2039,14 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 history_menu::show_history_menu(
                     owner,
                     history_menu::HistoryMenuOptions {
-                        is_image,
-                        allow_edit,
-                        allow_copy,
-                        allow_pin,
-                        allow_delete,
-                        pinned,
-                        allow_toggle_pin,
+                        is_image: availability.is_image,
+                        allow_edit: availability.allow_edit,
+                        allow_copy: availability.allow_copy,
+                        allow_save_as: availability.allow_save_as,
+                        allow_pin: availability.allow_pin,
+                        allow_delete: availability.allow_delete,
+                        pinned: availability.pinned,
+                        allow_toggle_pin: availability.allow_toggle_pin,
                     },
                 )
             };
@@ -2062,6 +2063,60 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 }
                 Ok(None) => {}
                 Err(error) => log::warn!("history menu failed: {error}"),
+            }
+        }
+        Effect::HistorySaveDialog { key } => {
+            let prepared = {
+                let state = app.borrow();
+                if state.exiting {
+                    None
+                } else {
+                    state.history.handle.and_then(|owner| {
+                        let index = state.history.store.index_of(&key)?;
+                        if !matches!(
+                            state.history.store.get(index),
+                            Some(CopyHistoryEntry::Image { .. })
+                        ) {
+                            return None;
+                        }
+                        let directory = state
+                            .last_save_dir
+                            .clone()
+                            .filter(|path| path.is_dir())
+                            .or_else(|| pictures_dir().ok());
+                        Some((
+                            owner,
+                            directory,
+                            format!("Dimple_{}.png", local_file_timestamp()),
+                        ))
+                    })
+                }
+            };
+            let Some((owner, initial_directory, initial_file_name)) = prepared else {
+                return;
+            };
+            if owner.is_valid() {
+                let _ = owner.activate();
+                let _ = owner.focus();
+            }
+            let result = {
+                let _modal = ModalScope::enter();
+                filedialog::save_png_dialog(owner, initial_directory.as_deref(), &initial_file_name)
+            };
+            if owner.is_valid() {
+                let _ = owner.focus();
+            }
+            let mut state = app.borrow_mut();
+            match result {
+                Ok(Some(path)) => state.start_history_save(key, path),
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!("history save dialog failed: {error}");
+                    if state.history.visible {
+                        state.history.status = "无法打开保存对话框；请重试。".to_owned();
+                        state.invalidate_history_panel();
+                    }
+                }
             }
         }
         Effect::PinSaveDialog { pin_id, owner } => {

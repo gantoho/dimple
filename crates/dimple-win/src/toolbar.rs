@@ -13,9 +13,9 @@ use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BS_SOLID, CLIP_DEFAULT_PRECIS,
     CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DeleteObject, Ellipse, ExtCreatePen, FF_DONTCARE, FW_NORMAL, FillRect,
-    GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, LOGBRUSH, NULL_BRUSH, NULL_PEN,
+    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, Ellipse, ExtCreatePen, FF_DONTCARE, FW_NORMAL,
+    FillRect, GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, LOGBRUSH, NULL_BRUSH, NULL_PEN,
     OUT_DEFAULT_PRECIS, PS_ENDCAP_ROUND, PS_GEOMETRIC, PS_JOIN_ROUND, PS_SOLID, Polygon, Polyline,
     RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
@@ -738,7 +738,9 @@ fn draw_labeled_item(
         right,
         bottom,
     };
-    let format = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    let format = DRAW_TEXT_FORMAT(
+        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_END_ELLIPSIS.0,
+    );
     // SAFETY: The DC, buffer and rectangle are valid for the call.
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::DrawTextW(dc, &mut buffer, &mut text_rect, format);
@@ -775,7 +777,9 @@ fn draw_panel(
             right: header_right,
             bottom: header_bottom,
         };
-        let format = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+        let format = DRAW_TEXT_FORMAT(
+            DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_END_ELLIPSIS.0,
+        );
         // SAFETY: The DC, buffer and rectangle are valid for the call.
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::DrawTextW(dc, &mut title, &mut rect, format);
@@ -794,8 +798,9 @@ fn draw_panel(
                 right: header_right,
                 bottom: header_bottom,
             };
-            let format =
-                DRAW_TEXT_FORMAT(DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+            let format = DRAW_TEXT_FORMAT(
+                DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_END_ELLIPSIS.0,
+            );
             // SAFETY: The DC, buffer and rectangle are valid for the call.
             unsafe {
                 let _ = windows::Win32::Graphics::Gdi::DrawTextW(dc, &mut text, &mut rect, format);

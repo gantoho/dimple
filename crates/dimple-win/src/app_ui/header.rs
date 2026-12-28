@@ -320,7 +320,7 @@ fn draw_tab_bar(
             bottom,
             &fonts.tab,
             foreground,
-            single_center_vcenter(),
+            single_center_vcenter_ellipsis(),
         )?;
     }
     Ok(())

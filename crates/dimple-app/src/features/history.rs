@@ -1,6 +1,7 @@
 //! Copy history slice: history store, overlay panel, previews, thumbnails and actions.
 
 use std::collections::{HashSet, VecDeque};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, mpsc};
@@ -35,9 +36,10 @@ use dimple_win::window_elements::focused_input_anchor;
 
 use crate::app::{
     App, Effect, MSG_CLIPBOARD_HISTORY_READY, MSG_HISTORY_ANCHOR_READY, MSG_HISTORY_BACKDROP_READY,
-    MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_THUMBNAIL_READY, Phase,
-    ScrollbarDrag, VK_C, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_UP,
-    scale_dip,
+    MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_SAVE_READY,
+    MSG_HISTORY_THUMBNAIL_READY, Phase, SaveFailure, SaveResult, ScrollbarDrag, VK_C, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_S, VK_UP, clear_pending_save_marker,
+    io_error_summary, normalize_png_destination, save_png_bytes_to_temp_with_cancel, scale_dip,
 };
 use crate::jobs;
 use crate::jobs::JobHandle;
@@ -464,6 +466,29 @@ pub(in crate::app) struct PendingHistoryCopy {
     pub(in crate::app) job: JobHandle,
     pub(in crate::app) key: HistoryKey,
     pub(in crate::app) sequence: u32,
+}
+
+/// One in-flight save of a history image's original PNG bytes. The byte
+/// snapshot lives in the worker, so hiding the panel or removing the history
+/// entry cannot invalidate a save that already started.
+pub(in crate::app) struct PendingHistorySave {
+    pub(in crate::app) receiver: Receiver<SaveResult>,
+    pub(in crate::app) job: JobHandle,
+    pub(in crate::app) destination: PathBuf,
+}
+
+/// Available native context-menu actions for one history row. Named fields
+/// keep the growing menu state explicit; menu ordering lives in dimple-win.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) struct HistoryMenuAvailability {
+    pub(in crate::app) is_image: bool,
+    pub(in crate::app) allow_edit: bool,
+    pub(in crate::app) allow_copy: bool,
+    pub(in crate::app) allow_save_as: bool,
+    pub(in crate::app) allow_pin: bool,
+    pub(in crate::app) allow_delete: bool,
+    pub(in crate::app) pinned: bool,
+    pub(in crate::app) allow_toggle_pin: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1757,6 +1782,7 @@ impl App {
                 handle.dpi(),
                 self.history.store.len(),
                 self.history.scroll,
+                self.history.clear_confirm,
             ))
         } else {
             Some(history_panel_layout(
@@ -1765,6 +1791,8 @@ impl App {
                 handle.dpi(),
                 self.history.store.len(),
                 self.history.scroll,
+                self.history.clear_confirm,
+                self.history.preview_zoom,
             ))
         }
     }
@@ -1823,6 +1851,7 @@ impl App {
         let Some(layout) = self.history_layout() else {
             return;
         };
+        let previous_scroll = self.history.scroll;
         let visible = layout.visible_rows().max(1);
         if index < self.history.scroll {
             self.history.scroll = index;
@@ -1830,6 +1859,9 @@ impl App {
             self.history.scroll = index.saturating_add(1).saturating_sub(visible);
         }
         self.clamp_history_scroll();
+        if self.history.scroll != previous_scroll && self.history.visible {
+            self.sync_history_thumbnails();
+        }
     }
 
     pub(in crate::app) fn select_history_entry(&mut self, index: usize) {
@@ -1861,6 +1893,7 @@ impl App {
             self.history.hovered = None;
             self.history.pressed = None;
             self.history.backdrop_pressed = false;
+            self.sync_history_thumbnails();
             self.invalidate_history_panel();
         }
     }
@@ -2235,29 +2268,46 @@ impl App {
         self.history.thumbnails.clear();
     }
 
+    /// Returns actual history-entry indices of image rows intersecting the
+    /// visible range. Thumbnail filtering must use entry order, not the
+    /// compacted image-only vector order, or mixed text/image lists request
+    /// the wrong rows after scrolling.
+    pub(in crate::app) fn visible_history_thumbnail_indices(
+        entries: &VecDeque<CopyHistoryEntry>,
+        row_start: usize,
+        visible_rows: usize,
+    ) -> Vec<usize> {
+        let start = row_start.min(entries.len());
+        let end = start.saturating_add(visible_rows).min(entries.len());
+        (start..end)
+            .filter(|index| matches!(entries[*index], CopyHistoryEntry::Image { .. }))
+            .collect()
+    }
+
     pub(in crate::app) fn sync_history_thumbnails(&mut self) {
         if !self.history.visible {
             self.cancel_history_thumbnails();
             return;
         }
-        let current: Vec<(ImageFingerprint, HistoryPng)> = self
+        let current: Vec<(usize, ImageFingerprint, HistoryPng)> = self
             .history
             .store
             .entries
             .iter()
-            .filter_map(|entry| match entry {
+            .enumerate()
+            .filter_map(|(index, entry)| match entry {
                 CopyHistoryEntry::Image {
                     png, fingerprint, ..
-                } => Some((*fingerprint, png.clone())),
+                } => Some((index, *fingerprint, png.clone())),
                 CopyHistoryEntry::Text { .. } => None,
             })
             .collect();
         self.history
             .thumbnails
-            .retain(|entry| current.iter().any(|(key, _)| *key == entry.key));
+            .retain(|entry| current.iter().any(|(_, key, _)| *key == entry.key));
         let mut kept_pending = Vec::with_capacity(self.history.pending_thumbnails.len());
         for pending in self.history.pending_thumbnails.drain(..) {
-            if current.iter().any(|(key, _)| *key == pending.key) {
+            if current.iter().any(|(_, key, _)| *key == pending.key) {
                 kept_pending.push(pending);
             } else {
                 pending.job.cancel();
@@ -2267,19 +2317,19 @@ impl App {
         let Some(main_handle) = self.shell.main_handle else {
             return;
         };
-        let visible_range = self.history_layout().map(|layout| {
-            let start = layout.row_start();
-            let end = start
-                .saturating_add(layout.visible_rows())
-                .min(self.history.store.len());
-            start..end
+        let visible_indices = self.history_layout().map(|layout| {
+            Self::visible_history_thumbnail_indices(
+                &self.history.store.entries,
+                layout.row_start(),
+                layout.visible_rows(),
+            )
         });
         let max_dimension = self.history_thumbnail_max_dimension();
         let message_token = self.message_token;
-        for (index, (key, png)) in current.into_iter().enumerate() {
-            if visible_range
+        for (history_index, key, png) in current {
+            if visible_indices
                 .as_ref()
-                .is_some_and(|range| !range.contains(&index))
+                .is_some_and(|indices| !indices.contains(&history_index))
             {
                 continue;
             }
@@ -2515,7 +2565,7 @@ impl App {
     pub(in crate::app) fn history_menu_state(
         &self,
         key: &HistoryKey,
-    ) -> Option<(bool, bool, bool, bool, bool, bool, bool)> {
+    ) -> Option<HistoryMenuAvailability> {
         if !self.history.visible {
             return None;
         }
@@ -2525,6 +2575,9 @@ impl App {
         let pinned = entry.is_pinned();
         let choice_pending = self.history_choice_pending();
         let pinned_budget = self.history_retention_policy().pinned_bytes;
+        let allow_edit = !choice_pending
+            && self.history.edit.is_none()
+            && self.history.pending_image_edit.is_none();
         let allow_toggle_pin = self.history.edit.is_none()
             && !choice_pending
             && (pinned
@@ -2535,17 +2588,16 @@ impl App {
                         .pinned_bytes()
                         .saturating_add(entry.stored_bytes())
                         <= pinned_budget));
-        Some((
+        Some(HistoryMenuAvailability {
             is_image,
-            !choice_pending
-                && self.history.edit.is_none()
-                && self.history.pending_image_edit.is_none(),
-            self.history.pending_copy.is_none(),
-            self.pin_ui.pending_request.is_none() && !choice_pending,
-            !choice_pending,
+            allow_edit,
+            allow_copy: self.history.pending_copy.is_none(),
+            allow_save_as: is_image && allow_edit && self.history.pending_save.is_none(),
+            allow_pin: self.pin_ui.pending_request.is_none() && !choice_pending,
+            allow_delete: !choice_pending,
             pinned,
             allow_toggle_pin,
-        ))
+        })
     }
 
     pub(in crate::app) fn apply_history_menu_choice(
@@ -2560,7 +2612,7 @@ impl App {
             return;
         };
         if self.history.selected.as_ref() != Some(&key) {
-            self.history.selected = Some(key);
+            self.history.selected = Some(key.clone());
             self.ensure_history_index_visible(index);
             self.reset_history_preview_view();
             self.start_history_preview();
@@ -2568,9 +2620,181 @@ impl App {
         match choice {
             HistoryMenuChoice::Edit => self.start_history_edit(),
             HistoryMenuChoice::Copy => self.copy_history_selected(),
+            HistoryMenuChoice::SaveAs => self.queue_history_save_dialog(key),
             HistoryMenuChoice::Pin => self.try_pin_history_selected(),
             HistoryMenuChoice::TogglePin => self.toggle_history_pinned(),
             HistoryMenuChoice::Delete => self.delete_history_selected(),
+        }
+    }
+
+    pub(in crate::app) fn queue_history_save_dialog(&mut self, key: HistoryKey) {
+        if self.exiting
+            || !self.history.visible
+            || self.history.pending_save.is_some()
+            || self.history.edit.is_some()
+            || self.history.pending_image_edit.is_some()
+            || self.history_choice_pending()
+        {
+            return;
+        }
+        let Some(index) = self.history.store.index_of(&key) else {
+            return;
+        };
+        if !matches!(
+            self.history.store.get(index),
+            Some(CopyHistoryEntry::Image { .. })
+        ) {
+            return;
+        }
+        self.effects.push(Effect::HistorySaveDialog { key });
+    }
+
+    pub(in crate::app) fn start_history_save(&mut self, key: HistoryKey, path: PathBuf) {
+        if self.exiting || self.history.pending_save.is_some() {
+            return;
+        }
+        let destination = match normalize_png_destination(path) {
+            Ok(destination) => destination,
+            Err(summary) => {
+                self.report_history_save_result(format!("保存图片失败：{summary}"), false);
+                return;
+            }
+        };
+        let Some(index) = self.history.store.index_of(&key) else {
+            return;
+        };
+        let Some(CopyHistoryEntry::Image { png, .. }) = self.history.store.get(index).cloned()
+        else {
+            return;
+        };
+        let png = match png.load() {
+            Ok(png) => png,
+            Err(error) => {
+                self.report_history_save_result(format!("保存图片失败：{error}"), false);
+                return;
+            }
+        };
+        let Some(main_handle) = self.shell.main_handle else {
+            self.report_history_save_result("保存图片失败：主窗口不可用。".to_owned(), false);
+            return;
+        };
+        let pending_root = self.context.paths.data_dir.clone();
+        let worker_destination = destination.clone();
+        let (sender, receiver) = mpsc::channel();
+        let message_token = self.message_token;
+        let job = match jobs::spawn_cpu(move |cancel| {
+            let result = save_png_bytes_to_temp_with_cancel(
+                png.as_slice(),
+                &worker_destination,
+                Some(&cancel),
+                Some(&pending_root),
+            );
+            let temporary = result.as_ref().ok().cloned();
+            if sender.send(result).is_ok() {
+                if let Err(error) =
+                    main_handle.post_app_message(MSG_HISTORY_SAVE_READY, message_token, 0)
+                {
+                    log::warn!("failed to wake UI after saving history image: {error}");
+                }
+            } else if let Some(temporary) = temporary {
+                let _ = fs::remove_file(&temporary);
+                clear_pending_save_marker(&pending_root, &temporary);
+            }
+        }) {
+            Ok(job) => job,
+            Err(error) => {
+                self.report_history_save_result(
+                    format!("保存图片失败：无法启动保存工作线程：{error}"),
+                    false,
+                );
+                return;
+            }
+        };
+        self.history.pending_save = Some(PendingHistorySave {
+            receiver,
+            job,
+            destination,
+        });
+        self.history.status = "正在保存图片…".to_owned();
+        self.invalidate_history_panel();
+    }
+
+    pub(in crate::app) fn on_history_save_ready(&mut self) {
+        let received = match self.history.pending_save.as_ref() {
+            None => return,
+            Some(saving) => match saving.receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err(SaveFailure::new(
+                    "保存任务提前终止",
+                    "history save worker disconnected before sending a result",
+                )),
+            },
+        };
+        let saving = self
+            .history
+            .pending_save
+            .take()
+            .expect("pending history save checked above");
+        if self.exiting {
+            if let Ok(temporary) = received {
+                let _ = fs::remove_file(&temporary);
+                clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
+            }
+            return;
+        }
+        match received {
+            Ok(temporary) => {
+                if let Err(error) = fs::rename(&temporary, &saving.destination) {
+                    let _ = fs::remove_file(&temporary);
+                    clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
+                    let summary = io_error_summary(&error);
+                    self.report_history_save_result(format!("保存图片失败：{summary}"), false);
+                    return;
+                }
+                clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
+                self.last_save_dir = saving.destination.parent().map(PathBuf::from);
+                let file_name = saving
+                    .destination
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| saving.destination.display().to_string());
+                self.report_history_save_result(format!("已保存图片{file_name}。"), true);
+            }
+            Err(failure) => {
+                log::warn!("failed to save history image: {}", failure.detail);
+                self.report_history_save_result(
+                    format!("保存图片失败：{}", failure.summary),
+                    false,
+                );
+            }
+        }
+    }
+
+    fn report_history_save_result(&mut self, message: String, success: bool) {
+        if success {
+            log::info!("{message}");
+        } else {
+            log::warn!("{message}");
+        }
+        if self.history.visible {
+            self.history.status = message;
+            self.invalidate_history_panel();
+        } else {
+            if !success {
+                self.notify_tray("Dimple 保存图片", &message);
+            }
+            self.set_status(&message);
+        }
+    }
+
+    pub(in crate::app) fn discard_pending_history_save(&mut self) {
+        if let Some(saving) = self.history.pending_save.take() {
+            saving.job.cancel();
+            if let Ok(Ok(temporary)) = saving.receiver.try_recv() {
+                let _ = fs::remove_file(&temporary);
+                clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
+            }
         }
     }
 
@@ -3271,6 +3495,12 @@ impl App {
             self.copy_history_selected();
             return;
         }
+        if modifiers.control && virtual_key == VK_S {
+            if let Some(key) = self.history.selected.clone() {
+                self.queue_history_save_dialog(key);
+            }
+            return;
+        }
         match virtual_key {
             VK_ESCAPE => {
                 if self.history.clear_confirm {
@@ -3370,6 +3600,7 @@ impl App {
                 dpi,
                 self.history.store.len(),
                 self.history.scroll,
+                self.history.clear_confirm,
             )
         } else {
             history_panel_layout(
@@ -3378,6 +3609,8 @@ impl App {
                 dpi,
                 self.history.store.len(),
                 self.history.scroll,
+                self.history.clear_confirm,
+                self.history.preview_zoom,
             )
         };
         let visible_start = layout.row_start();

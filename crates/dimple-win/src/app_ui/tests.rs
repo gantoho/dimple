@@ -9,6 +9,260 @@ fn primary_button_text_uses_single_line_end_ellipsis() {
     assert_eq!(format.0 & DT_SINGLELINE.0, DT_SINGLELINE.0);
 }
 
+fn measure_button_label_ss(dc: HDC, font: &OwnedFont, text: &str) -> i32 {
+    let _font = SelectedObject::select(dc, font.0.into(), "measure button label")
+        .expect("select button font for measuring");
+    let mut buffer: Vec<u16> = text.encode_utf16().collect();
+    let mut bounds = RECT::default();
+    let format = DRAW_TEXT_FORMAT(
+        windows::Win32::Graphics::Gdi::DT_CALCRECT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
+    );
+    // SAFETY: The DC, selected font, UTF-16 buffer, and measurement RECT are
+    // live for this call.
+    unsafe {
+        let _ = DrawTextW(dc, &mut buffer, &mut bounds, format);
+    }
+    (bounds.right - bounds.left).max(0)
+}
+
+fn assert_button_label_fits(
+    dc: HDC,
+    font: &OwnedFont,
+    rect: RectI,
+    unit: f32,
+    label: &str,
+    context: &str,
+) {
+    let (left, right) = button_label_horizontal_bounds(ss(rect.left), ss(rect.right), unit);
+    let available = (right - left).max(0);
+    let measured = measure_button_label_ss(dc, font, label);
+    assert!(
+        measured <= available,
+        "{context}: label {label:?} needs {measured} ss-px but padded button leaves {available} ss-px"
+    );
+}
+
+#[test]
+fn every_fixed_button_keeps_its_label_inside_padded_bounds_across_dpi() {
+    let screen = ScreenDc::new().expect("screen dc for button fit test");
+    let memory = MemoryDc::new(screen.hdc).expect("memory dc for button fit test");
+    for dpi in [96, 120, 144, 168, 192] {
+        let unit = dpi as f32 / 96.0 * SS as f32;
+        let fonts = Fonts::new(unit).expect("button fit fonts");
+        let width = dip_px(MAIN_CLIENT_WIDTH_DIP, dpi) as u32;
+        let height = dip_px(MAIN_CLIENT_HEIGHT_DIP, dpi) as u32;
+        let context = format!("dpi {dpi}");
+
+        let main = main_layout(width, height, dpi);
+        assert_button_label_fits(
+            memory.hdc,
+            &fonts.label,
+            main.start,
+            unit,
+            "开始截图",
+            &context,
+        );
+
+        let hotkeys = hotkey_layout(width, height, dpi);
+        assert_button_label_fits(
+            memory.hdc,
+            &fonts.label,
+            hotkeys.shortcuts,
+            unit,
+            "快捷键一览",
+            &context,
+        );
+        assert_button_label_fits(
+            memory.hdc,
+            &fonts.label,
+            hotkeys.restore_defaults,
+            unit,
+            "恢复默认",
+            &context,
+        );
+
+        let settings = settings_layout(width, height, dpi, 0);
+        for (rect, label) in [
+            (settings.exit_program, "主程序"),
+            (settings.exit_tray, "系统托盘"),
+            (settings.restore_defaults, "恢复默认"),
+        ] {
+            assert_button_label_fits(
+                memory.hdc,
+                &fonts.label,
+                rect,
+                unit,
+                label,
+                &queue_context(&context, "settings"),
+            );
+        }
+
+        let full = history_panel_layout(
+            dip_px(1280, dpi) as u32,
+            dip_px(720, dpi) as u32,
+            dpi,
+            4,
+            0,
+            false,
+            1.0,
+        );
+        let full_confirm = history_panel_layout(
+            dip_px(1280, dpi) as u32,
+            dip_px(720, dpi) as u32,
+            dpi,
+            4,
+            0,
+            true,
+            1.0,
+        );
+        assert_eq!(
+            full.rect(HistoryAction::Clear).width(),
+            full.rect(HistoryAction::Close).width(),
+            "two-character clear and close buttons should share fit-content width"
+        );
+        assert!(
+            full_confirm.rect(HistoryAction::Clear).width()
+                > full.rect(HistoryAction::Clear).width(),
+            "confirmation label should get its own wider fit-content button"
+        );
+        for (action, label) in [
+            (HistoryAction::Clear, "清空"),
+            (HistoryAction::Close, "关闭"),
+            (HistoryAction::ZoomOut, "-"),
+            (HistoryAction::ZoomReset, "800%"),
+            (HistoryAction::ZoomIn, "+"),
+            (HistoryAction::Copy, "复制"),
+            (HistoryAction::Edit, "编辑"),
+            (HistoryAction::Delete, "删除"),
+            (HistoryAction::Pin, "贴图"),
+        ] {
+            assert_button_label_fits(
+                memory.hdc,
+                &fonts.label,
+                full.rect(action),
+                unit,
+                label,
+                &queue_context(&context, "full history"),
+            );
+        }
+        assert_button_label_fits(
+            memory.hdc,
+            &fonts.label,
+            full_confirm.rect(HistoryAction::Clear),
+            unit,
+            "确认清空？",
+            &queue_context(&context, "confirmed full history"),
+        );
+
+        let compact = compact_clipboard_layout(
+            dip_px(COMPACT_CLIPBOARD_WIDTH_DIP, dpi) as u32,
+            dip_px(compact_clipboard_height_dip(4), dpi) as u32,
+            dpi,
+            4,
+            0,
+            false,
+        );
+        let compact_confirm = compact_clipboard_layout(
+            dip_px(COMPACT_CLIPBOARD_WIDTH_DIP, dpi) as u32,
+            dip_px(compact_clipboard_height_dip(4), dpi) as u32,
+            dpi,
+            4,
+            0,
+            true,
+        );
+        assert_eq!(
+            compact.rect(HistoryAction::Clear).width(),
+            compact.rect(HistoryAction::Close).width(),
+            "two-character clear and close buttons should share fit-content width"
+        );
+        assert!(
+            compact_confirm.rect(HistoryAction::Clear).width()
+                > compact.rect(HistoryAction::Clear).width(),
+            "confirmation label should get its own wider fit-content button"
+        );
+        for (action, label) in [
+            (HistoryAction::Clear, "清空"),
+            (HistoryAction::Close, "关闭"),
+        ] {
+            assert_button_label_fits(
+                memory.hdc,
+                &fonts.label,
+                compact.rect(action),
+                unit,
+                label,
+                &queue_context(&context, "compact history"),
+            );
+        }
+        assert_button_label_fits(
+            memory.hdc,
+            &fonts.label,
+            compact_confirm.rect(HistoryAction::Clear),
+            unit,
+            "确认清空？",
+            &queue_context(&context, "confirmed compact history"),
+        );
+
+        let stepper_buttons = [
+            (settings.loupe_zoom_decrease, "-"),
+            (settings.loupe_zoom_increase, "+"),
+            (settings.annotation_color_prev, "-"),
+            (settings.annotation_color_next, "+"),
+            (settings.annotation_width_decrease, "-"),
+            (settings.annotation_width_increase, "+"),
+            (settings.pin_opacity_decrease, "-"),
+            (settings.pin_opacity_increase, "+"),
+            (settings.history_storage_decrease, "-"),
+            (settings.history_storage_increase, "+"),
+            (settings.history_retention_decrease, "-"),
+            (settings.history_retention_increase, "+"),
+        ];
+        for (rect, label) in stepper_buttons {
+            assert_button_label_fits(
+                memory.hdc,
+                &fonts.label,
+                rect,
+                unit,
+                label,
+                &queue_context(&context, "settings stepper"),
+            );
+        }
+
+        for action in ["检查更新", "下载 v0.1.100", "安装 v0.1.100"] {
+            let action_rect = action_row_button_rect(settings.update, action, dpi);
+            assert_button_label_fits(
+                memory.hdc,
+                &fonts.label,
+                action_rect,
+                unit,
+                action,
+                &queue_context(&context, "settings action"),
+            );
+        }
+
+        let zoomed = history_panel_layout(
+            dip_px(1280, dpi) as u32,
+            dip_px(720, dpi) as u32,
+            dpi,
+            4,
+            0,
+            false,
+            8.0,
+        );
+        assert_button_label_fits(
+            memory.hdc,
+            &fonts.label,
+            zoomed.rect(HistoryAction::ZoomReset),
+            unit,
+            "800%",
+            &queue_context(&context, "zoomed history"),
+        );
+    }
+}
+
+fn queue_context(base: &str, part: &str) -> String {
+    format!("{base} {part}")
+}
+
 #[test]
 fn tab_bar_layout_hit_tests_every_tab_and_scales_with_dpi() {
     let tabs = tab_bar_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
@@ -94,10 +348,11 @@ fn header_actions_layout_places_buttons_right_aligned_and_scales_with_dpi() {
 #[test]
 fn main_layout_hit_tests_actions_and_scales_with_dpi() {
     let layout = main_layout(MAIN_CLIENT_WIDTH_DIP as u32, 280, 96);
-    assert_eq!(layout.start.width(), 96);
+    let start_width = dip_px(fit_content_button_width_dip("开始截图", 96), 96);
+    assert_eq!(layout.start.width(), start_width);
     assert_eq!(layout.start.height(), 32);
     assert_eq!(layout.hero_title.left, 78);
-    assert_eq!(layout.start.left, 276);
+    assert_eq!(layout.start.left, 372 - start_width);
     assert_eq!(layout.start.right, 372);
     assert_eq!(layout.start.top, 122);
     assert_eq!(layout.start.bottom, 154);
@@ -167,11 +422,12 @@ fn main_layout_hit_tests_actions_and_scales_with_dpi() {
     assert_eq!(layout.hit_test(PointI::new(100, 520)), None);
 
     let scaled = main_layout(600, 420, 144);
+    let scaled_start_width = dip_px(fit_content_button_width_dip("开始截图", 144), 144);
     assert_eq!(scaled.hero.left, 24);
     assert_eq!(scaled.hero.right, 576);
-    assert_eq!(scaled.start.left, 414);
+    assert_eq!(scaled.start.left, 558 - scaled_start_width);
     assert_eq!(scaled.start.right, 558);
-    assert_eq!(scaled.start.width(), 144);
+    assert_eq!(scaled.start.width(), scaled_start_width);
     assert_eq!(scaled.start.height(), 48);
     assert_eq!(scaled.hero_title.left, 117);
     assert!(scaled.hero.bottom > scaled.hero.top);
@@ -248,10 +504,14 @@ fn hotkey_layout_hit_tests_every_control() {
     // Footer (ADR-0048): native shortcut-reference entry on the left and
     // restore-defaults on the right; no cancel/save buttons or status strip.
     assert_eq!(layout.shortcuts.left, 16);
-    assert_eq!(layout.shortcuts.right, 112);
+    let shortcuts_width = dip_px(fit_content_button_width_dip("快捷键一览", 96), 96);
+    assert_eq!(layout.shortcuts.width(), shortcuts_width);
+    assert_eq!(layout.shortcuts.right, 16 + shortcuts_width);
     assert_eq!(layout.shortcuts.top, MAIN_CLIENT_HEIGHT_DIP - 46);
     assert_eq!(layout.shortcuts.bottom, MAIN_CLIENT_HEIGHT_DIP - 10);
-    assert_eq!(layout.restore_defaults.left, 288);
+    let restore_width = dip_px(fit_content_button_width_dip("恢复默认", 96), 96);
+    assert_eq!(layout.restore_defaults.width(), restore_width);
+    assert_eq!(layout.restore_defaults.left, 384 - restore_width);
     assert_eq!(layout.restore_defaults.right, 384);
     assert_eq!(layout.restore_defaults.top, MAIN_CLIENT_HEIGHT_DIP - 46);
     assert_eq!(layout.restore_defaults.bottom, MAIN_CLIENT_HEIGHT_DIP - 10);
@@ -371,35 +631,43 @@ fn settings_layout_hit_tests_every_control() {
         assert_eq!(group.right, MAIN_CLIENT_WIDTH_DIP - 16);
     }
     // Two side-by-side exit-button choices, right-aligned inside the row.
-    assert_eq!(layout.exit_program.left, 170);
-    assert_eq!(layout.exit_program.right, 254);
-    assert_eq!(layout.exit_tray.left, 258);
+    let exit_program_width = dip_px(fit_content_button_width_dip("主程序", 96), 96);
+    let exit_tray_width = dip_px(fit_content_button_width_dip("系统托盘", 96), 96);
     assert_eq!(layout.exit_tray.right, 370);
+    assert_eq!(layout.exit_tray.width(), exit_tray_width);
+    assert_eq!(layout.exit_program.right, layout.exit_tray.left - 4);
+    assert_eq!(layout.exit_program.width(), exit_program_width);
     assert_eq!(layout.exit_program.height(), 30);
     assert_eq!(layout.exit_program.top, 711);
     assert_eq!(layout.exit_tray.top, 711);
     assert_eq!(layout.exit_tray.right, layout.exit_action.right - 14);
-    assert_eq!(layout.loupe_zoom_decrease.left, 268);
-    assert_eq!(layout.loupe_zoom_decrease.right, 296);
+    let decrease_width = dip_px(symbol_button_width_dip("-", 96), 96);
+    let increase_width = dip_px(symbol_button_width_dip("+", 96), 96);
     assert_eq!(layout.loupe_zoom_decrease.height(), 28);
-    assert_eq!(layout.loupe_zoom_value.left, 299);
-    assert_eq!(layout.loupe_zoom_value.right, 339);
-    assert_eq!(layout.loupe_zoom_increase.left, 342);
+    assert_eq!(layout.loupe_zoom_decrease.width(), decrease_width);
+    assert_eq!(layout.loupe_zoom_increase.width(), increase_width);
     assert_eq!(layout.loupe_zoom_increase.right, 370);
+    assert_eq!(
+        layout.loupe_zoom_value.right,
+        layout.loupe_zoom_increase.left - 3
+    );
+    assert_eq!(layout.loupe_zoom_value.width(), 40);
+    assert_eq!(
+        layout.loupe_zoom_decrease.right,
+        layout.loupe_zoom_value.left - 3
+    );
     assert_eq!(layout.loupe_zoom_value.top, 264);
     assert!(layout.loupe_zoom_increase.right < layout.loupe_zoom.right);
-    assert_eq!(layout.annotation_color_prev.left, 268);
     assert_eq!(layout.annotation_color_next.right, 370);
-    assert_eq!(layout.annotation_width_decrease.left, 268);
     assert_eq!(layout.annotation_width_increase.right, 370);
-    assert_eq!(layout.pin_opacity_decrease.left, 268);
     assert_eq!(layout.pin_opacity_increase.right, 370);
     // The content scrolls below the 102 DIP header and above the fixed footer
     // plus its visible gap (ADR-0053, ADR-0063).
     assert_eq!(layout.viewport.top, 102);
     assert_eq!(layout.viewport.bottom, viewport_bottom);
     assert_eq!(layout.scroll_px, 0);
-    assert_eq!(layout.restore_defaults.left, 288);
+    let restore_width = dip_px(fit_content_button_width_dip("恢复默认", 96), 96);
+    assert_eq!(layout.restore_defaults.left, 384 - restore_width);
     assert_eq!(layout.restore_defaults.right, 384);
     assert_eq!(layout.restore_defaults.top, footer_top);
     assert_eq!(
@@ -731,7 +999,7 @@ pub(super) fn assert_accent_pixel(bitmap: &Bitmap, x: usize, y: usize) {
 fn assert_accent_at(bitmap: &Bitmap, rect: RectI) {
     assert_accent_pixel(
         bitmap,
-        rect.left as usize + 10,
+        rect.left as usize + 3,
         rect.top as usize + rect.height() as usize / 2,
     );
 }
