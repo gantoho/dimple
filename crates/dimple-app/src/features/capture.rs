@@ -498,6 +498,9 @@ impl App {
         let editing = self.phase == Phase::Editing;
         let phase = self.phase;
         let text_editing = self.text_edit.is_some();
+        let editing_pin_id = self.editing_pin_id.is_some();
+        let editing_history_image = self.editing_history_image.is_some();
+        let image_edit_session = editing_pin_id || editing_history_image;
         let App { gpu, capture, .. } = self;
         let gpu = gpu
             .as_ref()
@@ -522,8 +525,11 @@ impl App {
         let selected_annotation = capture
             .selected_annotation
             .and_then(|index| capture.document.items.get(index));
-        let hint = if self.editing_pin_id.is_some() {
+        let hint = if editing_pin_id {
             "贴图编辑 · 选择工具继续标注 · Enter/Ctrl+C 更新并复制 · Ctrl+S 保存 · Esc 取消"
+                .to_owned()
+        } else if editing_history_image {
+            "图片编辑 · 选择工具继续标注 · Enter/Ctrl+C 更新并复制 · Ctrl+S 保存 · Esc 取消"
                 .to_owned()
         } else {
             capture.hint.clone()
@@ -540,7 +546,7 @@ impl App {
                                 .map(|rect| rect.offset(selection.left, selection.top))
                                 .collect();
                             (handles, annotation.bounds())
-                        } else if self.editing_pin_id.is_some() {
+                        } else if image_edit_session {
                             (Vec::new(), None)
                         } else {
                             let handles = selection_handle_rects(selection, size)
@@ -1763,10 +1769,10 @@ impl App {
         {
             Ok(()) => {
                 self.mark_own_clipboard();
-                self.record_copy_history(CopyHistoryEntry::Image {
-                    png: Arc::new(payload.png),
-                    fingerprint: payload.fingerprint,
-                });
+                self.record_copy_history(CopyHistoryEntry::image(
+                    Arc::new(payload.png),
+                    payload.fingerprint,
+                ));
             }
             Err(PublishError::Changed) => {
                 self.copy_failed(
@@ -2175,6 +2181,21 @@ impl App {
     /// session, rasterize the edited document once more and write it back to
     /// the original pin before releasing the overlay.
     pub(in crate::app) fn finish_capture_success(&mut self, status: &str) {
+        if let Some(state) = self.editing_history_image.clone() {
+            let committed = match self.final_image() {
+                Ok(image) => self.commit_history_image_edit(&state, image),
+                Err(error) => Err(error),
+            };
+            self.reopen_history_after_edit = Some(state);
+            if let Err(error) = committed {
+                log::warn!("history image edit commit failed after output completed: {error}");
+                self.queue_alert("Dimple 复制历史", &format!("更新复制历史图片失败：{error}"));
+                self.finish_capture(&format!("{status} 但更新复制历史图片失败：{error}"));
+                return;
+            }
+            self.finish_capture(status);
+            return;
+        }
         if let Some(pin_id) = self.editing_pin_id {
             let committed = match self.final_image() {
                 Ok(image) => self.commit_pin_edit_image(pin_id, image),
@@ -2206,6 +2227,7 @@ impl App {
             self.show_main();
         }
         self.set_status(status);
+        self.reopen_history_after_image_edit();
     }
 
     pub(in crate::app) fn report_failure(&mut self, message: String) {
@@ -2225,6 +2247,7 @@ impl App {
             self.show_main();
         }
         self.queue_alert("Dimple 截图", &message);
+        self.reopen_history_after_image_edit();
     }
 
     pub(in crate::app) fn selection_drag_in_progress(&self) -> bool {

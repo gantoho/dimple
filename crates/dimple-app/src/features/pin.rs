@@ -36,7 +36,11 @@ use super::capture::{
     CaptureState, OverlaySlot, SelectionHandle, overlay_canvas, selection_cursor_shape,
     selection_hint,
 };
-use super::history::{CopyHistoryEntry, HistoryKey, ImageFingerprint, bitmap_fingerprint};
+use super::history::{
+    CopyHistoryEntry, HISTORY_TRANSIENT_MAX_BYTES, HistoryImageEditState, HistoryKey,
+    ImageFingerprint, TextPayload, bitmap_fingerprint, now_unix_seconds, preferred_history_monitor,
+    text_fingerprint,
+};
 use super::shell::run_effect;
 
 pub(in crate::app) const PIN_SHADOW_PADDING_DIP: i32 = 12;
@@ -396,11 +400,11 @@ impl App {
                 .pins
                 .iter()
                 .any(|pin| pin.text.is_none() && pin.fingerprint == Some(*fingerprint)),
-            CopyHistoryEntry::Text { text, .. } => self
-                .pin_ui
-                .pins
-                .iter()
-                .any(|pin| pin.text.as_deref().map(String::as_str) == Some(text.as_str())),
+            CopyHistoryEntry::Text { text, .. } => self.pin_ui.pins.iter().any(|pin| {
+                text.load().ok().is_some_and(|payload| {
+                    pin.text.as_deref().map(String::as_str) == Some(payload.text.as_str())
+                })
+            }),
         }
     }
 
@@ -499,10 +503,7 @@ impl App {
                     && let (Some(png), Some(HistoryKey::Image(fingerprint))) =
                         (png, current_key.as_ref())
                 {
-                    self.record_copy_history(CopyHistoryEntry::Image {
-                        png: Arc::new(png),
-                        fingerprint: *fingerprint,
-                    });
+                    self.record_copy_history(CopyHistoryEntry::image(Arc::new(png), *fingerprint));
                 }
                 if source == PinRequestSource::HistoryChoice {
                     match outcome {
@@ -550,7 +551,10 @@ impl App {
                 };
                 let current_key = self.pin_content_key(outcome.pin_id());
                 if source == PinRequestSource::Clipboard {
-                    self.record_copy_history(CopyHistoryEntry::Text { text, rich });
+                    self.record_copy_history(CopyHistoryEntry::from_text_payload(TextPayload {
+                        text,
+                        rich,
+                    }));
                 }
                 if source == PinRequestSource::HistoryChoice {
                     match outcome {
@@ -1478,6 +1482,171 @@ impl App {
         log::info!("pin edit session started (pin {pin_id}, {width}x{height})");
     }
 
+    pub(in crate::app) fn image_edit_session_active(&self) -> bool {
+        self.editing_pin_id.is_some() || self.editing_history_image.is_some()
+    }
+
+    /// Opens the existing capture/annotation overlay with a history image as
+    /// its source. Committing writes the edited bitmap back to the same
+    /// history entry; cancelling leaves history unchanged (ADR-0064/ADR-0070).
+    pub(in crate::app) fn begin_history_image_edit(&mut self, key: HistoryKey, image: Bitmap) {
+        if self.exiting
+            || self.phase != Phase::Idle
+            || self
+                .shell
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.recording)
+        {
+            return;
+        }
+        let Some(index) = self.history.store.index_of(&key) else {
+            return;
+        };
+        if !matches!(
+            self.history.store.get(index),
+            Some(CopyHistoryEntry::Image { .. })
+        ) {
+            return;
+        }
+        let source = Arc::new(image);
+        let monitors = enumerate_monitors().unwrap_or_default();
+        let Some(monitor) = preferred_history_monitor(&monitors, cursor_position().ok()).cloned()
+        else {
+            self.queue_alert("Dimple 复制历史", "无法编辑图片：没有可用显示器。");
+            return;
+        };
+        let max_width = u32::try_from(monitor.work_area.width()).unwrap_or(u32::MAX);
+        let max_height = u32::try_from(monitor.work_area.height()).unwrap_or(u32::MAX);
+        let (width, height) =
+            fit_pin_edit_dimensions(source.width(), source.height(), max_width, max_height);
+        let frame = if width == source.width() && height == source.height() {
+            source.as_ref().clone()
+        } else {
+            match scale_bitmap(source.as_ref(), width, height) {
+                Ok(bitmap) => bitmap,
+                Err(error) => {
+                    self.queue_alert("Dimple 复制历史", &format!("无法准备图片编辑画布：{error}"));
+                    return;
+                }
+            }
+        };
+        let width_i32 = i32::try_from(width).unwrap_or(i32::MAX);
+        let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
+        let origin = PointI::new(
+            monitor
+                .work_area
+                .left
+                .saturating_add(monitor.work_area.width().saturating_sub(width_i32) / 2),
+            monitor
+                .work_area
+                .top
+                .saturating_add(monitor.work_area.height().saturating_sub(height_i32) / 2),
+        );
+        let bounds = RectI::from_xywh(origin.x, origin.y, width_i32, height_i32);
+        let gpu = match GpuContext::new() {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                self.queue_alert("Dimple 复制历史", &format!("无法初始化图片编辑：{error}"));
+                return;
+            }
+        };
+        let weak = self.this.clone();
+        let window = match Window::create(
+            &WindowConfig {
+                title: "Dimple 历史图片编辑",
+                bounds,
+                kind: WindowKind::Overlay,
+                visible: false,
+            },
+            move |event| {
+                if let Some(app) = weak.upgrade() {
+                    let effects = {
+                        let mut state = app.borrow_mut();
+                        state.on_overlay_event(event);
+                        state.take_effects()
+                    };
+                    for effect in effects {
+                        run_effect(&app, effect);
+                    }
+                }
+            },
+        ) {
+            Ok(window) => window,
+            Err(error) => {
+                self.queue_alert("Dimple 复制历史", &format!("无法创建图片编辑窗口：{error}"));
+                return;
+            }
+        };
+        self.hide_history_panel();
+        self.history.pending_image_edit = None;
+        let handle = window.handle();
+        let selection = RectI::from_origin_size(PointI::new(0, 0), SizeU::new(width, height));
+        let restore_main = self.shell.main_visible;
+        if restore_main {
+            self.hide_main();
+        }
+        self.gpu = Some(gpu);
+        self.capture = Some(CaptureState {
+            toolbar: None,
+            capture_id: 0,
+            slots: vec![OverlaySlot {
+                _window: window,
+                handle,
+                bounds,
+                work_area: monitor.work_area,
+                dpi: monitor.dpi.max(96),
+                frame,
+                renderer: None,
+            }],
+            selection: Some(selection),
+            anchor: None,
+            active_monitor: Some(0),
+            windows: Vec::new(),
+            refinements: HashMap::new(),
+            preview: None,
+            preview_monitor: None,
+            press_region: None,
+            drag_started: false,
+            selection_gesture_cancelled: false,
+            drag_threshold: mouse_drag_threshold(),
+            cursor: None,
+            cursor_monitor: None,
+            loupe_color_format: LoupeColorFormat::Rgb,
+            loupe_zoom: normalize_loupe_zoom(self.context.config.loupe_zoom) as f32,
+            loupe_offset: PointI::new(0, 0),
+            hint: selection_hint(Some(selection)),
+            document: Document::default(),
+            mosaics_revision: 0,
+            selected_annotation: None,
+            annotation_adjust: None,
+            style_edit_origin: None,
+            draft: None,
+            shape_anchor: None,
+            line_angle_lock: None,
+            mosaic_source: None,
+            adjust: None,
+            style_panel: None,
+        });
+        self.phase = Phase::Editing;
+        self.editing_pin_id = None;
+        self.editing_history_image = Some(HistoryImageEditState { key });
+        self.annotation_tool = None;
+        self.restore_main = restore_main;
+        self.force_session_ime();
+        if let Err(error) = self.render_overlay(0) {
+            self.report_failure(format!("无法绘制图片编辑画布：{error}"));
+            return;
+        }
+        handle.show();
+        if !handle.activate() {
+            self.report_failure("无法激活图片编辑窗口；已取消本次编辑。".to_owned());
+            return;
+        }
+        self.show_toolbar();
+        log::info!("history image edit session started ({width}x{height})");
+    }
+
     pub(in crate::app) fn pin_capture(&mut self, copy_to_clipboard: bool) {
         if self.phase != Phase::Editing || self.exiting {
             return;
@@ -1521,6 +1690,20 @@ impl App {
                 Err(error) => {
                     log::warn!("pin edit update failed: {error}");
                     self.show_capture_hint(format!("无法更新贴图：{error}。"));
+                    self.show_toolbar();
+                }
+            }
+            return;
+        }
+        if let Some(state) = self.editing_history_image.clone() {
+            match self.commit_history_image_edit(&state, image) {
+                Ok(()) => {
+                    self.reopen_history_after_edit = Some(state);
+                    self.finish_capture("已更新复制历史图片。");
+                }
+                Err(error) => {
+                    log::warn!("history image edit update failed: {error}");
+                    self.show_capture_hint(format!("无法更新复制历史图片：{error}。"));
                     self.show_toolbar();
                 }
             }
@@ -1589,7 +1772,10 @@ impl App {
             match clipboard::publish_text_with_html(main_handle, sequence, &text, rich.as_deref()) {
                 Ok(()) => {
                     self.mark_own_clipboard();
-                    self.record_copy_history(CopyHistoryEntry::Text { text, rich });
+                    self.record_copy_history(CopyHistoryEntry::from_text_payload(TextPayload {
+                        text,
+                        rich,
+                    }));
                     self.set_status("已复制文字到剪贴板。");
                     log::info!("pin text copied to clipboard");
                 }
@@ -1686,10 +1872,10 @@ impl App {
             }
         }
         self.mark_own_clipboard();
-        self.record_copy_history(CopyHistoryEntry::Image {
-            png: Arc::new(payload.png),
-            fingerprint: payload.fingerprint,
-        });
+        self.record_copy_history(CopyHistoryEntry::image(
+            Arc::new(payload.png),
+            payload.fingerprint,
+        ));
         if let Some(pin) = self
             .pin_ui
             .pins
@@ -1875,6 +2061,64 @@ impl App {
         Ok(())
     }
 
+    /// Writes the edited canvas back into its copy-history image entry,
+    /// preserving pinned state and merging an existing identical image.
+    pub(in crate::app) fn commit_history_image_edit(
+        &mut self,
+        state: &HistoryImageEditState,
+        image: Bitmap,
+    ) -> Result<(), String> {
+        let Some(index) = self.history.store.index_of(&state.key) else {
+            return Err("原复制历史图片已不存在".to_owned());
+        };
+        let png = encode_png(&image).map_err(|error| error.to_string())?;
+        if png.len() > HISTORY_TRANSIENT_MAX_BYTES {
+            return Err("编辑后的图片过大，超出当前会话临时内存预算。".to_owned());
+        }
+        let fingerprint = bitmap_fingerprint(&image);
+        let new_key = HistoryKey::Image(fingerprint);
+        let old_pinned = self
+            .history
+            .store
+            .get(index)
+            .is_some_and(CopyHistoryEntry::is_pinned);
+        if let Some(other) = self.history.store.index_of(&new_key)
+            && other != index
+        {
+            self.history.store.remove(index);
+            let merged_index = if index < other { other - 1 } else { other };
+            if old_pinned
+                && let Some(entry) = self.history.store.get_mut(merged_index)
+                && entry.is_persistable()
+            {
+                entry.set_pinned(true);
+            }
+            self.history.selected = Some(new_key.clone());
+            self.ensure_history_index_visible(merged_index);
+        } else if self
+            .history
+            .store
+            .replace(index, CopyHistoryEntry::image(Arc::new(png), fingerprint))
+        {
+            self.history.selected = Some(new_key.clone());
+            self.ensure_history_index_visible(index);
+        } else {
+            return Err("保存图片编辑失败".to_owned());
+        }
+        self.history.pending_image_edit = None;
+        self.reset_history_preview_view();
+        self.apply_copy_history_retention(now_unix_seconds());
+        if self.history.store.index_of(&new_key).is_none() {
+            return Err("编辑后的图片过大，超出当前会话临时预算，未保留".to_owned());
+        }
+        self.persist_copy_history();
+        self.editing_history_image = None;
+        self.invalidate_history_panel();
+        self.invalidate_main();
+        log::info!("copy history image edit committed");
+        Ok(())
+    }
+
     pub(in crate::app) fn discard_pending_pin_save(&mut self) {
         if let Some(saving) = self.pin_ui.pending_save.take() {
             saving.job.cancel();
@@ -1966,14 +2210,20 @@ pub(in crate::app) fn prepare_pin_input(
         }
         PinPrepareInput::History(CopyHistoryEntry::Image { png, .. }) => {
             let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+            let png = png.load()?;
             let image = decode_png_scaled(&png, 0).map_err(|error| error.to_string())?;
             if cancel.is_cancelled() {
                 return Err("读取已取消".to_owned());
             }
             Ok(PreparedClipboardPin::Image { image, png: None })
         }
-        PinPrepareInput::History(CopyHistoryEntry::Text { text, rich }) => {
-            prepare_text_pin(text.as_ref().clone(), rich, text_dpi)
+        PinPrepareInput::History(CopyHistoryEntry::Text { text, .. }) => {
+            let payload = text.load()?;
+            prepare_text_pin(
+                payload.text.as_ref().clone(),
+                payload.rich.clone(),
+                text_dpi,
+            )
         }
     }
 }
@@ -1996,7 +2246,7 @@ pub(in crate::app) fn prepare_text_pin(
 
 pub(in crate::app) fn pin_content_key(pin: &PinState) -> Option<HistoryKey> {
     if let Some(text) = pin.text.as_ref() {
-        Some(HistoryKey::Text(text.as_ref().clone()))
+        Some(HistoryKey::Text(text_fingerprint(text.as_str())))
     } else {
         pin.fingerprint.map(HistoryKey::Image)
     }

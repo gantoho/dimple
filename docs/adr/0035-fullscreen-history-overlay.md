@@ -1,6 +1,6 @@
 # ADR-0035：全屏半透明复制历史浮层
 
-- **状态**：已接受（修订 [ADR-0033](0033-history-side-panel.md) 的窗口形态、布局与背景决定；背景模糊与列表缩略图由 [ADR-0036](0036-history-overlay-blur-and-thumbnails.md) 增补）
+- **状态**：已接受（修订 [ADR-0033](0033-history-side-panel.md) 的窗口形态、布局与背景决定；背景模糊与列表缩略图由 [ADR-0036](0036-history-overlay-blur-and-thumbnails.md) 增补；主显示器固定展示由 [ADR-0069](0069-history-persistence-active-monitor-and-edit-writeback.md) 修订为鼠标所在显示器展示）
 - **日期**：2026-12-23
 - **决策者**：项目所有者提出，编码代理实施
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[Windows 兼容性](../WINDOWS_COMPATIBILITY.md)

@@ -17,38 +17,59 @@ pub enum HistoryMenuChoice {
     Edit,
     Copy,
     Pin,
+    TogglePin,
     Delete,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryMenuOptions {
+    pub is_image: bool,
+    pub allow_edit: bool,
+    pub allow_copy: bool,
+    pub allow_pin: bool,
+    pub allow_delete: bool,
+    pub pinned: bool,
+    pub allow_toggle_pin: bool,
 }
 
 const MENU_EDIT: u32 = 304;
 const MENU_COPY: u32 = 301;
 const MENU_PIN: u32 = 302;
 const MENU_DELETE: u32 = 303;
+const MENU_TOGGLE_PIN: u32 = 305;
 
 /// Shows the copy-history context menu at the cursor and returns the chosen
 /// action. Unavailable items stay visible but grayed out.
 pub fn show_history_menu(
     owner: WindowHandle,
-    is_image: bool,
-    allow_edit: bool,
-    allow_copy: bool,
-    allow_pin: bool,
-    allow_delete: bool,
+    options: HistoryMenuOptions,
 ) -> Result<Option<HistoryMenuChoice>, WinError> {
+    let HistoryMenuOptions {
+        is_image,
+        allow_edit,
+        allow_copy,
+        allow_pin,
+        allow_delete,
+        pinned,
+        allow_toggle_pin,
+    } = options;
     theme::prepare_menu_theme(owner);
     // SAFETY: CreatePopupMenu takes no arguments and returns an owned menu handle.
     let menu: HMENU = unsafe { CreatePopupMenu() }.context("CreatePopupMenu")?;
     let result = (|| -> Result<Option<HistoryMenuChoice>, WinError> {
-        if !is_image {
-            let edit_flags = if allow_edit {
-                MF_STRING
-            } else {
-                MF_STRING | MF_GRAYED
-            };
-            // SAFETY: The label is a static UTF-16 literal and `menu` is valid.
-            unsafe { AppendMenuW(menu, edit_flags, MENU_EDIT as usize, w!("编辑文字")) }
-                .context("AppendMenuW(history edit)")?;
-        }
+        let edit_flags = if allow_edit {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        let edit_label = if is_image {
+            w!("编辑图片")
+        } else {
+            w!("编辑文字")
+        };
+        // SAFETY: The label is a static UTF-16 literal and `menu` is valid.
+        unsafe { AppendMenuW(menu, edit_flags, MENU_EDIT as usize, edit_label) }
+            .context("AppendMenuW(history edit)")?;
         let copy_label = if is_image {
             w!("复制图片")
         } else {
@@ -70,6 +91,26 @@ pub fn show_history_menu(
         // SAFETY: Same contract as above.
         unsafe { AppendMenuW(menu, pin_flags, MENU_PIN as usize, w!("贴图")) }
             .context("AppendMenuW(history pin)")?;
+        let toggle_pin_flags = if allow_toggle_pin {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        let toggle_pin_label = if pinned {
+            w!("取消固定")
+        } else {
+            w!("固定到历史")
+        };
+        // SAFETY: The label is a static UTF-16 literal and `menu` is valid.
+        unsafe {
+            AppendMenuW(
+                menu,
+                toggle_pin_flags,
+                MENU_TOGGLE_PIN as usize,
+                toggle_pin_label,
+            )
+        }
+        .context("AppendMenuW(history toggle pinned)")?;
         // SAFETY: Separator ignores the label.
         unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, w!("")) }
             .context("AppendMenuW(history separator)")?;
@@ -129,6 +170,7 @@ pub fn show_history_menu(
             MENU_EDIT => Some(HistoryMenuChoice::Edit),
             MENU_COPY => Some(HistoryMenuChoice::Copy),
             MENU_PIN => Some(HistoryMenuChoice::Pin),
+            MENU_TOGGLE_PIN => Some(HistoryMenuChoice::TogglePin),
             MENU_DELETE => Some(HistoryMenuChoice::Delete),
             _ => None,
         })

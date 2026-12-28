@@ -10,9 +10,11 @@ use crate::app::ui::toolbar::argb_to_hsv;
 use crate::app::{App, Phase, VK_BACK, VK_DELETE, VK_ESCAPE};
 use crate::config::{
     ANNOTATION_COLOR_PRESETS, ANNOTATION_WIDTH_MAX_DIP, ANNOTATION_WIDTH_MIN_DIP, PIN_OPACITY_MAX,
-    PIN_OPACITY_MIN, PIN_OPACITY_STEP,
+    PIN_OPACITY_MIN, PIN_OPACITY_STEP, normalize_history_retention_days,
+    normalize_history_storage_mb, stepped_history_retention_days, stepped_history_storage_mb,
 };
 
+use super::history::now_unix_seconds;
 use super::shell::{
     HOTKEY_CAPTURE, HOTKEY_CAPTURE_ALT, HOTKEY_CLOSE_PINS, HOTKEY_CLOSE_PINS_ALT, HOTKEY_HISTORY,
     HOTKEY_HISTORY_ALT, HOTKEY_OPEN_SETTINGS, HOTKEY_OPEN_SETTINGS_ALT, HOTKEY_PIN, HOTKEY_PIN_ALT,
@@ -415,6 +417,43 @@ impl App {
                 self.apply_setting_change("记录复制历史", |config| {
                     config.record_copy_history = target
                 });
+                if !self.context.config.record_copy_history {
+                    self.clear_persisted_copy_history();
+                }
+            }
+            SettingsControl::HistoryStorageDecrease | SettingsControl::HistoryStorageIncrease => {
+                let steps = if matches!(control, SettingsControl::HistoryStorageDecrease) {
+                    -1
+                } else {
+                    1
+                };
+                let current = normalize_history_storage_mb(self.context.config.history_storage_mb);
+                let target = stepped_history_storage_mb(current, steps);
+                if target != current {
+                    self.apply_setting_change("历史容量", |config| {
+                        config.history_storage_mb = target
+                    });
+                    self.apply_copy_history_retention(now_unix_seconds());
+                    self.persist_copy_history();
+                }
+            }
+            SettingsControl::HistoryRetentionDecrease
+            | SettingsControl::HistoryRetentionIncrease => {
+                let steps = if matches!(control, SettingsControl::HistoryRetentionDecrease) {
+                    -1
+                } else {
+                    1
+                };
+                let current =
+                    normalize_history_retention_days(self.context.config.history_retention_days);
+                let target = stepped_history_retention_days(current, steps);
+                if target != current {
+                    self.apply_setting_change("历史保留时间", |config| {
+                        config.history_retention_days = target
+                    });
+                    self.apply_copy_history_retention(now_unix_seconds());
+                    self.persist_copy_history();
+                }
             }
             SettingsControl::ClipboardOnlyMode => {
                 let target = !self.context.config.clipboard_only_mode;
@@ -477,6 +516,8 @@ impl App {
             self.queue_alert("Dimple 设置", &message);
         } else {
             self.sync_annotation_style();
+            self.apply_copy_history_retention(now_unix_seconds());
+            self.persist_copy_history();
             log::info!("settings restored to defaults");
         }
         self.invalidate_main();

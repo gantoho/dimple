@@ -78,19 +78,19 @@ const HOME_QUICK_HOTKEY_WIDTH_DIP: i32 = 112;
 const HOME_QUICK_HOTKEY_HEIGHT_DIP: i32 = 28;
 /// Gap between settings section cards.
 const SETTINGS_GROUP_GAP_DIP: i32 = 8;
-/// Number of settings rows and section cards (ADR-0053).
-const SETTINGS_ROW_COUNT: usize = 12;
+/// Number of settings rows and section cards (ADR-0053, ADR-0070).
+const SETTINGS_ROW_COUNT: usize = 14;
 const SETTINGS_GROUP_COUNT: usize = 5;
 /// Bottom margin below the last settings card when fully scrolled.
 const SETTINGS_BOTTOM_MARGIN_DIP: i32 = 18;
 /// Visible gap between the settings scroll viewport and the fixed footer.
 const SETTINGS_FOOTER_GAP_DIP: i32 = 12;
 /// Row ranges of the five settings section cards (index ranges into the
-/// twelve settings rows, ordered by category): startup (0–2), screenshot and
-/// annotation (2–6), pin and history (6–9), window/notifications (9–11),
-/// update (11–12).
+/// fourteen settings rows, ordered by category): startup (0–2), screenshot and
+/// annotation (2–6), pin and history (6–11), window/notifications (11–13),
+/// update (13–14).
 const SETTINGS_GROUP_RANGES: [(usize, usize); SETTINGS_GROUP_COUNT] =
-    [(0, 2), (2, 6), (6, 9), (9, 11), (11, 12)];
+    [(0, 2), (2, 6), (6, 11), (11, 13), (13, 14)];
 /// Scrollbar geometry and wheel step for the scrollable settings page.
 const SCROLLBAR_WIDTH_DIP: i32 = 4;
 const SCROLLBAR_MIN_THUMB_DIP: i32 = 24;
@@ -538,6 +538,10 @@ pub enum SettingsControl {
     PinOpacityDecrease,
     PinOpacityIncrease,
     RecordHistory,
+    HistoryStorageDecrease,
+    HistoryStorageIncrease,
+    HistoryRetentionDecrease,
+    HistoryRetentionIncrease,
     ClipboardOnlyMode,
     Update,
     AutoUpdate,
@@ -546,7 +550,7 @@ pub enum SettingsControl {
 }
 
 impl SettingsControl {
-    pub const TAB_ORDER: [SettingsControl; 18] = [
+    pub const TAB_ORDER: [SettingsControl; 22] = [
         SettingsControl::Autostart,
         SettingsControl::AutoUpdate,
         SettingsControl::HideUi,
@@ -559,6 +563,10 @@ impl SettingsControl {
         SettingsControl::PinOpacityDecrease,
         SettingsControl::PinOpacityIncrease,
         SettingsControl::RecordHistory,
+        SettingsControl::HistoryStorageDecrease,
+        SettingsControl::HistoryStorageIncrease,
+        SettingsControl::HistoryRetentionDecrease,
+        SettingsControl::HistoryRetentionIncrease,
         SettingsControl::ClipboardOnlyMode,
         SettingsControl::DisableNotifications,
         SettingsControl::ExitProgram,
@@ -613,6 +621,14 @@ pub struct SettingsLayout {
     pub pin_opacity_increase: RectI,
     pin_opacity_value: RectI,
     pub record_history: RectI,
+    pub history_storage: RectI,
+    pub history_storage_decrease: RectI,
+    pub history_storage_increase: RectI,
+    history_storage_value: RectI,
+    pub history_retention: RectI,
+    pub history_retention_decrease: RectI,
+    pub history_retention_increase: RectI,
+    history_retention_value: RectI,
     pub clipboard_only_mode: RectI,
     pub update: RectI,
     pub auto_update: RectI,
@@ -641,6 +657,10 @@ impl SettingsLayout {
             SettingsControl::PinOpacityDecrease => self.pin_opacity_decrease,
             SettingsControl::PinOpacityIncrease => self.pin_opacity_increase,
             SettingsControl::RecordHistory => self.record_history,
+            SettingsControl::HistoryStorageDecrease => self.history_storage_decrease,
+            SettingsControl::HistoryStorageIncrease => self.history_storage_increase,
+            SettingsControl::HistoryRetentionDecrease => self.history_retention_decrease,
+            SettingsControl::HistoryRetentionIncrease => self.history_retention_increase,
             SettingsControl::ClipboardOnlyMode => self.clipboard_only_mode,
             SettingsControl::Update => self.update,
             SettingsControl::AutoUpdate => self.auto_update,
@@ -692,6 +712,12 @@ pub struct SettingsWindowSurface<'a> {
     pub pin_opacity_decrease_enabled: bool,
     pub pin_opacity_increase_enabled: bool,
     pub record_history: bool,
+    pub history_storage_label: &'a str,
+    pub history_storage_decrease_enabled: bool,
+    pub history_storage_increase_enabled: bool,
+    pub history_retention_label: &'a str,
+    pub history_retention_decrease_enabled: bool,
+    pub history_retention_increase_enabled: bool,
     pub clipboard_only_mode: bool,
     pub auto_update: bool,
     /// Version shown as the update row title, e.g. `当前版本 0.1.0`.
@@ -741,7 +767,7 @@ const HOTKEY_ORDER: [MainControl; 12] = [
     MainControl::Hotkey(HotkeyControl::RestoreDefaults),
 ];
 
-const SETTINGS_ORDER: [MainControl; 23] = [
+const SETTINGS_ORDER: [MainControl; 27] = [
     MainControl::Tab(MainTab::Home),
     MainControl::Tab(MainTab::Hotkey),
     MainControl::Tab(MainTab::Settings),
@@ -759,6 +785,10 @@ const SETTINGS_ORDER: [MainControl; 23] = [
     MainControl::Setting(SettingsControl::PinOpacityDecrease),
     MainControl::Setting(SettingsControl::PinOpacityIncrease),
     MainControl::Setting(SettingsControl::RecordHistory),
+    MainControl::Setting(SettingsControl::HistoryStorageDecrease),
+    MainControl::Setting(SettingsControl::HistoryStorageIncrease),
+    MainControl::Setting(SettingsControl::HistoryRetentionDecrease),
+    MainControl::Setting(SettingsControl::HistoryRetentionIncrease),
     MainControl::Setting(SettingsControl::ClipboardOnlyMode),
     MainControl::Setting(SettingsControl::DisableNotifications),
     MainControl::Setting(SettingsControl::ExitProgram),
@@ -1062,6 +1092,8 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
         annotation_width,
         pin_opacity,
         record_history,
+        history_storage,
+        history_retention,
         clipboard_only_mode,
         disable_notifications,
         exit_action,
@@ -1121,6 +1153,10 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
     let (annotation_width_decrease, annotation_width_value, annotation_width_increase) =
         stepper(annotation_width);
     let (pin_opacity_decrease, pin_opacity_value, pin_opacity_increase) = stepper(pin_opacity);
+    let (history_storage_decrease, history_storage_value, history_storage_increase) =
+        stepper(history_storage);
+    let (history_retention_decrease, history_retention_value, history_retention_increase) =
+        stepper(history_retention);
 
     let footer_button_top = footer_top(height, dpi);
     let footer_button_height = dip_px(FOOTER_BUTTON_HEIGHT_DIP, dpi);
@@ -1157,6 +1193,14 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
         pin_opacity_increase,
         pin_opacity_value,
         record_history,
+        history_storage,
+        history_storage_decrease,
+        history_storage_value,
+        history_storage_increase,
+        history_retention,
+        history_retention_decrease,
+        history_retention_value,
+        history_retention_increase,
         clipboard_only_mode,
         update,
         auto_update,
@@ -2709,6 +2753,81 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         record_history_hovered,
         record_history_pressed,
         surface.focused == Some(SettingsControl::RecordHistory),
+    )?;
+
+    let history_storage_focused = matches!(
+        surface.focused,
+        Some(SettingsControl::HistoryStorageDecrease | SettingsControl::HistoryStorageIncrease)
+    );
+    draw_list_row(
+        dc,
+        layout.history_storage,
+        layout.history_storage_decrease.left - gap,
+        unit,
+        &fonts,
+        RowGlyph::History,
+        TINT_TEAL,
+        "历史容量 (MB)",
+        &fonts.row_title,
+        "",
+        col!(text_secondary),
+        false,
+        false,
+        history_storage_focused,
+    )?;
+    draw_stepper_row(
+        dc,
+        layout.history_storage_value,
+        layout.history_storage_decrease,
+        layout.history_storage_increase,
+        unit,
+        surface.history_storage_label,
+        None,
+        surface.history_storage_decrease_enabled,
+        surface.history_storage_increase_enabled,
+        SettingsControl::HistoryStorageDecrease,
+        SettingsControl::HistoryStorageIncrease,
+        surface.hovered,
+        surface.pressed,
+        surface.focused,
+        &fonts,
+    )?;
+    let history_retention_focused = matches!(
+        surface.focused,
+        Some(SettingsControl::HistoryRetentionDecrease | SettingsControl::HistoryRetentionIncrease)
+    );
+    draw_list_row(
+        dc,
+        layout.history_retention,
+        layout.history_retention_decrease.left - gap,
+        unit,
+        &fonts,
+        RowGlyph::Clipboard,
+        TINT_BLUE,
+        "保留天数 (天)",
+        &fonts.row_title,
+        "",
+        col!(text_secondary),
+        false,
+        false,
+        history_retention_focused,
+    )?;
+    draw_stepper_row(
+        dc,
+        layout.history_retention_value,
+        layout.history_retention_decrease,
+        layout.history_retention_increase,
+        unit,
+        surface.history_retention_label,
+        None,
+        surface.history_retention_decrease_enabled,
+        surface.history_retention_increase_enabled,
+        SettingsControl::HistoryRetentionDecrease,
+        SettingsControl::HistoryRetentionIncrease,
+        surface.hovered,
+        surface.pressed,
+        surface.focused,
+        &fonts,
     )?;
 
     let clipboard_only_hovered = surface.hovered == Some(SettingsControl::ClipboardOnlyMode);

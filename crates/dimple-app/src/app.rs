@@ -34,10 +34,10 @@ use dimple_win::window::{Window, WindowHandle, run_message_loop};
 use crate::app::features::capture::{CaptureResult, CaptureState, PendingRefinement};
 use crate::app::features::editor::{AnnotationTool, TextEditInfo};
 use crate::app::features::history::{
-    CopyHistory, HistoryBackdrop, HistoryEditState, HistoryKey, HistoryPreviewDrag,
-    HistoryPreviewState, HistoryThumbnailEntry, ImageFingerprint, PendingClipboardImage,
-    PendingHistoryAnchor, PendingHistoryBackdrop, PendingHistoryCopy, PendingHistoryPreview,
-    PendingHistoryThumbnail,
+    CopyHistory, HistoryBackdrop, HistoryEditState, HistoryImageEditState, HistoryKey,
+    HistoryPreviewDrag, HistoryPreviewState, HistoryThumbnailEntry, ImageFingerprint,
+    PendingClipboardImage, PendingHistoryAnchor, PendingHistoryBackdrop, PendingHistoryCopy,
+    PendingHistoryPreview, PendingHistoryThumbnail, now_unix_seconds,
 };
 use crate::app::features::pin::{
     PendingPinRequest, PendingPinSave, PendingPinZoom, PinCopyState, PinState,
@@ -278,6 +278,10 @@ struct HistoryUiState {
     window: Option<Window>,
     handle: Option<WindowHandle>,
     visible: bool,
+    /// Physical bounds of the currently visible full-screen history overlay
+    /// on its chosen monitor. Kept while visible so cursor movement to another
+    /// monitor cannot make painting/repositioning switch monitors mid-session.
+    bounds: Option<RectI>,
     edit: Option<HistoryEditState>,
     /// True while the window is showing the compact clipboard panel (ADR-0057).
     compact: bool,
@@ -299,6 +303,8 @@ struct HistoryUiState {
     status: String,
     preview: Option<HistoryPreviewState>,
     pending_preview: Option<PendingHistoryPreview>,
+    /// Set while an image entry is being decoded/prepared for image re-edit.
+    pending_image_edit: Option<HistoryKey>,
     preview_zoom: f32,
     preview_pan: PointI,
     preview_drag: Option<HistoryPreviewDrag>,
@@ -319,6 +325,7 @@ impl Default for HistoryUiState {
             window: None,
             handle: None,
             visible: false,
+            bounds: None,
             edit: None,
             compact: false,
             close_after_copy: false,
@@ -334,6 +341,7 @@ impl Default for HistoryUiState {
             status: String::new(),
             preview: None,
             pending_preview: None,
+            pending_image_edit: None,
             preview_zoom: 1.0,
             preview_pan: PointI::default(),
             preview_drag: None,
@@ -457,6 +465,8 @@ struct App {
     /// Pin being edited by the current capture-style editor session. The pin
     /// window stays hidden until this session commits or is cancelled.
     editing_pin_id: Option<u64>,
+    editing_history_image: Option<HistoryImageEditState>,
+    reopen_history_after_edit: Option<HistoryImageEditState>,
     restore_main: bool,
     pending_capture: Option<Receiver<CaptureResult>>,
     pending_capture_job: Option<JobHandle>,
@@ -490,7 +500,7 @@ impl App {
             crate::config::normalize_annotation_width(context.config.annotation_width);
         let (annotation_hue, annotation_saturation, annotation_value) =
             argb_to_hsv(annotation_color);
-        Ok(Self {
+        let mut app = Self {
             context,
             this: Weak::new(),
             _instance: None,
@@ -500,6 +510,8 @@ impl App {
             hotkeys: HotkeyUiState::default(),
             phase: Phase::Idle,
             editing_pin_id: None,
+            editing_history_image: None,
+            reopen_history_after_edit: None,
             restore_main: false,
             pending_capture: None,
             pending_capture_job: None,
@@ -525,7 +537,31 @@ impl App {
             annotation_value,
             gpu: None,
             exiting: false,
-        })
+        };
+        if app.context.config.record_copy_history {
+            match features::history_persistence::load_history(&app.context.paths.data_dir) {
+                Ok(store) => {
+                    if !store.is_empty() {
+                        log::info!("restored {} persisted copy history entries", store.len());
+                    }
+                    app.history.store = store;
+                    if !app.history.store.is_empty() {
+                        app.apply_copy_history_retention(now_unix_seconds());
+                        // Also migrates v1 manifests and applies the current
+                        // retention policy to stale metadata on startup.
+                        app.persist_copy_history();
+                    }
+                }
+                Err(error) => {
+                    log::warn!("failed to restore persisted copy history: {error}");
+                }
+            }
+        } else if let Err(error) =
+            features::history_persistence::clear_history(&app.context.paths.data_dir)
+        {
+            log::warn!("failed to clear copy history while recording is disabled: {error}");
+        }
+        Ok(app)
     }
 }
 

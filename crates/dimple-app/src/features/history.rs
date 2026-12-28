@@ -1,8 +1,10 @@
 //! Copy history slice: history store, overlay panel, previews, thumbnails and actions.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dimple_core::{Bitmap, PointI, RectI, RichTextDoc};
 use dimple_render::{
@@ -21,7 +23,7 @@ use dimple_win::capture_gdi::capture_monitor;
 use dimple_win::clipboard::{self, ClipboardContent, ClipboardImageData, PublishError};
 use dimple_win::history_menu::HistoryMenuChoice;
 use dimple_win::layered::update_layered_window;
-use dimple_win::monitor::enumerate_monitors;
+use dimple_win::monitor::{MonitorInfo, enumerate_monitors};
 use dimple_win::os::{ComApartment, cursor_position, settle_desktop_composition};
 use dimple_win::text_input;
 use dimple_win::theme::Theme;
@@ -59,11 +61,15 @@ pub(in crate::app) const HISTORY_THUMBNAIL_MAX_DIMENSION: u32 = 1024;
 /// Preview images decode at source resolution up to this side (ADR-0049).
 pub(in crate::app) const HISTORY_PREVIEW_MAX_DECODE_DIMENSION: u32 = 4096;
 
-/// Compressed copy/pin history budget (ADR-0031): newest entries win and old
-/// ones are evicted, keeping idle retention bounded without decoded bitmaps.
-pub(in crate::app) const COPY_HISTORY_MAX_ENTRIES: usize = 16;
-
-pub(in crate::app) const COPY_HISTORY_MAX_BYTES: usize = 12 * 1024 * 1024;
+/// Per-item persistence limits (ADR-0070). Larger entries may be used in the
+/// current session as transient memory entries but are never written to disk.
+pub(in crate::app) const HISTORY_SINGLE_IMAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(in crate::app) const HISTORY_SINGLE_TEXT_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Upper bound for pinned payload bytes, additionally clamped to the current
+/// total history storage limit.
+pub(in crate::app) const HISTORY_PINNED_MAX_BYTES: usize = 100 * 1024 * 1024;
+/// Rough memory budget for transient, non-persisted payloads (ADR-0070).
+pub(in crate::app) const HISTORY_TRANSIENT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum characters rendered in the history panel's text preview.
 pub(in crate::app) const HISTORY_PREVIEW_TEXT_MAX_CHARS: usize = 4000;
@@ -73,7 +79,7 @@ pub(in crate::app) const HISTORY_ROW_SUMMARY_MAX_CHARS: usize = 120;
 
 /// Content identity used by the copy history to deduplicate entries and skip
 /// images that are currently pinned (ADR-0031).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::app) struct ImageFingerprint {
     pub(in crate::app) width: u32,
     pub(in crate::app) height: u32,
@@ -81,10 +87,272 @@ pub(in crate::app) struct ImageFingerprint {
     pub(in crate::app) second: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::app) struct TextFingerprint {
+    pub(in crate::app) bytes: u64,
+    pub(in crate::app) first: u64,
+    pub(in crate::app) second: u64,
+}
+
+pub(in crate::app) fn text_fingerprint(text: &str) -> TextFingerprint {
+    let mut first = 0xcbf2_9ce4_8422_2325u64 ^ text.len() as u64;
+    let mut second = 0x8422_2325_cbf2_9ce4u64 ^ first.rotate_left(29);
+    let bytes = text.as_bytes();
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        let word = u64::from_le_bytes(word);
+        first = (first ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+        second =
+            (second.rotate_left(13) ^ word.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_add(first);
+    }
+    let mut tail = 0u64;
+    for (index, byte) in remainder.iter().enumerate() {
+        tail |= u64::from(*byte) << (index * 8);
+    }
+    if !remainder.is_empty() {
+        first = (first ^ tail).wrapping_mul(0x0000_0100_0000_01b3);
+        second =
+            (second.rotate_left(13) ^ tail.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_add(first);
+    }
+    TextFingerprint {
+        bytes: text.len() as u64,
+        first,
+        second,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::app) enum HistoryKey {
     Image(ImageFingerprint),
-    Text(String),
+    Text(TextFingerprint),
+}
+
+/// Per-entry retention metadata (ADR-0070). `captured_at` is Unix seconds;
+/// pinned entries ignore age-based retention but still count toward the
+/// shared storage and pinned budgets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::app) struct HistoryMeta {
+    pub(in crate::app) captured_at: u64,
+    pub(in crate::app) pinned: bool,
+}
+
+pub(in crate::app) fn now_unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Full text payload. Kept in memory for a freshly recorded/edited entry and
+/// loaded on demand from its per-entry file after persistence.
+#[derive(Clone)]
+pub(in crate::app) struct TextPayload {
+    pub(in crate::app) text: Arc<String>,
+    /// Optional rich styling parsed from CF_HTML so previews, pins and
+    /// clipboard round-trips keep syntax highlighting (ADR-0056).
+    pub(in crate::app) rich: Option<Arc<RichTextDoc>>,
+}
+
+impl TextPayload {
+    pub(in crate::app) fn stored_bytes(&self) -> usize {
+        let rich_bytes = self.rich.as_ref().map_or(0, |doc| {
+            doc.html_fragment.as_ref().map_or(0, String::len)
+                + doc.spans.iter().map(|span| span.text.len()).sum::<usize>()
+        });
+        self.text.len().saturating_add(rich_bytes)
+    }
+}
+
+#[derive(Clone)]
+enum TextSource {
+    Memory(Arc<TextPayload>),
+    File {
+        path: Arc<PathBuf>,
+        cache: Arc<Mutex<Option<Arc<TextPayload>>>>,
+    },
+}
+
+/// Text history entry with index-friendly metadata that can be read without
+/// loading the full payload (ADR-0070).
+#[derive(Clone)]
+pub(in crate::app) struct HistoryText {
+    summary: Arc<str>,
+    chars: usize,
+    lines: usize,
+    stored_bytes: usize,
+    rich: bool,
+    fingerprint: TextFingerprint,
+    source: TextSource,
+}
+
+impl HistoryText {
+    pub(in crate::app) fn from_payload(payload: TextPayload) -> Self {
+        let chars = payload.text.chars().count();
+        let lines = if payload.text.is_empty() {
+            1
+        } else {
+            payload.text.lines().count().max(1)
+        };
+        let summary = history_text_summary(payload.text.as_str(), HISTORY_ROW_SUMMARY_MAX_CHARS);
+        let stored_bytes = payload.stored_bytes();
+        let rich = payload.rich.is_some();
+        let fingerprint = text_fingerprint(payload.text.as_str());
+        Self {
+            summary: Arc::from(summary),
+            chars,
+            lines,
+            stored_bytes,
+            rich,
+            fingerprint,
+            source: TextSource::Memory(Arc::new(payload)),
+        }
+    }
+
+    pub(in crate::app) fn from_file(
+        path: PathBuf,
+        summary: String,
+        chars: usize,
+        lines: usize,
+        stored_bytes: usize,
+        rich: bool,
+        fingerprint: TextFingerprint,
+    ) -> Self {
+        Self {
+            summary: Arc::from(summary),
+            chars,
+            lines,
+            stored_bytes,
+            rich,
+            fingerprint,
+            source: TextSource::File {
+                path: Arc::new(path),
+                cache: Arc::new(Mutex::new(None)),
+            },
+        }
+    }
+
+    pub(in crate::app) fn load(&self) -> Result<Arc<TextPayload>, String> {
+        match &self.source {
+            TextSource::Memory(payload) => Ok(payload.clone()),
+            TextSource::File { path, cache } => {
+                if let Ok(guard) = cache.lock()
+                    && let Some(payload) = guard.as_ref()
+                {
+                    return Ok(payload.clone());
+                }
+                let payload = super::history_persistence::load_text_payload(path)?;
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some(payload.clone());
+                }
+                Ok(payload)
+            }
+        }
+    }
+
+    pub(in crate::app) fn clear_cache(&self) {
+        if let TextSource::File { cache, .. } = &self.source
+            && let Ok(mut guard) = cache.lock()
+        {
+            *guard = None;
+        }
+    }
+
+    pub(in crate::app) fn set_file_source(&mut self, path: PathBuf) {
+        self.source = TextSource::File {
+            path: Arc::new(path),
+            cache: Arc::new(Mutex::new(None)),
+        };
+    }
+
+    pub(in crate::app) fn is_file(&self) -> bool {
+        matches!(self.source, TextSource::File { .. })
+    }
+
+    pub(in crate::app) fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    pub(in crate::app) fn chars(&self) -> usize {
+        self.chars
+    }
+
+    pub(in crate::app) fn lines(&self) -> usize {
+        self.lines
+    }
+
+    pub(in crate::app) fn meta(&self) -> String {
+        format!("{} 字 · {} 行", self.chars, self.lines)
+    }
+
+    pub(in crate::app) fn stored_bytes(&self) -> usize {
+        self.stored_bytes
+    }
+
+    pub(in crate::app) fn has_rich(&self) -> bool {
+        self.rich
+    }
+
+    pub(in crate::app) fn fingerprint(&self) -> TextFingerprint {
+        self.fingerprint
+    }
+}
+
+#[derive(Clone)]
+enum PngSource {
+    Memory(Arc<Vec<u8>>),
+    File(Arc<PathBuf>),
+}
+
+/// PNG-compressed history image that can be either in memory or lazily read
+/// from its content-addressed file (ADR-0070).
+#[derive(Clone)]
+pub(in crate::app) struct HistoryPng {
+    len: usize,
+    source: PngSource,
+}
+
+impl HistoryPng {
+    pub(in crate::app) fn from_bytes(png: Arc<Vec<u8>>) -> Self {
+        Self {
+            len: png.len(),
+            source: PngSource::Memory(png),
+        }
+    }
+
+    pub(in crate::app) fn from_file(path: PathBuf, len: usize) -> Self {
+        Self {
+            len,
+            source: PngSource::File(Arc::new(path)),
+        }
+    }
+
+    pub(in crate::app) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(in crate::app) fn load(&self) -> Result<Arc<Vec<u8>>, String> {
+        match &self.source {
+            PngSource::Memory(png) => Ok(png.clone()),
+            PngSource::File(path) => {
+                let png = std::fs::read(path.as_path())
+                    .map_err(|error| format!("无法读取历史图片：{error}"))?;
+                if png.len() != self.len {
+                    return Err("历史图片文件大小与索引不一致".to_owned());
+                }
+                Ok(Arc::new(png))
+            }
+        }
+    }
+
+    pub(in crate::app) fn set_file_source(&mut self, path: PathBuf) {
+        self.source = PngSource::File(Arc::new(path));
+    }
+
+    pub(in crate::app) fn is_file(&self) -> bool {
+        matches!(self.source, PngSource::File(_))
+    }
 }
 
 /// One re-pinnable clipboard payload. Images stay PNG-compressed while idle;
@@ -92,14 +360,13 @@ pub(in crate::app) enum HistoryKey {
 #[derive(Clone)]
 pub(in crate::app) enum CopyHistoryEntry {
     Image {
-        png: Arc<Vec<u8>>,
+        png: HistoryPng,
         fingerprint: ImageFingerprint,
+        meta: HistoryMeta,
     },
     Text {
-        text: Arc<String>,
-        /// Optional rich styling parsed from CF_HTML so previews, pins and
-        /// clipboard round-trips keep syntax highlighting (ADR-0056).
-        rich: Option<Arc<RichTextDoc>>,
+        text: HistoryText,
+        meta: HistoryMeta,
     },
 }
 
@@ -120,6 +387,9 @@ pub(in crate::app) enum HistoryPreviewStatus {
 pub(in crate::app) struct HistoryPreviewState {
     pub(in crate::app) key: HistoryKey,
     pub(in crate::app) status: HistoryPreviewStatus,
+    /// Loaded text payload for the selected text entry (ADR-0070). Images use
+    /// only the decoded bitmap in `status`.
+    pub(in crate::app) text: Option<Arc<TextPayload>>,
 }
 
 pub(in crate::app) struct PendingHistoryPreview {
@@ -152,6 +422,15 @@ pub(in crate::app) struct HistoryEditState {
     pub(in crate::app) input: text_input::TextInput,
 }
 
+/// An in-progress image re-edit session entered from a history image entry.
+/// The image editor reuses the capture/annotation overlay; this identifies the
+/// history key and remembers the compact-panel paste target across hiding the
+/// panel while the edit canvas is active.
+#[derive(Clone)]
+pub(in crate::app) struct HistoryImageEditState {
+    pub(in crate::app) key: HistoryKey,
+}
+
 pub(in crate::app) enum HistoryThumbnailStatus {
     Loading,
     Ready(Bitmap),
@@ -170,6 +449,7 @@ pub(in crate::app) struct PendingHistoryThumbnail {
 }
 
 type ClipboardImageRecord = (Arc<Vec<u8>>, ImageFingerprint);
+type PreparedHistoryCopy = (Vec<u8>, Arc<Vec<u8>>);
 
 /// In-flight normalization of an externally copied clipboard image into the
 /// PNG representation stored by copy history (ADR-0056).
@@ -180,11 +460,10 @@ pub(in crate::app) struct PendingClipboardImage {
 
 /// In-flight copy of one history image back to the clipboard (ADR-0049).
 pub(in crate::app) struct PendingHistoryCopy {
-    pub(in crate::app) receiver: Receiver<Result<Vec<u8>, String>>,
+    pub(in crate::app) receiver: Receiver<Result<PreparedHistoryCopy, String>>,
     pub(in crate::app) job: JobHandle,
     pub(in crate::app) key: HistoryKey,
     pub(in crate::app) sequence: u32,
-    pub(in crate::app) png: Arc<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,23 +474,66 @@ pub(in crate::app) struct HistoryPreviewDrag {
 
 impl CopyHistoryEntry {
     pub(in crate::app) fn text(text: String, rich: Option<Arc<RichTextDoc>>) -> Self {
+        Self::text_at(text, rich, now_unix_seconds())
+    }
+
+    pub(in crate::app) fn text_at(
+        text: String,
+        rich: Option<Arc<RichTextDoc>>,
+        captured_at: u64,
+    ) -> Self {
         Self::Text {
-            text: Arc::new(text),
-            rich,
+            text: HistoryText::from_payload(TextPayload {
+                text: Arc::new(text),
+                rich,
+            }),
+            meta: HistoryMeta {
+                captured_at,
+                pinned: false,
+            },
+        }
+    }
+
+    pub(in crate::app) fn from_text_payload(payload: TextPayload) -> Self {
+        Self::Text {
+            text: HistoryText::from_payload(payload),
+            meta: HistoryMeta {
+                captured_at: now_unix_seconds(),
+                pinned: false,
+            },
+        }
+    }
+
+    pub(in crate::app) fn image(png: Arc<Vec<u8>>, fingerprint: ImageFingerprint) -> Self {
+        Self::image_at(png, fingerprint, now_unix_seconds())
+    }
+
+    pub(in crate::app) fn image_at(
+        png: Arc<Vec<u8>>,
+        fingerprint: ImageFingerprint,
+        captured_at: u64,
+    ) -> Self {
+        Self::Image {
+            png: HistoryPng::from_bytes(png),
+            fingerprint,
+            meta: HistoryMeta {
+                captured_at,
+                pinned: false,
+            },
         }
     }
 
     pub(in crate::app) fn key(&self) -> HistoryKey {
         match self {
             Self::Image { fingerprint, .. } => HistoryKey::Image(*fingerprint),
-            Self::Text { text, .. } => HistoryKey::Text(text.as_ref().clone()),
+            Self::Text { text, .. } => HistoryKey::Text(text.fingerprint()),
         }
     }
 
     pub(in crate::app) fn matches_key(&self, key: &HistoryKey) -> bool {
         match (self, key) {
             (Self::Image { fingerprint, .. }, HistoryKey::Image(other)) => fingerprint == other,
-            (Self::Text { text, .. }, HistoryKey::Text(other)) => text.as_str() == other,
+            (Self::Text { text, .. }, HistoryKey::Text(other)) => text.fingerprint() == *other,
             _ => false,
         }
     }
@@ -219,15 +541,56 @@ impl CopyHistoryEntry {
     pub(in crate::app) fn stored_bytes(&self) -> usize {
         match self {
             Self::Image { png, .. } => png.len(),
-            Self::Text { text, rich } => {
-                let rich_bytes = rich.as_ref().map_or(0, |doc| {
-                    doc.html_fragment.as_ref().map_or(0, String::len)
-                        + doc.spans.iter().map(|span| span.text.len()).sum::<usize>()
-                });
-                text.len().saturating_add(rich_bytes)
-            }
+            Self::Text { text, .. } => text.stored_bytes(),
         }
     }
+
+    /// Per-item on-disk limit. Oversized entries may remain as transient
+    /// in-memory entries for the current session (ADR-0070).
+    pub(in crate::app) fn is_persistable(&self) -> bool {
+        let bytes = self.stored_bytes();
+        bytes > 0
+            && bytes
+                <= match self {
+                    Self::Image { .. } => HISTORY_SINGLE_IMAGE_MAX_BYTES,
+                    Self::Text { .. } => HISTORY_SINGLE_TEXT_MAX_BYTES,
+                }
+    }
+
+    pub(in crate::app) fn captured_at(&self) -> u64 {
+        self.meta().captured_at
+    }
+
+    pub(in crate::app) fn is_pinned(&self) -> bool {
+        self.meta().pinned
+    }
+
+    pub(in crate::app) fn set_pinned(&mut self, pinned: bool) {
+        match self {
+            Self::Image { meta, .. } | Self::Text { meta, .. } => meta.pinned = pinned,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn set_captured_at(&mut self, captured_at: u64) {
+        match self {
+            Self::Image { meta, .. } | Self::Text { meta, .. } => meta.captured_at = captured_at,
+        }
+    }
+
+    fn meta(&self) -> &HistoryMeta {
+        match self {
+            Self::Image { meta, .. } | Self::Text { meta, .. } => meta,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) struct HistoryRetention {
+    pub(in crate::app) storage_bytes: usize,
+    pub(in crate::app) pinned_bytes: usize,
+    pub(in crate::app) retention_secs: u64,
+    pub(in crate::app) transient_bytes: usize,
 }
 
 impl CopyHistory {
@@ -241,6 +604,10 @@ impl CopyHistory {
 
     pub(in crate::app) fn get(&self, index: usize) -> Option<&CopyHistoryEntry> {
         self.entries.get(index)
+    }
+
+    pub(in crate::app) fn get_mut(&mut self, index: usize) -> Option<&mut CopyHistoryEntry> {
+        self.entries.get_mut(index)
     }
 
     pub(in crate::app) fn key_at(&self, index: usize) -> Option<HistoryKey> {
@@ -257,22 +624,21 @@ impl CopyHistory {
         Some(entry)
     }
 
-    /// Replaces the text entry at `index` in place while keeping the history
-    /// byte budget. Returns false when the replacement would exceed the budget.
+    /// Replaces the text entry at `index` in place. Budget/age eviction is
+    /// applied separately by `apply_retention` (ADR-0070).
     pub(in crate::app) fn replace(&mut self, index: usize, entry: CopyHistoryEntry) -> bool {
         let Some(existing) = self.entries.get(index) else {
             return false;
         };
         let old_bytes = existing.stored_bytes();
         let new_bytes = entry.stored_bytes();
-        if new_bytes == 0
-            || self
-                .bytes
-                .saturating_sub(old_bytes)
-                .saturating_add(new_bytes)
-                > COPY_HISTORY_MAX_BYTES
-        {
+        if new_bytes == 0 {
             return false;
+        }
+        let pinned = existing.is_pinned();
+        let mut entry = entry;
+        if pinned && entry.is_persistable() {
+            entry.set_pinned(true);
         }
         self.bytes = self
             .bytes
@@ -289,10 +655,11 @@ impl CopyHistory {
 
     pub(in crate::app) fn record(&mut self, entry: CopyHistoryEntry) {
         let added = entry.stored_bytes();
-        if added == 0 || added > COPY_HISTORY_MAX_BYTES {
+        if added == 0 {
             return;
         }
         let key = entry.key();
+        let mut entry = entry;
         if let Some(index) = self
             .entries
             .iter()
@@ -300,16 +667,12 @@ impl CopyHistory {
             && let Some(removed) = self.entries.remove(index)
         {
             self.bytes = self.bytes.saturating_sub(removed.stored_bytes());
+            if removed.is_pinned() {
+                entry.set_pinned(true);
+            }
         }
         self.bytes = self.bytes.saturating_add(added);
         self.entries.push_front(entry);
-        while self.entries.len() > COPY_HISTORY_MAX_ENTRIES || self.bytes > COPY_HISTORY_MAX_BYTES {
-            let Some(removed) = self.entries.pop_back() else {
-                self.bytes = 0;
-                break;
-            };
-            self.bytes = self.bytes.saturating_sub(removed.stored_bytes());
-        }
     }
 
     pub(in crate::app) fn next_unpinned(
@@ -324,6 +687,103 @@ impl CopyHistory {
 
     pub(in crate::app) fn has_entry_other_than(&self, key: &HistoryKey) -> bool {
         self.entries.iter().any(|entry| !entry.matches_key(key))
+    }
+
+    pub(in crate::app) fn persisted_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.is_persistable())
+            .map(CopyHistoryEntry::stored_bytes)
+            .sum()
+    }
+
+    pub(in crate::app) fn pinned_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.is_pinned())
+            .map(CopyHistoryEntry::stored_bytes)
+            .sum()
+    }
+
+    /// Applies age, total-cap, pinned-cap and transient-memory policy. Returns
+    /// true when at least one entry was removed.
+    pub(in crate::app) fn apply_retention(&mut self, policy: &HistoryRetention, now: u64) -> bool {
+        let before_len = self.entries.len();
+        let cutoff = now.saturating_sub(policy.retention_secs);
+        let mut drop = HashSet::new();
+        for entry in &self.entries {
+            if !entry.is_pinned() && entry.captured_at() < cutoff {
+                drop.insert(entry.key());
+            }
+        }
+
+        let pinned_cap = policy.pinned_bytes.min(policy.storage_bytes);
+        let mut pinned_used = 0usize;
+        for entry in &self.entries {
+            if !entry.is_pinned() || drop.contains(&entry.key()) {
+                continue;
+            }
+            let bytes = entry.stored_bytes();
+            if !entry.is_persistable()
+                || pinned_used.saturating_add(bytes) > pinned_cap
+                || pinned_used.saturating_add(bytes) > policy.storage_bytes
+            {
+                drop.insert(entry.key());
+            } else {
+                pinned_used = pinned_used.saturating_add(bytes);
+            }
+        }
+
+        let auto_cap = policy.storage_bytes.saturating_sub(pinned_used);
+        let mut auto_used = 0usize;
+        for entry in &self.entries {
+            if entry.is_pinned() || drop.contains(&entry.key()) || !entry.is_persistable() {
+                continue;
+            }
+            let bytes = entry.stored_bytes();
+            if auto_used.saturating_add(bytes) <= auto_cap {
+                auto_used = auto_used.saturating_add(bytes);
+            } else {
+                drop.insert(entry.key());
+            }
+        }
+        if !drop.is_empty() {
+            self.entries.retain(|entry| !drop.contains(&entry.key()));
+        }
+
+        let mut transient_used: usize = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_persistable())
+            .map(CopyHistoryEntry::stored_bytes)
+            .sum();
+        if transient_used > policy.transient_bytes {
+            let mut index = self.entries.len();
+            while index > 0 && transient_used > policy.transient_bytes {
+                index -= 1;
+                if !self.entries[index].is_persistable() {
+                    transient_used =
+                        transient_used.saturating_sub(self.entries[index].stored_bytes());
+                    self.entries.remove(index);
+                }
+            }
+        }
+        self.bytes = self
+            .entries
+            .iter()
+            .map(CopyHistoryEntry::stored_bytes)
+            .sum();
+        self.entries.len() != before_len
+    }
+
+    pub(in crate::app) fn clear_text_caches_except(&self, keep: Option<&HistoryKey>) {
+        for entry in &self.entries {
+            if let CopyHistoryEntry::Text { text, .. } = entry
+                && keep.is_none_or(|key| !entry.matches_key(key))
+            {
+                text.clear_cache();
+            }
+        }
     }
 }
 
@@ -404,6 +864,87 @@ fn upscale_blurred_backdrop(source: &Bitmap, width: u32, height: u32) -> Result<
 }
 
 impl App {
+    pub(in crate::app) fn history_retention_policy(&self) -> HistoryRetention {
+        let storage_mb =
+            crate::config::normalize_history_storage_mb(self.context.config.history_storage_mb);
+        let retention_days = crate::config::normalize_history_retention_days(
+            self.context.config.history_retention_days,
+        );
+        let storage_bytes = usize::from(storage_mb).saturating_mul(1024 * 1024);
+        HistoryRetention {
+            storage_bytes,
+            pinned_bytes: HISTORY_PINNED_MAX_BYTES.min(storage_bytes),
+            retention_secs: u64::from(retention_days).saturating_mul(24 * 60 * 60),
+            transient_bytes: HISTORY_TRANSIENT_MAX_BYTES,
+        }
+    }
+
+    pub(in crate::app) fn history_usage_text(&self) -> String {
+        let policy = self.history_retention_policy();
+        format!(
+            "已用 {} / {} · 固定 {}",
+            format_history_bytes(self.history.store.persisted_bytes()),
+            format_history_bytes(policy.storage_bytes),
+            format_history_bytes(self.history.store.pinned_bytes())
+        )
+    }
+
+    /// Applies the configured age/capacity/pinned/transient policy and keeps
+    /// selection, preview and scroll state consistent with removals.
+    pub(in crate::app) fn apply_copy_history_retention(&mut self, now: u64) -> bool {
+        let policy = self.history_retention_policy();
+        let removed = self.history.store.apply_retention(&policy, now);
+        if removed {
+            let edit_removed = self
+                .history
+                .edit
+                .as_ref()
+                .is_some_and(|state| self.history.store.index_of(&state.key).is_none());
+            if edit_removed {
+                self.drop_history_edit();
+            }
+            if self.history.visible {
+                let previous = self.history.selected.clone();
+                self.reconcile_history_selection();
+                if self.history.selected != previous {
+                    self.reset_history_preview_view();
+                    self.start_history_preview();
+                }
+                if let Some(index) = self.history_selected_index() {
+                    self.ensure_history_index_visible(index);
+                }
+                self.clamp_history_scroll();
+                self.sync_history_thumbnails();
+                self.invalidate_history_panel();
+            }
+            self.invalidate_main();
+        }
+        removed
+    }
+
+    /// Persists the current bounded history when recording is enabled, or
+    /// removes any persisted copy when recording is disabled (ADR-0069).
+    pub(in crate::app) fn persist_copy_history(&mut self) {
+        let data_dir = self.context.paths.data_dir.clone();
+        let result = if self.context.config.record_copy_history {
+            super::history_persistence::save_history(&data_dir, &mut self.history.store)
+        } else {
+            super::history_persistence::clear_history(&data_dir)
+        };
+        if let Err(error) = result {
+            log::warn!("failed to persist copy history: {error}");
+        }
+    }
+
+    /// Removes the on-disk history copy while leaving the current in-memory
+    /// entries usable for the rest of this session.
+    pub(in crate::app) fn clear_persisted_copy_history(&self) {
+        if let Err(error) = super::history_persistence::clear_history(&self.context.paths.data_dir)
+        {
+            log::warn!("failed to clear persisted copy history: {error}");
+        }
+    }
+
     /// Type-only summaries of the newest in-memory copy-history entries shown
     /// on the home page (ADR-0067). Text content is never copied into the
     /// view; only the character count and image dimensions are exposed.
@@ -420,7 +961,7 @@ impl App {
                 },
                 CopyHistoryEntry::Text { text, .. } => RecentCopyView {
                     kind: RecentCopyKind::Text,
-                    title: format!("文字 · {} 字", text.chars().count()),
+                    title: format!("文字 · {} 字", text.chars()),
                 },
             })
             .collect()
@@ -441,6 +982,22 @@ impl App {
         self.open_history_panel();
     }
 
+    /// Called after the capture overlay that edited a history image returns
+    /// to idle. Reopens the panel with the edited (or original) entry selected.
+    pub(in crate::app) fn reopen_history_after_image_edit(&mut self) {
+        let Some(state) = self.reopen_history_after_edit.take() else {
+            return;
+        };
+        if self.exiting || self.phase != Phase::Idle {
+            return;
+        }
+        self.history.pending_image_edit = None;
+        if self.history.store.index_of(&state.key).is_some() {
+            self.history.selected = Some(state.key);
+        }
+        self.open_history_panel();
+    }
+
     pub(in crate::app) fn open_history_panel(&mut self) {
         if self.exiting || self.phase != Phase::Idle {
             return;
@@ -453,6 +1010,9 @@ impl App {
         }
         if !self.history.visible && self.history.pending_anchor.is_some() {
             return;
+        }
+        if self.apply_copy_history_retention(now_unix_seconds()) {
+            self.persist_copy_history();
         }
         self.cancel_recording_if_active();
         let compact = self.context.config.clipboard_only_mode;
@@ -648,7 +1208,7 @@ impl App {
                                         .find(|monitor| monitor.bounds.intersect(&anchor).is_some())
                                 })
                         })
-                        .or_else(|| monitors.iter().find(|monitor| monitor.is_primary));
+                        .or_else(|| preferred_history_monitor(&monitors, cursor_position().ok()));
                     match chosen {
                         Some(monitor) => (monitor.work_area, monitor.dpi.max(96)),
                         None => (history_panel_bounds(), handle_dpi),
@@ -662,6 +1222,11 @@ impl App {
                 }
                 None => compact_clipboard_bounds_for(work_area, dpi, self.history.store.len()),
             };
+        }
+        if self.history.visible
+            && let Some(bounds) = self.history.bounds
+        {
+            return bounds;
         }
         history_panel_bounds()
     }
@@ -684,11 +1249,8 @@ impl App {
                 let monitors = enumerate_monitors().map_err(|error| error.to_string())?;
                 let monitor = monitors
                     .into_iter()
-                    .find(|monitor| monitor.is_primary)
-                    .ok_or_else(|| "未找到主显示器".to_owned())?;
-                if monitor.bounds != bounds {
-                    return Err("主显示器范围已变化".to_owned());
-                }
+                    .find(|monitor| monitor.bounds == bounds)
+                    .ok_or_else(|| "目标显示器范围已变化".to_owned())?;
                 let frame = capture_monitor(&monitor)
                     .map_err(|error| format!("{}: {error}", monitor.device_name))?;
                 if cancel.is_cancelled() {
@@ -744,18 +1306,30 @@ impl App {
         if self.exiting || self.phase != Phase::Idle {
             return;
         }
-        let bounds = history_panel_bounds();
-        self.history.backdrop = match result {
-            Ok(backdrop) if backdrop.bounds == bounds => Some(backdrop),
-            Ok(_) => {
-                log::warn!("discarded history backdrop for stale monitor bounds");
-                None
+        let fallback_bounds = history_panel_bounds();
+        let (bounds, backdrop) = match result {
+            Ok(backdrop)
+                if enumerate_monitors().is_ok_and(|monitors| {
+                    monitors
+                        .iter()
+                        .any(|monitor| monitor.bounds == backdrop.bounds)
+                }) =>
+            {
+                (backdrop.bounds, Some(backdrop))
+            }
+            Ok(backdrop) => {
+                log::warn!(
+                    "discarded history backdrop for stale monitor bounds: {:?}",
+                    backdrop.bounds
+                );
+                (fallback_bounds, None)
             }
             Err(error) => {
                 log::warn!("failed to prepare history backdrop: {error}");
-                None
+                (fallback_bounds, None)
             }
         };
+        self.history.backdrop = backdrop;
         self.show_history_panel_after_backdrop(bounds);
     }
 
@@ -768,12 +1342,16 @@ impl App {
         }
         let _ = handle.move_to(bounds);
         self.history.visible = true;
+        self.history.bounds = (!self.history.compact).then_some(bounds);
         self.history.hovered = None;
         self.history.pressed = None;
         self.history.backdrop_pressed = false;
         self.history.clear_confirm = false;
         self.history.close_after_copy = false;
         self.history.status.clear();
+        if !self.history.compact {
+            self.history.status = self.history_usage_text();
+        }
         self.reset_history_preview_view();
         self.reconcile_history_selection();
         self.clamp_history_scroll();
@@ -832,20 +1410,62 @@ impl App {
         self.invalidate_history_panel();
     }
 
+    fn request_history_image_edit(&mut self, key: HistoryKey) {
+        if self.exiting
+            || !self.history.visible
+            || self.history.edit.is_some()
+            || self.history_choice_pending()
+            || self.history.pending_image_edit.is_some()
+        {
+            return;
+        }
+        let Some(index) = self.history.store.index_of(&key) else {
+            return;
+        };
+        if !matches!(
+            self.history.store.get(index),
+            Some(CopyHistoryEntry::Image { .. })
+        ) {
+            return;
+        }
+        if let Some(state) = self.history.preview.as_ref()
+            && state.key == key
+            && let HistoryPreviewStatus::Ready(bitmap) = &state.status
+        {
+            let bitmap = bitmap.clone();
+            self.begin_history_image_edit(key, bitmap);
+            return;
+        }
+        self.history.pending_image_edit = Some(key);
+        self.history.status = "正在准备图片编辑…".to_owned();
+        self.start_history_preview();
+        self.invalidate_history_panel();
+    }
+
     pub(in crate::app) fn start_history_edit(&mut self) {
         if self.exiting
             || !self.history.visible
             || self.history.edit.is_some()
             || self.history_choice_pending()
+            || self.history.pending_image_edit.is_some()
         {
             return;
         }
         let Some(index) = self.history_selected_index() else {
             return;
         };
-        let Some(CopyHistoryEntry::Text { text, .. }) = self.history.store.get(index).cloned()
-        else {
+        let Some(entry) = self.history.store.get(index).cloned() else {
             return;
+        };
+        let text = match entry {
+            CopyHistoryEntry::Text { text, .. } => text,
+            CopyHistoryEntry::Image { fingerprint, .. } => {
+                let key = HistoryKey::Image(fingerprint);
+                self.history.clear_confirm = false;
+                self.history.status.clear();
+                self.request_history_image_edit(key);
+                return;
+            }
         };
         let Some(handle) = self.history.handle else {
             return;
@@ -888,7 +1508,14 @@ impl App {
                 return;
             }
         };
-        if let Err(error) = input.set_text(&text) {
+        let Ok(payload) = text.load() else {
+            log::warn!("failed to load history text for editing");
+            let _ = input.destroy();
+            self.history.status = "无法载入待编辑文字。".to_owned();
+            self.invalidate_history_panel();
+            return;
+        };
+        if let Err(error) = input.set_text(payload.text.as_str()) {
             log::warn!("failed to pre-fill history text editor: {error}");
             let _ = input.destroy();
             self.history.status = "无法载入待编辑文字。".to_owned();
@@ -896,7 +1523,7 @@ impl App {
             return;
         }
         self.history.edit = Some(HistoryEditState {
-            key: HistoryKey::Text(text.as_ref().clone()),
+            key: HistoryKey::Text(text.fingerprint()),
             input,
         });
         if let Some(state) = self.history.edit.as_ref() {
@@ -936,26 +1563,29 @@ impl App {
             self.invalidate_history_panel();
             return;
         };
-        if new_text == text.as_str() {
+        let Ok(payload) = text.load() else {
+            self.drop_history_edit();
+            self.history.status = "无法载入待编辑文字。".to_owned();
+            self.restore_history_focus();
+            self.invalidate_history_panel();
+            return;
+        };
+        if new_text == payload.text.as_str() {
             self.drop_history_edit();
             self.history.status = "文字未修改。".to_owned();
             self.restore_history_focus();
             self.invalidate_history_panel();
             return;
         }
-        let new_key = HistoryKey::Text(new_text.clone());
-        let new_entry = CopyHistoryEntry::Text {
-            text: Arc::new(new_text),
-            rich: None,
-        };
-        let old_bytes = self
-            .history
-            .store
-            .get(index)
-            .map_or(0, |entry| entry.stored_bytes());
+        let new_key = HistoryKey::Text(text_fingerprint(&new_text));
+        let new_rich = payload
+            .rich
+            .as_deref()
+            .and_then(|doc| doc.with_edited_text(payload.text.as_str(), &new_text))
+            .map(Arc::new);
+        let new_entry = CopyHistoryEntry::text(new_text, new_rich);
         let new_bytes = new_entry.stored_bytes();
-        let remaining = self.history.store.bytes.saturating_sub(old_bytes);
-        if new_bytes == 0 || remaining.saturating_add(new_bytes) > COPY_HISTORY_MAX_BYTES {
+        if new_bytes == 0 || new_bytes > HISTORY_TRANSIENT_MAX_BYTES {
             self.queue_alert(
                 "Dimple 复制历史",
                 "编辑后的文字过大，无法保存；请缩短内容后重试。",
@@ -963,29 +1593,85 @@ impl App {
             return;
         }
         self.drop_history_edit();
+        let mut saved_summary;
         if let Some(other) = self.history.store.index_of(&new_key)
             && other != index
         {
             self.history.store.remove(index);
             let merged_index = if index < other { other - 1 } else { other };
-            self.history.selected = Some(new_key);
+            self.history.selected = Some(new_key.clone());
             self.reset_history_preview_view();
             self.ensure_history_index_visible(merged_index);
             self.start_history_preview();
-            self.history.status = "已合并相同文字记录。".to_owned();
+            saved_summary = Some("已合并相同文字记录");
         } else if self.history.store.replace(index, new_entry) {
-            self.history.selected = Some(new_key);
+            self.history.selected = Some(new_key.clone());
             self.reset_history_preview_view();
             self.start_history_preview();
             self.ensure_history_index_visible(index);
-            self.history.status = "已保存文字编辑。".to_owned();
+            saved_summary = Some("已保存文字编辑");
         } else {
+            saved_summary = None;
             self.history.status = "保存文字编辑失败。".to_owned();
+        }
+        if saved_summary.is_some() {
+            self.apply_copy_history_retention(now_unix_seconds());
+            if self.history.store.index_of(&new_key).is_none() {
+                saved_summary = None;
+                self.history.status = "编辑后的文字超出当前临时历史预算，未保留。".to_owned();
+            }
+        }
+        let mut edited_text_copied = false;
+        if let Some(summary) = saved_summary {
+            match self.publish_edited_history_text() {
+                Ok(()) => {
+                    self.history.status = format!("{summary}并复制到剪贴板。");
+                    edited_text_copied = true;
+                }
+                Err(error) => {
+                    self.history.status = format!("{summary}；{error}。");
+                }
+            }
         }
         self.restore_history_focus();
         self.invalidate_history_panel();
         self.invalidate_main();
+        self.persist_copy_history();
+        if edited_text_copied && self.history.compact && self.history.paste_target.is_some() {
+            self.finish_compact_history_paste();
+        }
         log::info!("history text edit committed");
+    }
+
+    fn publish_edited_history_text(&mut self) -> Result<(), String> {
+        if self.exiting {
+            return Err("应用正在退出，未写入剪贴板".to_owned());
+        }
+        let Some(index) = self.history_selected_index() else {
+            return Err("找不到已编辑的条目".to_owned());
+        };
+        let Some(CopyHistoryEntry::Text { text, .. }) = self.history.store.get(index).cloned()
+        else {
+            return Err("已编辑的条目不是文字".to_owned());
+        };
+        let payload = text.load()?;
+        let Some(main_handle) = self.shell.main_handle else {
+            return Err("主窗口不可用，未写入剪贴板".to_owned());
+        };
+        let sequence = clipboard::sequence_number();
+        match clipboard::publish_text_with_html(
+            main_handle,
+            sequence,
+            payload.text.as_str(),
+            payload.rich.as_deref(),
+        ) {
+            Ok(()) => {
+                self.mark_own_clipboard();
+                Ok(())
+            }
+            Err(PublishError::Changed) => Err("剪贴板已变化，未覆盖".to_owned()),
+            Err(PublishError::Platform(error)) => Err(format!("写入剪贴板失败：{error}")),
+        }
     }
 
     pub(in crate::app) fn hide_history_panel(&mut self) {
@@ -995,6 +1681,7 @@ impl App {
         }
         self.cancel_history_anchor_query();
         self.history.visible = false;
+        self.history.bounds = None;
         self.history.compact = false;
         self.history.close_after_copy = false;
         self.history.paste_target = None;
@@ -1005,16 +1692,21 @@ impl App {
         self.history.backdrop_pressed = false;
         self.history.clear_confirm = false;
         self.history.status.clear();
+        self.history.pending_image_edit = None;
         self.reset_history_preview_view();
         self.cancel_history_copy();
         self.history.close_after_copy = false;
         self.cancel_history_preview();
         self.cancel_history_backdrop();
         self.cancel_history_thumbnails();
+        self.history.store.clear_text_caches_except(None);
     }
 
     pub(in crate::app) fn reposition_history_panel(&mut self) {
         let bounds = self.history_bounds();
+        if self.history.visible && !self.history.compact {
+            self.history.bounds = Some(bounds);
+        }
         if let Some(handle) = self.history.handle {
             let _ = handle.move_to(bounds);
             if let Some(state) = self.history.edit.as_ref()
@@ -1148,6 +1840,7 @@ impl App {
         self.history.clear_confirm = false;
         self.history.status.clear();
         if changed {
+            self.history.pending_image_edit = None;
             self.history.selected = Some(key);
             self.reset_history_preview_view();
             self.start_history_preview();
@@ -1252,6 +1945,7 @@ impl App {
         }
         self.invalidate_history_panel();
         self.invalidate_main();
+        self.persist_copy_history();
         log::info!("copy history cleared");
     }
 
@@ -1296,6 +1990,7 @@ impl App {
         }
         self.invalidate_history_panel();
         self.invalidate_main();
+        self.persist_copy_history();
         log::info!("copy history entry deleted; remaining {remaining}");
     }
 
@@ -1308,12 +2003,15 @@ impl App {
 
     pub(in crate::app) fn start_history_preview(&mut self) {
         self.cancel_history_preview();
-        if !self.history.visible || self.history.compact {
+        if !self.history.visible
+            || (self.history.compact && self.history.pending_image_edit.is_none())
+        {
             return;
         }
         let Some(key) = self.history.selected.clone() else {
             return;
         };
+        self.history.store.clear_text_caches_except(Some(&key));
         let Some(index) = self.history.store.index_of(&key) else {
             return;
         };
@@ -1326,7 +2024,9 @@ impl App {
         let message_token = self.message_token;
         let (sender, receiver) = mpsc::channel();
         let job = match entry {
-            CopyHistoryEntry::Image { png, fingerprint } => {
+            CopyHistoryEntry::Image {
+                png, fingerprint, ..
+            } => {
                 let max_dimension =
                     history_preview_decode_dimension(fingerprint.width, fingerprint.height);
                 jobs::spawn_cpu(move |cancel| {
@@ -1335,6 +2035,7 @@ impl App {
                         if cancel.is_cancelled() {
                             return Err("预览解码已取消".to_owned());
                         }
+                        let png = png.load()?;
                         decode_png_scaled(&png, max_dimension).map_err(|error| error.to_string())
                     })();
                     if sender.send(result).is_ok()
@@ -1348,9 +2049,27 @@ impl App {
                     }
                 })
             }
-            CopyHistoryEntry::Text {
-                rich: Some(doc), ..
-            } => {
+            CopyHistoryEntry::Text { text, .. } => {
+                let payload = match text.load() {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        log::warn!("failed to load history text preview: {error}");
+                        self.history.preview = Some(HistoryPreviewState {
+                            key,
+                            status: HistoryPreviewStatus::Failed,
+                            text: None,
+                        });
+                        return;
+                    }
+                };
+                self.history.preview = Some(HistoryPreviewState {
+                    key: key.clone(),
+                    status: HistoryPreviewStatus::Loading,
+                    text: Some(payload.clone()),
+                });
+                let Some(doc) = payload.rich.clone() else {
+                    return;
+                };
                 let dpi = self
                     .history
                     .handle
@@ -1376,7 +2095,6 @@ impl App {
                     }
                 })
             }
-            CopyHistoryEntry::Text { rich: None, .. } => return,
         };
         let job = match job {
             Ok(job) => job,
@@ -1385,14 +2103,23 @@ impl App {
                 self.history.preview = Some(HistoryPreviewState {
                     key,
                     status: HistoryPreviewStatus::Failed,
+                    text: None,
                 });
                 return;
             }
         };
-        self.history.preview = Some(HistoryPreviewState {
-            key: key.clone(),
-            status: HistoryPreviewStatus::Loading,
-        });
+        if self
+            .history
+            .preview
+            .as_ref()
+            .is_none_or(|state| state.key != key)
+        {
+            self.history.preview = Some(HistoryPreviewState {
+                key: key.clone(),
+                status: HistoryPreviewStatus::Loading,
+                text: None,
+            });
+        }
         self.history.pending_preview = Some(PendingHistoryPreview { receiver, job, key });
     }
 
@@ -1513,13 +2240,15 @@ impl App {
             self.cancel_history_thumbnails();
             return;
         }
-        let current: Vec<(ImageFingerprint, Arc<Vec<u8>>)> = self
+        let current: Vec<(ImageFingerprint, HistoryPng)> = self
             .history
             .store
             .entries
             .iter()
             .filter_map(|entry| match entry {
-                CopyHistoryEntry::Image { png, fingerprint } => Some((*fingerprint, png.clone())),
+                CopyHistoryEntry::Image {
+                    png, fingerprint, ..
+                } => Some((*fingerprint, png.clone())),
                 CopyHistoryEntry::Text { .. } => None,
             })
             .collect();
@@ -1570,6 +2299,7 @@ impl App {
                     if cancel.is_cancelled() {
                         return Err("缩略图解码已取消".to_owned());
                     }
+                    let png = png.load()?;
                     decode_png_scaled(&png, max_dimension).map_err(|error| error.to_string())
                 })();
                 if sender.send(result).is_ok()
@@ -1709,8 +2439,14 @@ impl App {
         ) {
             return;
         }
+        let pending_image_edit = self.history.pending_image_edit.as_ref() == Some(&key);
         match result {
             Ok(bitmap) => {
+                if pending_image_edit {
+                    self.history.pending_image_edit = None;
+                    self.begin_history_image_edit(key, bitmap);
+                    return;
+                }
                 if let Some(state) = self.history.preview.as_mut()
                     && state.key == key
                 {
@@ -1719,6 +2455,12 @@ impl App {
             }
             Err(error) => {
                 log::warn!("failed to decode copy history preview: {error}");
+                if pending_image_edit {
+                    self.history.pending_image_edit = None;
+                    self.history.status = format!("无法准备图片编辑：{error}");
+                    self.invalidate_history_panel();
+                    return;
+                }
                 if let Some(state) = self.history.preview.as_mut()
                     && state.key == key
                 {
@@ -1773,22 +2515,36 @@ impl App {
     pub(in crate::app) fn history_menu_state(
         &self,
         key: &HistoryKey,
-    ) -> Option<(bool, bool, bool, bool, bool)> {
+    ) -> Option<(bool, bool, bool, bool, bool, bool, bool)> {
         if !self.history.visible {
             return None;
         }
         let index = self.history.store.index_of(key)?;
-        let is_image = matches!(
-            self.history.store.get(index),
-            Some(CopyHistoryEntry::Image { .. })
-        );
+        let entry = self.history.store.get(index)?;
+        let is_image = matches!(entry, CopyHistoryEntry::Image { .. });
+        let pinned = entry.is_pinned();
         let choice_pending = self.history_choice_pending();
+        let pinned_budget = self.history_retention_policy().pinned_bytes;
+        let allow_toggle_pin = self.history.edit.is_none()
+            && !choice_pending
+            && (pinned
+                || (entry.is_persistable()
+                    && self
+                        .history
+                        .store
+                        .pinned_bytes()
+                        .saturating_add(entry.stored_bytes())
+                        <= pinned_budget));
         Some((
             is_image,
-            !is_image && !choice_pending && self.history.edit.is_none(),
+            !choice_pending
+                && self.history.edit.is_none()
+                && self.history.pending_image_edit.is_none(),
             self.history.pending_copy.is_none(),
             self.pin_ui.pending_request.is_none() && !choice_pending,
             !choice_pending,
+            pinned,
+            allow_toggle_pin,
         ))
     }
 
@@ -1813,8 +2569,63 @@ impl App {
             HistoryMenuChoice::Edit => self.start_history_edit(),
             HistoryMenuChoice::Copy => self.copy_history_selected(),
             HistoryMenuChoice::Pin => self.try_pin_history_selected(),
+            HistoryMenuChoice::TogglePin => self.toggle_history_pinned(),
             HistoryMenuChoice::Delete => self.delete_history_selected(),
         }
+    }
+
+    /// Toggles the selected entry's fixed-history flag. Pinning requires the
+    /// entry to be persistable and to fit in the pinned budget (ADR-0070).
+    pub(in crate::app) fn toggle_history_pinned(&mut self) {
+        if self.exiting
+            || !self.history.visible
+            || self.history.edit.is_some()
+            || self.history_choice_pending()
+        {
+            return;
+        }
+        let Some(index) = self.history_selected_index() else {
+            return;
+        };
+        let Some(entry) = self.history.store.get(index) else {
+            return;
+        };
+        let key = entry.key();
+        let was_pinned = entry.is_pinned();
+        let bytes = entry.stored_bytes();
+        if !was_pinned {
+            if !entry.is_persistable() {
+                self.history.status = "该条目超过单条保存上限，无法固定到历史。".to_owned();
+                self.invalidate_history_panel();
+                return;
+            }
+            let policy = self.history_retention_policy();
+            if self.history.store.pinned_bytes().saturating_add(bytes) > policy.pinned_bytes {
+                self.history.status = format!(
+                    "固定条目已达上限（{} / {}），请先取消固定或删除旧固定条目。",
+                    format_history_bytes(self.history.store.pinned_bytes()),
+                    format_history_bytes(policy.pinned_bytes)
+                );
+                self.invalidate_history_panel();
+                return;
+            }
+        }
+        let Some(entry) = self.history.store.get_mut(index) else {
+            return;
+        };
+        entry.set_pinned(!was_pinned);
+        self.apply_copy_history_retention(now_unix_seconds());
+        self.persist_copy_history();
+        self.history.status = if self.history.store.index_of(&key).is_none() {
+            "已取消固定；该条目已超出保留期限并被移除。".to_owned()
+        } else if was_pinned {
+            "已取消固定。".to_owned()
+        } else {
+            "已固定到复制历史。".to_owned()
+        };
+        self.invalidate_history_panel();
+        self.invalidate_main();
+        log::info!("history entry pinned state changed: pinned={}", !was_pinned);
     }
 
     pub(in crate::app) fn copy_history_selected(&mut self) {
@@ -1836,12 +2647,21 @@ impl App {
         };
         let sequence = clipboard::sequence_number();
         match entry {
-            CopyHistoryEntry::Text { text, rich } => {
+            CopyHistoryEntry::Text { text, .. } => {
+                let payload = match text.load() {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        self.history.close_after_copy = false;
+                        self.history.status = format!("无法读取复制历史文字：{error}");
+                        self.invalidate_history_panel();
+                        return;
+                    }
+                };
                 match clipboard::publish_text_with_html(
                     main_handle,
                     sequence,
-                    &text,
-                    rich.as_deref(),
+                    payload.text.as_str(),
+                    payload.rich.as_deref(),
                 ) {
                     Ok(()) => {
                         self.mark_own_clipboard();
@@ -1864,7 +2684,9 @@ impl App {
                 }
                 self.invalidate_history_panel();
             }
-            CopyHistoryEntry::Image { png, fingerprint } => {
+            CopyHistoryEntry::Image {
+                png, fingerprint, ..
+            } => {
                 self.history.status = "正在复制图片…".to_owned();
                 self.invalidate_history_panel();
                 let key = HistoryKey::Image(fingerprint);
@@ -1873,17 +2695,20 @@ impl App {
                 let (sender, receiver) = mpsc::channel();
                 let job_png = png.clone();
                 let job = match jobs::spawn_cpu(move |cancel| {
-                    let result = (|| -> Result<Vec<u8>, String> {
+                    let result = (|| -> Result<(Vec<u8>, Arc<Vec<u8>>), String> {
                         let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
                         if cancel.is_cancelled() {
                             return Err("复制已取消".to_owned());
                         }
-                        let bitmap = decode_png_scaled(&job_png, max_dimension)
+                        let png = job_png.load()?;
+                        let bitmap = decode_png_scaled(&png, max_dimension)
                             .map_err(|error| error.to_string())?;
                         if cancel.is_cancelled() {
                             return Err("复制已取消".to_owned());
                         }
-                        clipboard::dibv5_bytes(&bitmap).map_err(|error| error.to_string())
+                        let dib =
+                            clipboard::dibv5_bytes(&bitmap).map_err(|error| error.to_string())?;
+                        Ok((dib, png))
                     })();
                     if sender.send(result).is_ok()
                         && let Err(error) =
@@ -1905,7 +2730,6 @@ impl App {
                     job,
                     key,
                     sequence,
-                    png,
                 });
             }
         }
@@ -1941,14 +2765,14 @@ impl App {
         };
         let close_after_copy = self.history.close_after_copy;
         match result {
-            Ok(dib) => {
+            Ok((dib, png)) => {
                 let Some(main_handle) = self.shell.main_handle else {
                     self.history.close_after_copy = false;
                     self.history.status = "主窗口不可用，无法复制历史内容。".to_owned();
                     self.invalidate_history_panel();
                     return;
                 };
-                match clipboard::publish_image(main_handle, pending.sequence, &dib, &pending.png) {
+                match clipboard::publish_image(main_handle, pending.sequence, &dib, &png) {
                     Ok(()) => {
                         self.mark_own_clipboard();
                         log::info!("history image copied to clipboard");
@@ -2111,7 +2935,7 @@ impl App {
         }
         match received {
             Ok(Ok((png, fingerprint))) => {
-                self.record_copy_history(CopyHistoryEntry::Image { png, fingerprint });
+                self.record_copy_history(CopyHistoryEntry::image(png, fingerprint));
                 log::info!("external clipboard image recorded in copy history");
             }
             Ok(Err(error)) => {
@@ -2129,9 +2953,10 @@ impl App {
             return;
         }
         let recorded_key = entry.key();
-        let selected_rich_refresh =
-            self.history.visible && matches!(&entry, CopyHistoryEntry::Text { rich: Some(_), .. });
+        let selected_rich_refresh = self.history.visible
+            && matches!(&entry, CopyHistoryEntry::Text { text, .. } if text.has_rich());
         self.history.store.record(entry);
+        self.apply_copy_history_retention(now_unix_seconds());
         if self.history.visible {
             let previous = self.history.selected.clone();
             self.reconcile_history_selection();
@@ -2150,6 +2975,7 @@ impl App {
             self.invalidate_history_panel();
         }
         self.invalidate_main();
+        self.persist_copy_history();
     }
 
     /// Starts dragging the history/compact scrollbar thumb or jumps to the
@@ -2272,6 +3098,9 @@ impl App {
                 | WindowEventKind::DisplayChanged
                 | WindowEventKind::DpiChanged { .. } => {
                     self.cancel_history_edit(true);
+                    if !self.history.compact {
+                        self.history.bounds = None;
+                    }
                     self.refresh_theme();
                     self.reposition_history_panel();
                     self.invalidate_history_panel();
@@ -2295,6 +3124,9 @@ impl App {
             }
             WindowEventKind::DisplayChanged | WindowEventKind::DpiChanged { .. } => {
                 self.history.scroll_drag = None;
+                if !self.history.compact {
+                    self.history.bounds = None;
+                }
                 self.reposition_history_panel();
                 self.refresh_history_thumbnails_for_geometry();
                 self.invalidate_history_panel();
@@ -2561,41 +3393,45 @@ impl App {
             thumbnail: Option<&'a Bitmap>,
             is_image: bool,
         }
+        // Only visible rows are materialized; the renderer receives the total
+        // count plus row_start so an open-ended history does not allocate a
+        // row value per entry on every paint (ADR-0070).
         let row_texts: Vec<RowText<'_>> = self
             .history
             .store
             .entries
             .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                if index < visible_start || index >= visible_end {
-                    return RowText {
-                        badge: "",
-                        title: String::new(),
-                        meta: String::new(),
-                        preview_text: String::new(),
-                        thumbnail: None,
-                        is_image: false,
-                    };
-                }
-                match entry {
-                    CopyHistoryEntry::Image { png, fingerprint } => RowText {
-                        badge: "图",
-                        title: format!("图片 {} × {}", fingerprint.width, fingerprint.height),
-                        meta: format!("PNG · {}", format_history_bytes(png.len())),
-                        preview_text: String::new(),
-                        thumbnail: self.history_thumbnail_ready(fingerprint),
-                        is_image: true,
-                    },
-                    CopyHistoryEntry::Text { text, .. } => RowText {
-                        badge: "文",
-                        title: "文字".to_owned(),
-                        meta: history_text_meta(text),
-                        preview_text: history_text_summary(text, HISTORY_ROW_SUMMARY_MAX_CHARS),
-                        thumbnail: None,
-                        is_image: false,
-                    },
-                }
+            .skip(visible_start)
+            .take(visible_end.saturating_sub(visible_start))
+            .map(|entry| match entry {
+                CopyHistoryEntry::Image {
+                    png,
+                    fingerprint,
+                    meta,
+                } => RowText {
+                    badge: "图",
+                    title: format!("图片 {} × {}", fingerprint.width, fingerprint.height),
+                    meta: format!(
+                        "{}PNG · {}",
+                        if meta.pinned { "已固定 · " } else { "" },
+                        format_history_bytes(png.len())
+                    ),
+                    preview_text: String::new(),
+                    thumbnail: self.history_thumbnail_ready(fingerprint),
+                    is_image: true,
+                },
+                CopyHistoryEntry::Text { text, meta } => RowText {
+                    badge: "文",
+                    title: "文字".to_owned(),
+                    meta: format!(
+                        "{}{}",
+                        if meta.pinned { "已固定 · " } else { "" },
+                        text.meta()
+                    ),
+                    preview_text: text.summary().to_owned(),
+                    thumbnail: None,
+                    is_image: false,
+                },
             })
             .collect();
         let rows: Vec<HistoryPanelRow<'_>> = row_texts
@@ -2619,6 +3455,8 @@ impl App {
                 dpi,
                 theme: self.shell.theme,
                 rows: &rows,
+                row_count: self.history.store.len(),
+                row_start: visible_start,
                 scroll: self.history.scroll,
                 selected: selected_index,
                 hovered: self.history.hovered,
@@ -2654,10 +3492,15 @@ impl App {
         let mut is_text_preview = false;
         if let Some(entry) = selected_entry {
             match entry {
-                CopyHistoryEntry::Image { png, fingerprint } => {
+                CopyHistoryEntry::Image {
+                    png,
+                    fingerprint,
+                    meta,
+                } => {
                     preview_title = "图片".to_owned();
                     preview_meta = format!(
-                        "{} × {} · {}",
+                        "{}{} × {} · {}",
+                        if meta.pinned { "已固定 · " } else { "" },
                         fingerprint.width,
                         fingerprint.height,
                         format_history_bytes(png.len())
@@ -2679,15 +3522,29 @@ impl App {
                     }
                     image_preview = Some((loading, bitmap));
                 }
-                CopyHistoryEntry::Text { text, rich } => {
+                CopyHistoryEntry::Text { text, meta } => {
                     is_text_preview = true;
                     preview_title = "文字".to_owned();
-                    preview_meta = history_text_meta(text);
-                    preview_text = history_preview_text(text);
-                    if rich.is_some() {
+                    preview_meta = format!(
+                        "{}{}",
+                        if meta.pinned { "已固定 · " } else { "" },
+                        text.meta()
+                    );
+                    let key = HistoryKey::Text(text.fingerprint());
+                    let payload = self
+                        .history
+                        .preview
+                        .as_ref()
+                        .filter(|state| state.key == key)
+                        .and_then(|state| state.text.clone())
+                        .or_else(|| text.load().ok());
+                    preview_text = payload.as_ref().map_or_else(
+                        || "无法读取文字预览。".to_owned(),
+                        |payload| history_preview_text(payload.text.as_str()),
+                    );
+                    if text.has_rich() {
                         text_preview_rich = true;
                         text_preview_loading = true;
-                        let key = HistoryKey::Text(text.as_ref().clone());
                         if let Some(state) = self.history.preview.as_ref()
                             && state.key == key
                         {
@@ -2726,6 +3583,8 @@ impl App {
             dpi,
             theme: self.shell.theme,
             rows: &rows,
+            row_count: self.history.store.len(),
+            row_start: visible_start,
             scroll: self.history.scroll,
             selected: selected_index,
             hovered: self.history.hovered,
@@ -2733,11 +3592,10 @@ impl App {
             clear_confirm: self.history.clear_confirm,
             clear_enabled: !self.history.store.is_empty() && !choice_pending,
             copy_enabled: selected_index.is_some() && self.history.pending_copy.is_none(),
-            edit_enabled: selected_index
-                .and_then(|index| self.history.store.get(index))
-                .is_some_and(|entry| matches!(entry, CopyHistoryEntry::Text { .. }))
+            edit_enabled: selected_index.is_some()
                 && !choice_pending
-                && self.history.edit.is_none(),
+                && self.history.edit.is_none()
+                && self.history.pending_image_edit.is_none(),
             editing: self.history.edit.is_some(),
             delete_enabled: selected_index.is_some() && !choice_pending,
             pin_enabled: selected_index.is_some() && self.pin_ui.pending_request.is_none(),
@@ -2785,11 +3643,27 @@ fn cursor_anchor() -> Option<RectI> {
 
 pub(in crate::app) fn history_panel_bounds() -> RectI {
     if let Ok(monitors) = enumerate_monitors()
-        && let Some(primary) = monitors.into_iter().find(|monitor| monitor.is_primary)
+        && let Some(monitor) = preferred_history_monitor(&monitors, cursor_position().ok())
     {
-        return primary.bounds;
+        return monitor.bounds;
     }
     RectI::from_xywh(0, 0, scale_dip(1280, 96), scale_dip(720, 96))
+}
+
+/// Picks the monitor under the pointer, falling back to the primary display
+/// when the pointer is unavailable or outside every active monitor. History
+/// panels cover one monitor at a time (ADR-0069).
+pub(in crate::app) fn preferred_history_monitor(
+    monitors: &[MonitorInfo],
+    cursor: Option<PointI>,
+) -> Option<&MonitorInfo> {
+    cursor
+        .and_then(|point| {
+            monitors
+                .iter()
+                .find(|monitor| monitor.bounds.contains_point(point))
+        })
+        .or_else(|| monitors.iter().find(|monitor| monitor.is_primary))
 }
 
 pub(in crate::app) fn format_history_bytes(bytes: usize) -> String {
@@ -2803,16 +3677,6 @@ pub(in crate::app) fn format_history_bytes(bytes: usize) -> String {
     } else {
         format!("{:.1} MB", value / MIB)
     }
-}
-
-pub(in crate::app) fn history_text_meta(text: &str) -> String {
-    let chars = text.chars().count();
-    let lines = if text.is_empty() {
-        1
-    } else {
-        text.lines().count().max(1)
-    };
-    format!("{chars} 字 · {lines} 行")
 }
 
 pub(in crate::app) fn history_text_summary(text: &str, max_chars: usize) -> String {

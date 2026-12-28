@@ -165,6 +165,10 @@ pub struct CompactClipboardSurface<'a> {
     pub dpi: u32,
     pub theme: Theme,
     pub rows: &'a [HistoryPanelRow<'a>],
+    /// Total history entry count; `rows` contains only entries starting at
+    /// `row_start` (ADR-0070 virtualized list).
+    pub row_count: usize,
+    pub row_start: usize,
     pub scroll: usize,
     pub selected: Option<usize>,
     pub hovered: Option<HistoryAction>,
@@ -213,6 +217,10 @@ pub struct HistoryPanelSurface<'a> {
     pub dpi: u32,
     pub theme: Theme,
     pub rows: &'a [HistoryPanelRow<'a>],
+    /// Total history entry count; `rows` contains only entries starting at
+    /// `row_start` (ADR-0070 virtualized list).
+    pub row_count: usize,
+    pub row_start: usize,
     pub scroll: usize,
     pub selected: Option<usize>,
     pub hovered: Option<HistoryAction>,
@@ -1513,7 +1521,7 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
         surface.width,
         surface.height,
         dpi,
-        surface.rows.len(),
+        surface.row_count,
         surface.scroll,
     );
 
@@ -1558,7 +1566,7 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
             col!(text_primary),
             single_left_vcenter(),
         )?;
-        let count_text = format!("{} 条", surface.rows.len());
+        let count_text = format!("{} 条", surface.row_count);
         let count_left = (title_left + dip_px(66, dpi)).min(layout.clear_button.left);
         let count_right = (layout.clear_button.left - dip_px(6, dpi)).max(count_left);
         draw_text_px(
@@ -1603,7 +1611,7 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
             close_pressed,
         )?;
 
-        if surface.rows.is_empty() {
+        if surface.row_count == 0 {
             let mid = (ss(layout.rows_rect.top) + ss(layout.rows_rect.bottom)) / 2;
             let line = (10.0 * unit).round() as i32;
             draw_text_ss(
@@ -1620,7 +1628,10 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
         } else {
             for offset in 0..layout.visible_rows() {
                 let index = layout.row_start + offset;
-                let Some(row) = surface.rows.get(index) else {
+                let Some(row) = index
+                    .checked_sub(surface.row_start)
+                    .and_then(|relative| surface.rows.get(relative))
+                else {
                     continue;
                 };
                 let Some(rect) = layout.rows.get(offset).copied() else {
@@ -1636,7 +1647,7 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
                 layout.list_rect,
                 layout.rows_rect,
                 dpi,
-                surface.rows.len(),
+                surface.row_count,
                 layout.visible_rows(),
                 layout.row_start,
             )?;
@@ -1647,7 +1658,7 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
         let footer_top = (footer_bottom - footer_height).max(layout.list_rect.top);
         let footer_text = if !surface.status.is_empty() {
             surface.status
-        } else if surface.rows.is_empty() {
+        } else if surface.row_count == 0 {
             "复制文字或图片后会记录在这里"
         } else {
             "点击粘贴 · F2/右键编辑，右键贴图/删除"
@@ -1849,7 +1860,7 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
         surface.width,
         surface.height,
         dpi,
-        surface.rows.len(),
+        surface.row_count,
         surface.scroll,
     );
 
@@ -1872,7 +1883,7 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
             col!(text_primary),
             single_left_vcenter(),
         )?;
-        let count_text = format!("{} 条", surface.rows.len());
+        let count_text = format!("{} 条", surface.row_count);
         let count_left = (title_left + dip_px(76, dpi)).min(layout.clear_button.left);
         let count_right = (layout.clear_button.left - dip_px(8, dpi)).max(count_left);
         draw_text_px(
@@ -1922,7 +1933,7 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
             close_pressed,
         )?;
 
-        if surface.rows.is_empty() {
+        if surface.row_count == 0 {
             let empty_rect = if layout.rows_rect.height() > 0 {
                 layout.rows_rect
             } else {
@@ -1955,7 +1966,10 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
         } else {
             for offset in 0..layout.visible_rows() {
                 let index = layout.row_start + offset;
-                let Some(row) = surface.rows.get(index) else {
+                let Some(row) = index
+                    .checked_sub(surface.row_start)
+                    .and_then(|relative| surface.rows.get(relative))
+                else {
                     continue;
                 };
                 let Some(rect) = layout.rows.get(offset).copied() else {
@@ -1971,7 +1985,7 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
                 layout.list_rect,
                 layout.rows_rect,
                 dpi,
-                surface.rows.len(),
+                surface.row_count,
                 layout.visible_rows(),
                 layout.row_start,
             )?;
@@ -2251,6 +2265,8 @@ mod tests {
             dpi: 96,
             theme: Theme::Light,
             rows,
+            row_count: rows.len(),
+            row_start: 0,
             scroll: 0,
             selected: Some(0),
             hovered: None,
@@ -2618,6 +2634,8 @@ mod tests {
             dpi: 96,
             theme: Theme::Light,
             rows: &rows,
+            row_count: rows.len(),
+            row_start: 0,
             scroll: 0,
             selected: Some(1),
             hovered: Some(HistoryAction::Select(0)),
@@ -2645,6 +2663,8 @@ mod tests {
         let empty = CompactClipboardSurface {
             height: compact_clipboard_height_dip(0) as u32,
             rows: &empty_rows,
+            row_count: empty_rows.len(),
+            row_start: 0,
             ..surface
         };
         let empty_frame = render_compact_clipboard(&empty).expect("render empty compact clipboard");

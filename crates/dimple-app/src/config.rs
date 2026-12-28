@@ -46,6 +46,54 @@ pub const DEFAULT_PIN_OPACITY: i32 = 100;
 /// (ADR-0062).
 pub const RECENT_PICKED_COLORS_MAX: usize = 5;
 
+/// Selectable total copy-history storage caps and default (ADR-0070).
+pub const HISTORY_STORAGE_OPTIONS_MB: [u16; 4] = [50, 100, 200, 500];
+pub const DEFAULT_HISTORY_STORAGE_MB: u16 = 200;
+/// Selectable age-retention windows and default for automatic history.
+pub const HISTORY_RETENTION_OPTIONS_DAYS: [u16; 3] = [7, 30, 90];
+pub const DEFAULT_HISTORY_RETENTION_DAYS: u16 = 30;
+
+pub fn normalize_history_storage_mb(value: u16) -> u16 {
+    if HISTORY_STORAGE_OPTIONS_MB.contains(&value) {
+        value
+    } else {
+        DEFAULT_HISTORY_STORAGE_MB
+    }
+}
+
+pub fn normalize_history_retention_days(value: u16) -> u16 {
+    if HISTORY_RETENTION_OPTIONS_DAYS.contains(&value) {
+        value
+    } else {
+        DEFAULT_HISTORY_RETENTION_DAYS
+    }
+}
+
+fn stepped_history_option(options: &[u16], current: u16, steps: i32) -> u16 {
+    let index = options
+        .iter()
+        .position(|option| *option == current)
+        .unwrap_or(0) as i32;
+    let next = (index + steps).clamp(0, options.len() as i32 - 1) as usize;
+    options[next]
+}
+
+pub fn stepped_history_storage_mb(current: u16, steps: i32) -> u16 {
+    stepped_history_option(
+        &HISTORY_STORAGE_OPTIONS_MB,
+        normalize_history_storage_mb(current),
+        steps,
+    )
+}
+
+pub fn stepped_history_retention_days(current: u16, steps: i32) -> u16 {
+    stepped_history_option(
+        &HISTORY_RETENTION_OPTIONS_DAYS,
+        normalize_history_retention_days(current),
+        steps,
+    )
+}
+
 /// Normalizes a configured annotation color to one of the presets.
 pub fn normalize_annotation_color(value: u32) -> u32 {
     if ANNOTATION_COLOR_PRESETS.contains(&value) {
@@ -140,6 +188,10 @@ pub struct AppConfig {
     /// When false, new copies are not appended to the in-memory copy history
     /// (existing entries remain available; ADR-0053).
     pub record_copy_history: bool,
+    /// Total payload budget for persisted copy history in MiB (ADR-0070).
+    pub history_storage_mb: u16,
+    /// Age window for unpinned copy-history entries in days (ADR-0070).
+    pub history_retention_days: u16,
     /// When true, the history hotkey opens a compact Windows-style clipboard
     /// panel instead of the full-screen history overlay (ADR-0057).
     pub clipboard_only_mode: bool,
@@ -165,6 +217,8 @@ impl Default for AppConfig {
             annotation_width: DEFAULT_ANNOTATION_WIDTH_DIP,
             pin_opacity: DEFAULT_PIN_OPACITY,
             record_copy_history: true,
+            history_storage_mb: DEFAULT_HISTORY_STORAGE_MB,
+            history_retention_days: DEFAULT_HISTORY_RETENTION_DAYS,
             clipboard_only_mode: false,
             recent_picked_colors: Vec::new(),
         }
@@ -186,6 +240,8 @@ impl AppConfig {
         self.annotation_width = defaults.annotation_width;
         self.pin_opacity = defaults.pin_opacity;
         self.record_copy_history = defaults.record_copy_history;
+        self.history_storage_mb = defaults.history_storage_mb;
+        self.history_retention_days = defaults.history_retention_days;
         self.clipboard_only_mode = defaults.clipboard_only_mode;
     }
 }

@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dimple_core::document::Document;
 use dimple_core::{
-    Annotation, AnnotationShape, AnnotationStyle, Bitmap, PointI, RectI, SizeU,
-    sample_mosaic_blocks,
+    Annotation, AnnotationShape, AnnotationStyle, Bitmap, PointI, RectI, RichTextDoc, RichTextSpan,
+    RichTextStyle, SizeU, sample_mosaic_blocks,
 };
 use dimple_render::overlay::LoupeColorFormat;
 use dimple_render::{
@@ -36,6 +36,7 @@ use crate::config::DEFAULT_ANNOTATION_COLOR;
 use super::features::capture::*;
 use super::features::editor::*;
 use super::features::history::*;
+use super::features::history_persistence;
 use super::features::pin::*;
 use super::features::preferences::*;
 use super::features::shell::*;
@@ -2502,18 +2503,501 @@ fn pin_source_deduplication_matches_identical_pixels() {
 
 fn history_image(first: u64, bytes: usize) -> CopyHistoryEntry {
     CopyHistoryEntry::Image {
-        png: Arc::new(vec![0u8; bytes]),
+        png: HistoryPng::from_bytes(Arc::new(vec![0u8; bytes])),
         fingerprint: ImageFingerprint {
             width: 2,
             height: 2,
             first,
             second: 0,
         },
+        meta: HistoryMeta::default(),
     }
 }
 
 fn history_text(text: &str) -> CopyHistoryEntry {
     CopyHistoryEntry::text(text.to_owned(), None)
+}
+
+fn history_image_at(first: u64, bytes: usize, captured_at: u64) -> CopyHistoryEntry {
+    let mut entry = history_image(first, bytes);
+    entry.set_captured_at(captured_at);
+    entry
+}
+
+fn history_text_at(text: &str, captured_at: u64) -> CopyHistoryEntry {
+    let mut entry = history_text(text);
+    entry.set_captured_at(captured_at);
+    entry
+}
+
+fn history_text_key(text: &str) -> HistoryKey {
+    HistoryKey::Text(text_fingerprint(text))
+}
+
+fn history_text_payload(entry: &CopyHistoryEntry) -> Arc<TextPayload> {
+    match entry {
+        CopyHistoryEntry::Text { text, .. } => text.load().expect("load text payload"),
+        CopyHistoryEntry::Image { .. } => panic!("expected a text history entry"),
+    }
+}
+
+#[test]
+fn persisted_history_round_trips_rich_text_and_images() {
+    let dir = test_dir("persist-roundtrip");
+    let mut history = CopyHistory::default();
+    history.record(history_image(11, 123));
+    let rich_doc = RichTextDoc {
+        plain: "styled".to_owned(),
+        spans: vec![RichTextSpan {
+            text: "styled".to_owned(),
+            style: RichTextStyle {
+                bold: true,
+                ..RichTextStyle::default()
+            },
+        }],
+        foreground: None,
+        background: None,
+        font_family: Some("Consolas".to_owned()),
+        font_size_px: Some(14),
+        html_fragment: Some("<span style=\"font-weight:bold\">styled</span>".to_owned()),
+    };
+    history.record(CopyHistoryEntry::from_text_payload(TextPayload {
+        text: Arc::new("styled".to_owned()),
+        rich: Some(Arc::new(rich_doc.clone())),
+    }));
+    history.record(history_text("plain"));
+
+    history_persistence::save_history(&dir, &mut history).expect("persist history");
+    let images = dir.join("history").join("images");
+    let texts = dir.join("history").join("text");
+    assert_eq!(
+        fs::read_dir(&images).expect("history images").count(),
+        1,
+        "one image file should be written"
+    );
+    assert_eq!(
+        fs::read_dir(&texts).expect("history text files").count(),
+        2,
+        "one payload file per text entry should be written"
+    );
+    assert!(history.entries.iter().all(|entry| match entry {
+        CopyHistoryEntry::Text { text, .. } => text.is_file(),
+        CopyHistoryEntry::Image { png, .. } => png.is_file(),
+    }));
+    let manifest = fs::read(dir.join("history").join("history.json")).expect("read v2 manifest");
+    assert!(
+        manifest.len() < 4096,
+        "metadata-only manifest should not inline payloads: {} bytes",
+        manifest.len()
+    );
+    let loaded = history_persistence::load_history(&dir).expect("load history");
+    assert_eq!(loaded.len(), 3);
+    assert_eq!(loaded.bytes, history.bytes);
+    match loaded.get(0).expect("newest text") {
+        CopyHistoryEntry::Text { text, .. } => {
+            assert_eq!(text.summary(), "plain");
+            assert_eq!(text.load().expect("load plain").text.as_str(), "plain");
+            assert!(text.load().expect("load plain").rich.is_none());
+        }
+        CopyHistoryEntry::Image { .. } => panic!("expected plain text entry"),
+    }
+    match loaded.get(1).expect("rich text") {
+        CopyHistoryEntry::Text { text, .. } => {
+            let payload = text.load().expect("load rich text");
+            assert_eq!(payload.text.as_str(), "styled");
+            assert_eq!(payload.rich.as_deref(), Some(&rich_doc));
+        }
+        CopyHistoryEntry::Image { .. } => panic!("expected rich text entry"),
+    }
+    match (history.get(2), loaded.get(2)) {
+        (
+            Some(CopyHistoryEntry::Image {
+                png: original,
+                fingerprint: original_fingerprint,
+                ..
+            }),
+            Some(CopyHistoryEntry::Image {
+                png, fingerprint, ..
+            }),
+        ) => {
+            assert_eq!(
+                png.load().expect("load restored image"),
+                original.load().expect("load original image")
+            );
+            assert_eq!(fingerprint, original_fingerprint);
+        }
+        _ => panic!("expected persisted image entry"),
+    }
+    history_persistence::clear_history(&dir).expect("clear persisted history");
+    assert!(!dir.join("history").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persisted_history_skips_missing_images_and_rejects_corrupt_manifests() {
+    let dir = test_dir("persist-missing");
+    let mut history = CopyHistory::default();
+    history.record(history_image(21, 64));
+    history.record(history_text("survives"));
+    history_persistence::save_history(&dir, &mut history).expect("persist history");
+    let images = dir.join("history").join("images");
+    let image_path = fs::read_dir(&images)
+        .expect("history images")
+        .next()
+        .expect("image entry")
+        .expect("dir entry")
+        .path();
+    fs::remove_file(&image_path).expect("remove persisted image");
+
+    let loaded = history_persistence::load_history(&dir).expect("load history without image");
+    assert_eq!(loaded.len(), 1);
+    assert!(matches!(loaded.get(0), Some(CopyHistoryEntry::Text { .. })));
+
+    fs::write(dir.join("history").join("history.json"), b"{not-json")
+        .expect("write corrupt manifest");
+    assert!(history_persistence::load_history(&dir).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persisted_history_loads_on_app_creation_and_obeys_record_setting() {
+    let dir = test_dir("persist-app-lifecycle");
+    let context = |config: crate::AppConfig| AppContext {
+        paths: crate::AppPaths {
+            data_dir: dir.clone(),
+            settings_file: dir.join("settings.json"),
+            logs_dir: dir.join("logs"),
+            log_file: dir.join("logs").join("dimple.log"),
+        },
+        config,
+        config_source: crate::ConfigSource::Defaults,
+        logging_error: None,
+        update_failure: None,
+        _com: ComApartment::initialize().expect("initialize COM"),
+    };
+
+    let mut first = App::new(context(crate::AppConfig::default())).expect("create first app");
+    first.record_copy_history(history_text("persisted across restart"));
+    assert!(dir.join("history").join("history.json").is_file());
+    drop(first);
+
+    let second = App::new(context(crate::AppConfig::default())).expect("create second app");
+    assert_eq!(second.history.store.len(), 1);
+    assert!(second.history.store.get(0).is_some_and(|entry| {
+        history_text_payload(entry).text.as_str() == "persisted across restart"
+    }));
+    drop(second);
+
+    let disabled = crate::AppConfig {
+        record_copy_history: false,
+        ..crate::AppConfig::default()
+    };
+    let third = App::new(context(disabled)).expect("create app with recording disabled");
+    assert!(third.history.store.is_empty());
+    assert!(!dir.join("history").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persisted_history_v1_migrates_to_lazy_v2() {
+    let dir = test_dir("persist-v1-migration");
+    let history_dir = dir.join("history");
+    fs::create_dir_all(history_dir.join("images")).expect("create history dirs");
+    fs::write(
+        history_dir
+            .join("images")
+            .join(format!("{:016x}-{:016x}-{}x{}.png", 42, 0, 2, 2)),
+        b"legacy-png-bytes",
+    )
+    .expect("write legacy image");
+    let legacy = r#"{"version":1,"entries":[{"kind":"text","text":"legacy note","rich":null},{"kind":"image","width":2,"height":2,"first":42,"second":0}]}"#;
+    fs::write(history_dir.join("history.json"), legacy).expect("write v1 manifest");
+
+    let mut history = history_persistence::load_history(&dir).expect("load v1 history");
+    assert_eq!(history.len(), 2);
+    assert!(matches!(
+        history.get(0),
+        Some(CopyHistoryEntry::Text { text, .. }) if !text.is_file()
+    ));
+    assert!(matches!(
+        history.get(0),
+        Some(CopyHistoryEntry::Text { text, .. })
+            if text.load().is_ok_and(|payload| payload.text.as_str() == "legacy note")
+    ));
+    assert!(matches!(
+        history.get(1),
+        Some(CopyHistoryEntry::Image { png, .. })
+            if !png.is_file() && png.load().is_ok_and(|bytes| bytes.as_slice() == b"legacy-png-bytes")
+    ));
+
+    history_persistence::save_history(&dir, &mut history).expect("save migrated v2");
+    let manifest = fs::read_to_string(history_dir.join("history.json")).expect("read v2 manifest");
+    assert!(manifest.contains("\"version\":2"));
+    assert!(
+        !manifest.contains("\"text\":"),
+        "v2 index must not inline full text payload"
+    );
+    assert_eq!(
+        fs::read_dir(history_dir.join("text"))
+            .expect("text payload dir")
+            .count(),
+        1
+    );
+    let loaded = history_persistence::load_history(&dir).expect("load migrated history");
+    assert_eq!(loaded.len(), 2);
+    assert!(matches!(
+        loaded.get(0),
+        Some(CopyHistoryEntry::Text { text, .. })
+            if text.is_file()
+                && text
+                    .load()
+                    .is_ok_and(|payload| payload.text.as_str() == "legacy note")
+    ));
+    assert!(matches!(
+        loaded.get(1),
+        Some(CopyHistoryEntry::Image { png, .. })
+            if png.is_file()
+                && png.load().is_ok_and(|bytes| bytes.as_slice() == b"legacy-png-bytes")
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persisted_history_keeps_oversized_text_in_session_only() {
+    let dir = test_dir("persist-transient-text");
+    let mut history = CopyHistory::default();
+    history.record(CopyHistoryEntry::text(
+        "x".repeat(HISTORY_SINGLE_TEXT_MAX_BYTES + 1),
+        None,
+    ));
+    history.record(history_text("kept"));
+    history_persistence::save_history(&dir, &mut history).expect("persist history");
+    assert!(matches!(
+        history.get(0),
+        Some(CopyHistoryEntry::Text { text, .. }) if text.is_file()
+    ));
+    assert!(matches!(
+        history.get(1),
+        Some(CopyHistoryEntry::Text { text, .. }) if !text.is_file()
+    ));
+    let loaded = history_persistence::load_history(&dir).expect("load history");
+    assert_eq!(loaded.len(), 1);
+    assert!(matches!(
+        loaded.get(0),
+        Some(CopyHistoryEntry::Text { text, .. })
+            if text.load().is_ok_and(|payload| payload.text.as_str() == "kept")
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persisted_history_keeps_pinned_flag_and_age_across_roundtrip() {
+    let dir = test_dir("persist-pinned");
+    let mut history = CopyHistory::default();
+    let mut pinned = history_image_at(1, 16, 42);
+    pinned.set_pinned(true);
+    history.record(pinned);
+    history.record(history_text_at("auto", 43));
+    history_persistence::save_history(&dir, &mut history).expect("persist history");
+    let mut loaded = history_persistence::load_history(&dir).expect("load history");
+    assert_eq!(loaded.len(), 2);
+    assert!(matches!(
+        loaded.get(1),
+        Some(CopyHistoryEntry::Image { meta, .. })
+            if meta.pinned && meta.captured_at == 42
+    ));
+    let policy = HistoryRetention {
+        storage_bytes: 1024 * 1024,
+        pinned_bytes: 1024 * 1024,
+        retention_secs: 10,
+        transient_bytes: HISTORY_TRANSIENT_MAX_BYTES,
+    };
+    assert!(loaded.apply_retention(&policy, 1000));
+    assert_eq!(loaded.len(), 1);
+    assert!(loaded.get(0).is_some_and(CopyHistoryEntry::is_pinned));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_monitor_prefers_cursor_then_primary() {
+    let monitor = |name: &str, bounds: RectI, dpi: u32, is_primary: bool| MonitorInfo {
+        device_name: name.to_owned(),
+        bounds,
+        work_area: bounds,
+        dpi,
+        is_primary,
+    };
+    let left = monitor("left", RectI::new(-1920, 0, 0, 1080), 96, false);
+    let primary = monitor("primary", RectI::new(0, 0, 1920, 1080), 96, true);
+    let right = monitor("right", RectI::new(1920, 0, 3840, 1440), 144, false);
+    let monitors = vec![left, primary, right];
+
+    let picked = |point: Option<PointI>| {
+        preferred_history_monitor(&monitors, point).map(|monitor| monitor.device_name.as_str())
+    };
+    assert_eq!(picked(Some(PointI::new(2000, 100))), Some("right"));
+    assert_eq!(picked(Some(PointI::new(-400, 100))), Some("left"));
+    assert_eq!(picked(Some(PointI::new(5000, 5000))), Some("primary"));
+    assert_eq!(picked(None), Some("primary"));
+    assert_eq!(
+        preferred_history_monitor(&[], Some(PointI::new(0, 0))),
+        None
+    );
+}
+
+#[test]
+fn history_pin_toggle_protects_entry_and_persists_state() {
+    let (mut app, dir) = app_for_update_test("history-pin-toggle");
+    let now = now_unix_seconds();
+    app.history
+        .store
+        .record(history_text_at("old auto", now - 40 * 80_000));
+    app.history
+        .store
+        .record(history_text_at("pinned text", now - 40 * 80_000));
+    let pinned_key = history_text_key("pinned text");
+    let pinned_index = app
+        .history
+        .store
+        .index_of(&pinned_key)
+        .expect("pinned index");
+    app.history
+        .store
+        .get_mut(pinned_index)
+        .expect("pinned entry")
+        .set_pinned(true);
+    app.history.store.record(history_text_at("fresh", now));
+    let fresh_key = history_text_key("fresh");
+    assert!(app.apply_copy_history_retention(now));
+    assert_eq!(app.history.store.len(), 2);
+    assert_eq!(app.history.store.index_of(&pinned_key), Some(1));
+    assert!(
+        app.history
+            .store
+            .get(1)
+            .is_some_and(CopyHistoryEntry::is_pinned)
+    );
+
+    app.history.visible = true;
+    app.history.selected = Some(fresh_key.clone());
+    app.toggle_history_pinned();
+    assert_eq!(app.history.status, "已固定到复制历史。");
+    assert_eq!(app.history.store.index_of(&fresh_key), Some(0));
+    assert!(
+        app.history
+            .store
+            .get(0)
+            .is_some_and(CopyHistoryEntry::is_pinned)
+    );
+    let persisted = history_persistence::load_history(&dir).expect("load persisted history");
+    assert_eq!(persisted.len(), 2);
+    assert!(persisted.entries.iter().all(CopyHistoryEntry::is_pinned));
+
+    app.history.selected = Some(fresh_key);
+    app.toggle_history_pinned();
+    assert_eq!(app.history.status, "已取消固定。");
+    assert!(
+        app.history
+            .store
+            .get(0)
+            .is_some_and(|entry| !entry.is_pinned())
+    );
+    let persisted = history_persistence::load_history(&dir).expect("load persisted history");
+    assert!(persisted.get(0).is_some_and(|entry| !entry.is_pinned()));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_image_edit_commit_replaces_merges_and_preserves_pin() {
+    let (mut app, dir) = app_for_update_test("history-image-edit-commit");
+    let mut original = history_image(1, 32);
+    original.set_pinned(true);
+    let old_key = original.key();
+    app.history.store.record(original);
+    let edited = Bitmap::from_bgra8(
+        2,
+        2,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+    )
+    .expect("edited bitmap");
+    let new_fingerprint = bitmap_fingerprint(&edited);
+    let state = HistoryImageEditState { key: old_key };
+    app.commit_history_image_edit(&state, edited.clone())
+        .expect("commit history image edit");
+    assert_eq!(app.history.store.len(), 1);
+    assert_eq!(
+        app.history.selected,
+        Some(HistoryKey::Image(new_fingerprint))
+    );
+    assert!(matches!(
+        app.history.store.get(0),
+        Some(CopyHistoryEntry::Image {
+            fingerprint,
+            meta,
+            ..
+        }) if *fingerprint == new_fingerprint && meta.pinned
+    ));
+
+    let other = history_image(2, 32);
+    let other_key = other.key();
+    app.history.store.record(other);
+    app.commit_history_image_edit(&HistoryImageEditState { key: other_key }, edited)
+        .expect("merge identical edited image");
+    assert_eq!(app.history.store.len(), 1);
+    assert_eq!(
+        app.history.selected,
+        Some(HistoryKey::Image(new_fingerprint))
+    );
+    assert!(
+        app.history
+            .store
+            .get(0)
+            .is_some_and(CopyHistoryEntry::is_pinned)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_storage_and_retention_options_default_and_step() {
+    use crate::config::{
+        DEFAULT_HISTORY_RETENTION_DAYS, DEFAULT_HISTORY_STORAGE_MB, HISTORY_RETENTION_OPTIONS_DAYS,
+        HISTORY_STORAGE_OPTIONS_MB, normalize_history_retention_days, normalize_history_storage_mb,
+        stepped_history_retention_days, stepped_history_storage_mb,
+    };
+    let config = crate::AppConfig::default();
+    assert_eq!(config.history_storage_mb, DEFAULT_HISTORY_STORAGE_MB);
+    assert_eq!(
+        config.history_retention_days,
+        DEFAULT_HISTORY_RETENTION_DAYS
+    );
+    assert_eq!(HISTORY_STORAGE_OPTIONS_MB, [50, 100, 200, 500]);
+    assert_eq!(HISTORY_RETENTION_OPTIONS_DAYS, [7, 30, 90]);
+    assert_eq!(stepped_history_storage_mb(50, -1), 50);
+    assert_eq!(stepped_history_storage_mb(50, 1), 100);
+    assert_eq!(stepped_history_storage_mb(500, 1), 500);
+    assert_eq!(stepped_history_retention_days(7, -1), 7);
+    assert_eq!(stepped_history_retention_days(7, 1), 30);
+    assert_eq!(stepped_history_retention_days(90, 1), 90);
+    assert_eq!(
+        normalize_history_storage_mb(123),
+        DEFAULT_HISTORY_STORAGE_MB
+    );
+    assert_eq!(
+        normalize_history_retention_days(31),
+        DEFAULT_HISTORY_RETENTION_DAYS
+    );
+    let mut changed = crate::AppConfig {
+        history_storage_mb: 500,
+        history_retention_days: 90,
+        ..crate::AppConfig::default()
+    };
+    changed.reset_settings_defaults();
+    assert_eq!(changed.history_storage_mb, DEFAULT_HISTORY_STORAGE_MB);
+    assert_eq!(
+        changed.history_retention_days,
+        DEFAULT_HISTORY_RETENTION_DAYS
+    );
 }
 
 #[test]
@@ -2614,42 +3098,69 @@ fn copy_history_deduplicates_moves_to_front_and_keeps_types_apart() {
 }
 
 #[test]
-fn copy_history_evicts_old_entries_and_skips_oversized_payloads() {
+fn copy_history_has_no_entry_count_limit() {
     let mut history = CopyHistory::default();
-    for index in 0..(COPY_HISTORY_MAX_ENTRIES + 4) {
-        history.record(history_image(index as u64, 8));
+    for index in 0..40 {
+        history.record(history_image_at(index, 8, 100));
     }
-    assert_eq!(history.entries.len(), COPY_HISTORY_MAX_ENTRIES);
+    assert_eq!(history.entries.len(), 40);
+}
+
+#[test]
+fn copy_history_retention_evicts_old_auto_entries_and_protects_pinned() {
+    let now = 1_000_000;
+    let policy = HistoryRetention {
+        storage_bytes: 45,
+        pinned_bytes: 30,
+        retention_secs: 100,
+        transient_bytes: HISTORY_TRANSIENT_MAX_BYTES,
+    };
+    let mut history = CopyHistory::default();
+    let mut pinned = history_image_at(1, 20, now - 1000);
+    pinned.set_pinned(true);
+    history.record(pinned);
+    history.record(history_image_at(2, 20, now - 50));
+    history.record(history_image_at(3, 25, now - 10));
+    history.record(history_text_at("expired", now - 101));
+
+    assert!(history.apply_retention(&policy, now));
+    assert_eq!(history.entries.len(), 2);
     assert!(
         history.entries[0].matches_key(&HistoryKey::Image(ImageFingerprint {
             width: 2,
             height: 2,
-            first: (COPY_HISTORY_MAX_ENTRIES + 3) as u64,
+            first: 3,
             second: 0,
         }))
     );
+    assert!(history.entries[1].is_pinned());
+    assert!(history.has_entry_other_than(&history.entries[0].key()));
+    assert_eq!(history.bytes, 45);
+}
 
-    // Oldest entries are dropped once the compressed byte budget is hit.
-    let mut size_history = CopyHistory::default();
-    let half = COPY_HISTORY_MAX_BYTES / 2 + 1024;
-    size_history.record(history_image(1, half));
-    size_history.record(history_image(2, half));
-    assert_eq!(size_history.entries.len(), 1);
+#[test]
+fn copy_history_oversized_items_are_transient_and_limited_to_hot_budget() {
+    let now = 1_000_000;
+    let policy = HistoryRetention {
+        storage_bytes: 200 * 1024 * 1024,
+        pinned_bytes: 100 * 1024 * 1024,
+        retention_secs: 30 * 24 * 60 * 60,
+        transient_bytes: HISTORY_TRANSIENT_MAX_BYTES,
+    };
+    let mut history = CopyHistory::default();
+    history.record(history_image_at(1, 9 * 1024 * 1024, now));
+    history.record(history_image_at(2, 9 * 1024 * 1024, now));
+    assert!(history.entries.iter().all(|entry| !entry.is_persistable()));
+    assert!(history.apply_retention(&policy, now));
+    assert_eq!(history.entries.len(), 1);
     assert!(
-        size_history.entries[0].matches_key(&HistoryKey::Image(ImageFingerprint {
+        history.entries[0].matches_key(&HistoryKey::Image(ImageFingerprint {
             width: 2,
             height: 2,
             first: 2,
             second: 0,
         }))
     );
-
-    // A single payload beyond the total budget is not cached at all;
-    // pinning still works through the current clipboard.
-    let mut oversized = CopyHistory::default();
-    oversized.record(history_image(3, COPY_HISTORY_MAX_BYTES + 1));
-    assert!(oversized.is_empty());
-    assert_eq!(oversized.bytes, 0);
 }
 
 #[test]
@@ -2696,7 +3207,7 @@ fn copy_history_next_unpinned_skips_tried_and_pinned_entries() {
                 })))
             .is_none()
     );
-    let single = HistoryKey::Text("x".to_owned());
+    let single = history_text_key("x");
     history.clear();
     history.record(history_text("x"));
     assert!(!history.has_entry_other_than(&single));
@@ -2750,9 +3261,16 @@ fn history_text_helpers_summarize_and_truncate() {
     assert_eq!(format_history_bytes(512), "512 B");
     assert_eq!(format_history_bytes(1536), "1.5 KB");
     assert_eq!(format_history_bytes(2 * 1024 * 1024), "2.0 MB");
-    assert_eq!(history_text_meta(""), "0 字 · 1 行");
-    assert_eq!(history_text_meta("abc"), "3 字 · 1 行");
-    assert_eq!(history_text_meta("a\nb\nc"), "5 字 · 3 行");
+    let meta = |text: &str| {
+        HistoryText::from_payload(TextPayload {
+            text: Arc::new(text.to_owned()),
+            rich: None,
+        })
+        .meta()
+    };
+    assert_eq!(meta(""), "0 字 · 1 行");
+    assert_eq!(meta("abc"), "3 字 · 1 行");
+    assert_eq!(meta("a\nb\nc"), "5 字 · 3 行");
     assert_eq!(history_text_summary("  hello \n world ", 80), "hello world");
     assert_eq!(history_text_summary(" \t\n ", 80), "（空白文字）");
     assert_eq!(history_text_summary("abcdef", 4), "abcd…");
@@ -2772,8 +3290,8 @@ fn history_selection_and_stale_preview_results_are_bounded() {
     assert_eq!(history_next_selection(2, 2), Some(1));
     assert_eq!(history_next_selection(9, 3), Some(2));
 
-    let selected = HistoryKey::Text("selected".to_owned());
-    let stale = HistoryKey::Text("stale".to_owned());
+    let selected = history_text_key("selected");
+    let stale = history_text_key("stale");
     assert!(history_preview_result_applies(
         true,
         Some(&selected),
@@ -2821,10 +3339,7 @@ fn stale_history_thumbnail_results_are_filtered() {
         second: 4,
     };
     let mut history = CopyHistory::default();
-    history.record(CopyHistoryEntry::Image {
-        png: Arc::new(vec![1]),
-        fingerprint: key,
-    });
+    history.record(CopyHistoryEntry::image(Arc::new(vec![1]), key));
     assert!(history_thumbnail_result_applies(true, &history, &key));
     assert!(!history_thumbnail_result_applies(false, &history, &key));
     assert!(!history_thumbnail_result_applies(true, &history, &other));
@@ -3526,7 +4041,7 @@ fn hotkey_conflict_clears_and_rebinds_after_activation_when_chord_is_released() 
 }
 
 #[test]
-fn copy_history_replace_updates_bytes_and_respects_budget() {
+fn copy_history_replace_updates_bytes_and_key() {
     let mut history = CopyHistory::default();
     history.record(CopyHistoryEntry::text("first".to_owned(), None));
     history.record(CopyHistoryEntry::text("second".to_owned(), None));
@@ -3540,13 +4055,9 @@ fn copy_history_replace_updates_bytes_and_respects_budget() {
     assert_eq!(history.bytes, before - old_bytes + new_bytes);
     assert_eq!(
         history.entries[0].key(),
-        HistoryKey::Text("edited second text".to_owned())
+        history_text_key("edited second text")
     );
 
-    let before = history.bytes;
-    let oversized = CopyHistoryEntry::text("x".repeat(COPY_HISTORY_MAX_BYTES + 1), None);
-    assert!(!history.replace(0, oversized));
-    assert_eq!(history.bytes, before);
     assert!(!history.replace(9, CopyHistoryEntry::text("x".to_owned(), None)));
 }
 

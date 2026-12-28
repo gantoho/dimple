@@ -457,12 +457,14 @@ impl App {
                             .hit_test(local, annotation_hit_tolerance(&annotation.style, dpi))
                         {
                             CursorShape::Move
-                        } else if self.annotation_tool.is_none() && self.editing_pin_id.is_none() {
+                        } else if self.annotation_tool.is_none()
+                            && !self.image_edit_session_active()
+                        {
                             selection_cursor(selection)
                         } else {
                             CursorShape::Default
                         }
-                    } else if self.annotation_tool.is_none() && self.editing_pin_id.is_none() {
+                    } else if self.annotation_tool.is_none() && !self.image_edit_session_active() {
                         match capture.selection {
                             Some(selection) => selection_cursor(selection),
                             None => CursorShape::Default,
@@ -540,7 +542,7 @@ impl App {
         // Selection resize handles win over moving and drawing when no
         // annotation is selected; a selected annotation uses its own handles.
         if selected.is_none()
-            && self.editing_pin_id.is_none()
+            && !self.image_edit_session_active()
             && let Some(handle) =
                 hit_test_selection_handle(selection, point, selection_handle_size(dpi))
         {
@@ -625,7 +627,7 @@ impl App {
                 self.deselect_annotation();
                 return;
             }
-            if self.editing_pin_id.is_some() {
+            if self.image_edit_session_active() {
                 // A pin-edit canvas has a fixed full-image selection: only
                 // annotation creation/selection is allowed here.
                 return;
@@ -2129,6 +2131,10 @@ impl App {
         {
             pin.handle.show_inactive();
             log::info!("pin edit cancelled; restored pin {pin_id}");
+        }
+        if let Some(state) = self.editing_history_image.take() {
+            self.reopen_history_after_edit = Some(state);
+            log::info!("history image edit ended without commit");
         }
     }
 }

@@ -126,6 +126,104 @@ impl RichTextDoc {
         out.push_str("</div>");
         out
     }
+
+    /// Maps this document's per-character styling onto edited text while the
+    /// caller keeps using the existing plain multi-line text editor.
+    ///
+    /// Unchanged prefix/suffix characters keep their original resolved style.
+    /// Inserted/replaced characters inherit the style of the first replaced
+    /// old character, or the adjacent character for a pure insertion. The
+    /// source HTML fragment is dropped because it no longer describes the
+    /// edited text; clipboard output regenerates HTML from the new spans.
+    pub fn with_edited_text(&self, old_text: &str, new_text: &str) -> Option<Self> {
+        if self.spans.is_empty() || new_text.is_empty() {
+            return None;
+        }
+        let old_chars: Vec<char> = old_text.chars().collect();
+        let new_chars: Vec<char> = new_text.chars().collect();
+        let default_style = self.resolve_span_style(&RichTextStyle::default());
+        let mut styles = Vec::with_capacity(old_chars.len());
+        for span in &self.spans {
+            let style = self.resolve_span_style(&span.style);
+            for _ in span.text.chars() {
+                if styles.len() >= old_chars.len() {
+                    break;
+                }
+                styles.push(style.clone());
+            }
+            if styles.len() >= old_chars.len() {
+                break;
+            }
+        }
+        styles.resize(old_chars.len(), default_style.clone());
+
+        let prefix = old_chars
+            .iter()
+            .zip(new_chars.iter())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let mut suffix = 0usize;
+        while suffix < old_chars.len().saturating_sub(prefix)
+            && suffix < new_chars.len().saturating_sub(prefix)
+            && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let replaced_len = old_chars.len() - prefix - suffix;
+        let inserted_len = new_chars.len() - prefix - suffix;
+        let inserted_style = if replaced_len > 0 {
+            styles.get(prefix).cloned().unwrap_or(default_style)
+        } else if prefix > 0 {
+            styles.get(prefix - 1).cloned().unwrap_or(default_style)
+        } else if let Some(style) = styles.first() {
+            style.clone()
+        } else {
+            default_style
+        };
+
+        let mut new_styles = Vec::with_capacity(new_chars.len());
+        new_styles.extend_from_slice(&styles[..prefix]);
+        new_styles.extend(std::iter::repeat_n(inserted_style, inserted_len));
+        new_styles.extend_from_slice(&styles[old_chars.len() - suffix..]);
+
+        let mut spans: Vec<RichTextSpan> = Vec::new();
+        for (character, style) in new_chars.into_iter().zip(new_styles) {
+            if let Some(last) = spans.last_mut()
+                && last.style == style
+            {
+                last.text.push(character);
+            } else {
+                spans.push(RichTextSpan {
+                    text: character.to_string(),
+                    style,
+                });
+            }
+        }
+        Some(Self {
+            plain: new_text.to_owned(),
+            spans,
+            foreground: self.foreground,
+            background: self.background,
+            font_family: self.font_family.clone(),
+            font_size_px: self.font_size_px,
+            html_fragment: None,
+        })
+    }
+
+    fn resolve_span_style(&self, style: &RichTextStyle) -> RichTextStyle {
+        RichTextStyle {
+            foreground: style.foreground.or(self.foreground),
+            background: style.background.or(self.background),
+            bold: style.bold,
+            italic: style.italic,
+            underline: style.underline,
+            font_family: style
+                .font_family
+                .clone()
+                .or_else(|| self.font_family.clone()),
+            font_size_px: style.font_size_px.or(self.font_size_px),
+        }
+    }
 }
 
 fn join_spans(spans: &[RichTextSpan]) -> String {
@@ -1050,5 +1148,84 @@ mod tests {
     fn refuses_oversized_html_fallback() {
         let huge = "x".repeat(MAX_RICH_HTML_BYTES + 1);
         assert!(RichTextDoc::from_html(&huge, "plain").is_none());
+    }
+
+    #[test]
+    fn edited_text_keeps_rich_styles_and_maps_insertions() {
+        let style = |foreground, bold, italic| RichTextStyle {
+            foreground,
+            bold,
+            italic,
+            ..RichTextStyle::default()
+        };
+        let doc = RichTextDoc {
+            plain: "let value = 1;".to_owned(),
+            spans: vec![
+                RichTextSpan {
+                    text: "let ".to_owned(),
+                    style: style(Some(0xFF11_2233), false, false),
+                },
+                RichTextSpan {
+                    text: "value".to_owned(),
+                    style: style(Some(0xFF44_5566), true, false),
+                },
+                RichTextSpan {
+                    text: " = ".to_owned(),
+                    style: style(None, false, false),
+                },
+                RichTextSpan {
+                    text: "1;".to_owned(),
+                    style: style(Some(0xFF77_8899), false, true),
+                },
+            ],
+            foreground: Some(0xFFAA_BBCC),
+            background: Some(0xFF12_1212),
+            font_family: Some("Consolas".to_owned()),
+            font_size_px: Some(14),
+            html_fragment: Some("<span>stale</span>".to_owned()),
+        };
+
+        let edited = doc
+            .with_edited_text("let value = 1;", "let value = 12;")
+            .expect("edited rich doc");
+        assert_eq!(edited.plain, "let value = 12;");
+        assert_eq!(edited.styled_text(), edited.plain);
+        assert!(edited.html_fragment.is_none());
+        let italic = edited
+            .spans
+            .iter()
+            .find(|span| span.text.contains('2'))
+            .expect("inserted digit span");
+        assert!(italic.style.italic);
+        assert_eq!(italic.style.foreground, Some(0xFF77_8899));
+        assert!(
+            edited
+                .spans
+                .iter()
+                .any(|span| span.text.contains("value") && span.style.bold)
+        );
+        assert!(edited.to_html_fragment().contains("font-style:italic"));
+
+        let replaced = doc
+            .with_edited_text("let value = 1;", "let value = 2;")
+            .expect("replaced rich doc");
+        assert_eq!(replaced.styled_text(), "let value = 2;");
+        assert!(
+            replaced
+                .spans
+                .iter()
+                .any(|span| span.text.contains('2') && span.style.italic)
+        );
+
+        let deleted = doc
+            .with_edited_text("let value = 1;", "let value = 1")
+            .expect("deleted rich doc");
+        assert_eq!(deleted.styled_text(), "let value = 1");
+        assert!(
+            deleted
+                .spans
+                .iter()
+                .any(|span| span.text.contains("value") && span.style.bold)
+        );
     }
 }

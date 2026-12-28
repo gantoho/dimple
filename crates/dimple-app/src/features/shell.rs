@@ -1307,6 +1307,12 @@ impl App {
                 let pin_opacity = crate::config::normalize_pin_opacity(config.pin_opacity);
                 let annotation_width_label = format!("{annotation_width} px");
                 let pin_opacity_label = format!("{pin_opacity}%");
+                let history_storage =
+                    crate::config::normalize_history_storage_mb(config.history_storage_mb);
+                let history_retention =
+                    crate::config::normalize_history_retention_days(config.history_retention_days);
+                let history_storage_label = format!("{history_storage}");
+                let history_retention_label = format!("{history_retention}");
                 let scroll = self
                     .shell
                     .settings_scroll
@@ -1335,6 +1341,22 @@ impl App {
                     pin_opacity_decrease_enabled: pin_opacity > crate::config::PIN_OPACITY_MIN,
                     pin_opacity_increase_enabled: pin_opacity < crate::config::PIN_OPACITY_MAX,
                     record_history: config.record_copy_history,
+                    history_storage_label: &history_storage_label,
+                    history_storage_decrease_enabled: crate::config::stepped_history_storage_mb(
+                        history_storage,
+                        -1,
+                    ) != history_storage,
+                    history_storage_increase_enabled: crate::config::stepped_history_storage_mb(
+                        history_storage,
+                        1,
+                    ) != history_storage,
+                    history_retention_label: &history_retention_label,
+                    history_retention_decrease_enabled:
+                        crate::config::stepped_history_retention_days(history_retention, -1)
+                            != history_retention,
+                    history_retention_increase_enabled:
+                        crate::config::stepped_history_retention_days(history_retention, 1)
+                            != history_retention,
                     clipboard_only_mode: config.clipboard_only_mode,
                     auto_update: config.check_updates_on_start,
                     update_title: &settings.update_title,
@@ -1583,9 +1605,12 @@ impl App {
         self.drain_pending_saves_for_exit();
         self.cancel_all_background_jobs();
         self.update.prepared = None;
+        self.persist_copy_history();
         self.history.store.clear();
         self.pin_ui.pins.clear();
         self.editing_pin_id = None;
+        self.editing_history_image = None;
+        self.reopen_history_after_edit = None;
         self.effects.clear();
         self.capture = None;
         self.gpu = None;
@@ -1608,9 +1633,14 @@ impl App {
         self.drain_pending_saves_for_exit();
         self.cancel_all_background_jobs();
         self.update.prepared = None;
+        if !self.exiting {
+            self.persist_copy_history();
+        }
         self.history.store.clear();
         self.pin_ui.pins.clear();
         self.editing_pin_id = None;
+        self.editing_history_image = None;
+        self.reopen_history_after_edit = None;
         self.effects.clear();
         self.capture = None;
         self.gpu = None;
@@ -1992,18 +2022,31 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 let state = app.borrow();
                 state.history_menu_state(&key)
             };
-            let Some((is_image, allow_edit, allow_copy, allow_pin, allow_delete)) = prepared else {
+            let Some((
+                is_image,
+                allow_edit,
+                allow_copy,
+                allow_pin,
+                allow_delete,
+                pinned,
+                allow_toggle_pin,
+            )) = prepared
+            else {
                 return;
             };
             let menu_result = {
                 let _modal = ModalScope::enter();
                 history_menu::show_history_menu(
                     owner,
-                    is_image,
-                    allow_edit,
-                    allow_copy,
-                    allow_pin,
-                    allow_delete,
+                    history_menu::HistoryMenuOptions {
+                        is_image,
+                        allow_edit,
+                        allow_copy,
+                        allow_pin,
+                        allow_delete,
+                        pinned,
+                        allow_toggle_pin,
+                    },
                 )
             };
             match menu_result {
