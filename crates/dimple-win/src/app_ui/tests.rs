@@ -1199,18 +1199,26 @@ fn renders_opaque_main_hotkey_and_settings_frames() {
 
 #[test]
 fn renders_home_quick_actions_and_up_to_three_recent_copies() {
+    let thumbnail =
+        Bitmap::from_bgra8(2, 2, [0u8, 255, 0, 255].repeat(4)).expect("green recent thumbnail");
     let recent = vec![
         RecentCopyView {
             kind: RecentCopyKind::Image,
             title: "图片 · 1920 × 1080".to_owned(),
+            subtitle: "PNG · 12.0 MB".to_owned(),
+            thumbnail: Some(std::sync::Arc::new(thumbnail)),
         },
         RecentCopyView {
             kind: RecentCopyKind::Text,
-            title: "文字 · 42 字".to_owned(),
+            title: "复制历史里的真实文字摘要".to_owned(),
+            subtitle: "文字 · 12 字 · 1 行".to_owned(),
+            thumbnail: None,
         },
         RecentCopyView {
             kind: RecentCopyKind::Text,
-            title: "文字 · 3 字".to_owned(),
+            title: "第二条".to_owned(),
+            subtitle: "文字 · 3 字 · 1 行".to_owned(),
+            thumbnail: None,
         },
     ];
     let mut surface = sample_main_surface_with_recent(&recent);
@@ -1221,6 +1229,22 @@ fn renders_home_quick_actions_and_up_to_three_recent_copies() {
     assert_eq!(
         (frame.width(), frame.height()),
         (MAIN_CLIENT_WIDTH_DIP as u32, MAIN_CLIENT_HEIGHT_DIP as u32)
+    );
+    let layout = main_layout(
+        MAIN_CLIENT_WIDTH_DIP as u32,
+        MAIN_CLIENT_HEIGHT_DIP as u32,
+        96,
+    );
+    let row = layout.recent_rows[0];
+    // The image row's left tile replaces the colored image glyph with the
+    // actual thumbnail (30 DIP tile inset 14 DIP from the row's left edge).
+    let tile_center_x = (row.left + 14 + 15) as usize;
+    let tile_center_y = (row.top + 24) as usize;
+    let pixel = (tile_center_y * frame.width() as usize + tile_center_x) * 4;
+    assert!(
+        frame.data()[pixel + 1] > 200 && frame.data()[pixel] < 80 && frame.data()[pixel + 2] < 80,
+        "expected the green recent thumbnail in the image row, got {:?}",
+        &frame.data()[pixel..pixel + 3]
     );
 
     let empty = render_main_window(&sample_main_surface()).expect("render empty recent home");

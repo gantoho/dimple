@@ -35,9 +35,10 @@ use crate::app::features::capture::{CaptureResult, CaptureState, PendingRefineme
 use crate::app::features::editor::{AnnotationTool, TextEditInfo};
 use crate::app::features::history::{
     CopyHistory, HistoryBackdrop, HistoryEditState, HistoryImageEditState, HistoryKey,
-    HistoryPreviewDrag, HistoryPreviewState, HistoryThumbnailEntry, ImageFingerprint,
-    PendingClipboardImage, PendingHistoryAnchor, PendingHistoryBackdrop, PendingHistoryCopy,
-    PendingHistoryPreview, PendingHistorySave, PendingHistoryThumbnail, now_unix_seconds,
+    HistoryPreviewDrag, HistoryPreviewState, HistoryThumbnailEntry, HomeRecentThumbnailEntry,
+    ImageFingerprint, PendingClipboardImage, PendingHistoryAnchor, PendingHistoryBackdrop,
+    PendingHistoryCopy, PendingHistoryPreview, PendingHistorySave, PendingHistoryThumbnail,
+    now_unix_seconds,
 };
 use crate::app::features::pin::{
     PendingPinRequest, PendingPinSave, PendingPinZoom, PinCopyState, PinState,
@@ -282,6 +283,10 @@ struct HistoryUiState {
     window: Option<Window>,
     handle: Option<WindowHandle>,
     visible: bool,
+    /// Whether the history window currently receives activation; compact mode
+    /// hides on a true -> false transition so a click on blank space outside
+    /// the panel dismisses it without reacting to transient show/modals.
+    activated: bool,
     /// Physical bounds of the currently visible full-screen history overlay
     /// on its chosen monitor. Kept while visible so cursor movement to another
     /// monitor cannot make painting/repositioning switch monitors mid-session.
@@ -319,6 +324,8 @@ struct HistoryUiState {
     pending_anchor: Option<PendingHistoryAnchor>,
     thumbnails: Vec<HistoryThumbnailEntry>,
     pending_thumbnails: Vec<PendingHistoryThumbnail>,
+    home_thumbnails: Vec<HomeRecentThumbnailEntry>,
+    pending_home_thumbnails: Vec<PendingHistoryThumbnail>,
 }
 
 impl Default for HistoryUiState {
@@ -330,6 +337,7 @@ impl Default for HistoryUiState {
             window: None,
             handle: None,
             visible: false,
+            activated: false,
             bounds: None,
             edit: None,
             compact: false,
@@ -357,6 +365,8 @@ impl Default for HistoryUiState {
             pending_anchor: None,
             thumbnails: Vec::new(),
             pending_thumbnails: Vec::new(),
+            home_thumbnails: Vec::new(),
+            pending_home_thumbnails: Vec::new(),
         }
     }
 }

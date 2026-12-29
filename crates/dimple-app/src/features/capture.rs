@@ -2191,6 +2191,7 @@ impl App {
         self.cancel_history_preview();
         self.cancel_history_backdrop();
         self.cancel_history_thumbnails();
+        self.cancel_home_recent_thumbnails();
     }
 
     /// Called only for successful Copy/Save completion paths. On a pin-edit

@@ -1,6 +1,6 @@
 # ADR-0056：系统剪贴板监听、富文本复制历史与高亮文字贴图
 
-- **状态**：已接受
+- **状态**：已接受（富文本预览卡片保持原生 1:1 像素、仅在超出视口时缩小，由 [ADR-0078](0078-history-overlay-text-quality-and-rich-preview-fit.md) 修订）
 - **日期**：2026-12-25
 - **决策者**：用户请求
 - **关联文档**：[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[ADR-0027](0027-clipboard-text-pin.md)、[ADR-0031](0031-bounded-copy-history.md)、[ADR-0049](0049-history-thumbnail-list-preview-zoom-and-copy-menu.md)、[ADR-0053](0053-more-settings-scroll-and-hotkey-extensions.md)

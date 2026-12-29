@@ -17,7 +17,18 @@ pub const HISTORY_PREVIEW_ZOOM_MIN: f32 = 1.0;
 pub const HISTORY_PREVIEW_ZOOM_MAX: f32 = 8.0;
 pub const HISTORY_PREVIEW_ZOOM_STEP: f32 = 1.25;
 const HISTORY_PREVIEW_INSET_DIP: i32 = 8;
-const HISTORY_OVERLAY_SUPERSAMPLE_MAX_PIXELS: u64 = 1_200_000;
+/// Full-screen overlays up to 3 MP (including 1920×1080) keep 2× supersampling
+/// so small text and rounded controls remain antialiased; larger displays fall
+/// back to 1× to keep the temporary canvas memory bounded (ADR-0035, ADR-0078).
+const HISTORY_OVERLAY_SUPERSAMPLE_MAX_PIXELS: u64 = 3_000_000;
+
+fn history_overlay_supersample_scale(width: u32, height: u32) -> i32 {
+    if u64::from(width) * u64::from(height) <= HISTORY_OVERLAY_SUPERSAMPLE_MAX_PIXELS {
+        2
+    } else {
+        1
+    }
+}
 /// Compact Windows-style clipboard panel geometry (ADR-0057).
 pub const COMPACT_CLIPBOARD_WIDTH_DIP: i32 = 360;
 pub const COMPACT_CLIPBOARD_MARGIN_DIP: i32 = 12;
@@ -458,6 +469,23 @@ pub const fn history_edit_text_color(theme: Theme) -> u32 {
     match theme {
         Theme::Light => 0xFF14_161A,
         Theme::Dark => 0xFFF6_F7F9,
+    }
+}
+
+/// Scrollbar track ARGB for the native history-edit box; matches `divider`.
+pub const fn history_edit_scrollbar_track(theme: Theme) -> u32 {
+    match theme {
+        Theme::Light => 0xFFEC_EEF2,
+        Theme::Dark => 0xFF2A_2C32,
+    }
+}
+
+/// Scrollbar thumb ARGB for the native history-edit box; matches
+/// `checkbox_border` used by the history list's slim scrollbar.
+pub const fn history_edit_scrollbar_thumb(theme: Theme) -> u32 {
+    match theme {
+        Theme::Light => 0xFFC2_C9D3,
+        Theme::Dark => 0xFF3F_444D,
     }
 }
 
@@ -1109,7 +1137,7 @@ fn draw_history_scrollbar(
     )
 }
 
-fn draw_scaled_bitmap_ss(dc: HDC, bitmap: &Bitmap, dest: RectI) -> Result<(), WinError> {
+pub(super) fn draw_scaled_bitmap_ss(dc: HDC, bitmap: &Bitmap, dest: RectI) -> Result<(), WinError> {
     if bitmap.is_empty() || dest.is_empty() || dest.width() <= 0 || dest.height() <= 0 {
         return Ok(());
     }
@@ -1224,7 +1252,7 @@ fn draw_history_preview_content(
         Some(HistoryPreviewContent::Image {
             bitmap: Some(bitmap),
             ..
-        }) => draw_preview_bitmap_ss(dc, layout, dpi, bitmap, zoom, pan),
+        }) => draw_preview_bitmap_ss(dc, layout, dpi, bitmap, zoom, pan, true),
         Some(HistoryPreviewContent::Image {
             bitmap: None,
             loading: true,
@@ -1299,7 +1327,7 @@ fn draw_history_preview_content(
         Some(HistoryPreviewContent::RichText {
             bitmap: Some(bitmap),
             ..
-        }) => draw_preview_bitmap_ss(dc, layout, dpi, bitmap, 1.0, PointI::default()),
+        }) => draw_preview_bitmap_ss(dc, layout, dpi, bitmap, 1.0, PointI::default(), false),
         Some(HistoryPreviewContent::RichText {
             bitmap: None,
             loading: true,
@@ -1361,6 +1389,28 @@ fn draw_history_preview_content(
     }
 }
 
+/// Fits a rich-text preview card without enlarging it past its rendered 1:1
+/// pixel size. Large cards still shrink to the viewport; small cards stay
+/// centered at native size so 14 px body text is not stretched into blur.
+fn history_preview_fit_rect_no_upscale(
+    viewport: RectI,
+    bitmap_width: u32,
+    bitmap_height: u32,
+) -> RectI {
+    if viewport.is_empty() || viewport.width() <= 0 || viewport.height() <= 0 {
+        return RectI::new(viewport.left, viewport.top, viewport.left, viewport.top);
+    }
+    let width = i32::try_from(bitmap_width).unwrap_or(i32::MAX).max(1);
+    let height = i32::try_from(bitmap_height).unwrap_or(i32::MAX).max(1);
+    if width <= viewport.width() && height <= viewport.height() {
+        let left = viewport.left + (viewport.width() - width) / 2;
+        let top = viewport.top + (viewport.height() - height) / 2;
+        RectI::new(left, top, left + width, top + height)
+    } else {
+        history_preview_fit_rect(viewport, bitmap_width, bitmap_height)
+    }
+}
+
 fn draw_preview_bitmap_ss(
     dc: HDC,
     layout: &HistoryPanelLayout,
@@ -1368,6 +1418,7 @@ fn draw_preview_bitmap_ss(
     bitmap: &Bitmap,
     zoom: f32,
     pan: PointI,
+    allow_upscale: bool,
 ) -> Result<(), WinError> {
     if bitmap.is_empty() {
         return Ok(());
@@ -1376,7 +1427,11 @@ fn draw_preview_bitmap_ss(
     if viewport.is_empty() {
         return Ok(());
     }
-    let fit = history_preview_fit_rect(viewport, bitmap.width(), bitmap.height());
+    let fit = if allow_upscale {
+        history_preview_fit_rect(viewport, bitmap.width(), bitmap.height())
+    } else {
+        history_preview_fit_rect_no_upscale(viewport, bitmap.width(), bitmap.height())
+    };
     if fit.is_empty() {
         return Ok(());
     }
@@ -1509,13 +1564,7 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
         i32::try_from(surface.width).map_err(|_| WinError::invalid("compact clipboard width"))?;
     let height_i =
         i32::try_from(surface.height).map_err(|_| WinError::invalid("compact clipboard height"))?;
-    let scale = if u64::from(surface.width) * u64::from(surface.height)
-        <= HISTORY_OVERLAY_SUPERSAMPLE_MAX_PIXELS
-    {
-        2
-    } else {
-        1
-    };
+    let scale = history_overlay_supersample_scale(surface.width, surface.height);
     let _scale_guard = RenderScaleGuard::enter(scale);
     let mut canvas = DibCanvas::new(width_i, height_i)?;
     let mut white_canvas = DibCanvas::new(width_i, height_i)?;
@@ -1849,13 +1898,7 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
         i32::try_from(surface.width).map_err(|_| WinError::invalid("history panel width"))?;
     let height_i =
         i32::try_from(surface.height).map_err(|_| WinError::invalid("history panel height"))?;
-    let scale = if u64::from(surface.width) * u64::from(surface.height)
-        <= HISTORY_OVERLAY_SUPERSAMPLE_MAX_PIXELS
-    {
-        2
-    } else {
-        1
-    };
+    let scale = history_overlay_supersample_scale(surface.width, surface.height);
     let _scale_guard = RenderScaleGuard::enter(scale);
     let mut canvas = DibCanvas::new(width_i, height_i)?;
     let mut white_canvas = DibCanvas::new(width_i, height_i)?;
@@ -2854,5 +2897,28 @@ mod tests {
         let frame = render_history_panel(&surface).expect("render history edit card");
         assert_eq!(frame.width(), 1280);
         assert_eq!(frame.height(), 720);
+    }
+
+    #[test]
+    fn full_hd_overlay_keeps_two_times_supersampling() {
+        assert_eq!(history_overlay_supersample_scale(1280, 720), 2);
+        assert_eq!(history_overlay_supersample_scale(1920, 1080), 2);
+        assert_eq!(history_overlay_supersample_scale(3840, 2160), 1);
+    }
+
+    #[test]
+    fn rich_text_preview_never_upscales_a_small_card() {
+        let viewport = RectI::new(16, 100, 1480, 500);
+        let small = history_preview_fit_rect_no_upscale(viewport, 220, 50);
+        assert_eq!(small.width(), 220);
+        assert_eq!(small.height(), 50);
+        assert_eq!(small.left, viewport.left + (viewport.width() - 220) / 2);
+        assert_eq!(small.top, viewport.top + (viewport.height() - 50) / 2);
+
+        let large = history_preview_fit_rect_no_upscale(viewport, 3000, 900);
+        let fit = history_preview_fit_rect(viewport, 3000, 900);
+        assert_eq!(large, fit);
+        assert!(large.width() <= viewport.width());
+        assert!(large.height() <= viewport.height());
     }
 }

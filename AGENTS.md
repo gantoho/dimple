@@ -32,6 +32,12 @@
 - 测试中需要临时文件时，优先写到 workspace 的 target 临时目录（如 `CARGO_TARGET_TMPDIR`）。如果构建产物或工作区继承了 `Low Mandatory Level`，Windows 会以低完整性运行它并拒绝写 Temp、AppData、桌面、图片、文档；需要验证真实用户目录时，把 exe 复制到普通用户目录（如 `%LOCALAPPDATA%\Programs\Dimple`）后运行。不要因此改变产品使用 Known Folder 的真实路径。
 - 行为变化同步更新相关文档；架构变化必须有 ADR。不要先写代码再补架构说明。
 
+## 发布说明规则
+
+- **已经发布并打了 tag 的版本不可再改发布说明**：`docs/releases/v<version>.md` 是对应 tag 的 GitHub Release 正文快照，发布后即冻结为历史记录。不得再往已发布版本的文件里补写后续修复、功能、测试数量、exe 大小或已知问题；例如 `v0.1.10` 及更早的已发布版本都适用。
+- 尚未发布的新功能、修复、改进和验证结论先写入 [docs/releases/UNRELEASED.md](docs/releases/UNRELEASED.md)，不要提前写进当前已发布版本。
+- 准备发布新版本时，才把未发布内容整理进新的 `docs/releases/v<next>.md`，并同步 `Cargo.toml`/资源版本与 README 的当前版本链接；打 tag 发布后该版本文件同样立即冻结。
+
 ## 运行时注意
 
 - 交互规范已经建立。实现功能前对照其中的默认热键、状态转换、复制/保存语义和贴图操作；不要自行选择与它冲突的默认行为。

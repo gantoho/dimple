@@ -25,11 +25,15 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POI
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateRectRgn, CreateSolidBrush, DEFAULT_CHARSET,
     DEFAULT_PITCH, DT_CALCRECT, DT_EXPANDTABS, DT_NOPREFIX, DT_SINGLELINE, DeleteObject, DrawTextW,
-    FF_DONTCARE, GetDC, GetTextMetricsW, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
-    ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetTextColor, SetWindowRgn, TEXTMETRICW,
+    FF_DONTCARE, GetDC, GetStockObject, GetTextMetricsW, HBRUSH, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, NULL_PEN, OUT_DEFAULT_PRECIS, ReleaseDC, RoundRect, ScreenToClient,
+    SelectObject, SetBkColor, SetTextColor, SetWindowRgn, TEXTMETRICW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{EM_SCROLLCARET, EM_SETRECTNP, EM_SETSEL};
+use windows::Win32::UI::Controls::{
+    EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_GETRECT, EM_LINESCROLL, EM_SCROLLCARET,
+    EM_SETRECTNP, EM_SETSEL,
+};
 use windows::Win32::UI::Input::Ime::{
     GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
 };
@@ -39,13 +43,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LWA_COLORKEY,
-    PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+    GetClientRect, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    LWA_COLORKEY, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_STYLE,
-    WM_CHAR, WM_CLEAR, WM_CUT, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_PASTE, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETFONT, WM_SETTEXT, WM_UNDO, WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLEAR, WM_CUT, WM_IME_CHAR, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PASTE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_UNDO, WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -324,6 +329,390 @@ fn update_layout(hwnd: HWND, font: HFONT, font_px: i32, composing: bool) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoxedScrollbarGeometry {
+    track_left: i32,
+    track_top: i32,
+    track_right: i32,
+    track_bottom: i32,
+    thumb_top: i32,
+    thumb_height: i32,
+    max_first_line: i32,
+}
+
+/// Width of the right-hand gutter reserved for the app-drawn scrollbar. The
+/// native EDIT never creates a nonclient scrollbar, so its white classic bar
+/// cannot appear regardless of theme or text length.
+fn boxed_scrollbar_gutter(font_px: i32) -> i32 {
+    (font_px.max(1).saturating_mul(2) / 3).max(10)
+}
+
+/// Slim themed scrollbar geometry for the boxed editor. Returns `None` when
+/// the wrapped line count fits in the visible line count, which is the single
+/// source of truth for both painting and pointer hit testing.
+fn boxed_scrollbar_geometry(
+    client_width: i32,
+    client_height: i32,
+    line_height: i32,
+    total_lines: i32,
+    first_visible: i32,
+    font_px: i32,
+) -> Option<BoxedScrollbarGeometry> {
+    if client_width <= 0
+        || client_height <= 0
+        || line_height <= 0
+        || total_lines <= 0
+        || font_px <= 0
+    {
+        return None;
+    }
+    let visible_lines = (client_height / line_height).max(1);
+    if total_lines <= visible_lines {
+        return None;
+    }
+    let gutter = boxed_scrollbar_gutter(font_px);
+    let track_width = ((font_px.saturating_mul(27).saturating_add(50)) / 100)
+        .max(3)
+        .min((gutter - 2).max(1));
+    let inset = (gutter - track_width) / 2;
+    let track_left = client_width
+        .saturating_sub(inset)
+        .saturating_sub(track_width);
+    let track_right = track_left.saturating_add(track_width);
+    let track_inset = (font_px / 6).max(2);
+    let track_top = track_inset;
+    let track_bottom = client_height.saturating_sub(track_inset);
+    let track_height = track_bottom - track_top;
+    if track_height <= 0 || track_right <= track_left || track_left < 0 {
+        return None;
+    }
+    let min_thumb = font_px.saturating_mul(2).max(12).min(track_height);
+    let thumb_height = ((track_height as i64 * visible_lines as i64 / total_lines as i64) as i32)
+        .max(min_thumb)
+        .min(track_height);
+    let max_first_line = total_lines - visible_lines;
+    let first_visible = first_visible.clamp(0, max_first_line);
+    let travel = track_height - thumb_height;
+    let thumb_top = track_top
+        + if travel > 0 {
+            ((travel as i64 * first_visible as i64 + max_first_line as i64 / 2)
+                / max_first_line as i64) as i32
+        } else {
+            0
+        };
+    Some(BoxedScrollbarGeometry {
+        track_left,
+        track_top,
+        track_right,
+        track_bottom,
+        thumb_top,
+        thumb_height,
+        max_first_line,
+    })
+}
+
+unsafe fn boxed_line_height(hwnd: HWND, state: &SubclassState) -> i32 {
+    // SAFETY: `hwnd` and `state.font` belong to the live EDIT control.
+    let dc = unsafe { GetDC(Some(hwnd)) };
+    if dc.0.is_null() {
+        return state.font_px.max(1);
+    }
+    // SAFETY: The font is selected only for the synchronous metrics query and
+    // the previous GDI object is restored before releasing the DC.
+    let previous = unsafe { SelectObject(dc, HGDIOBJ(state.font.0)) };
+    let mut metrics = TEXTMETRICW::default();
+    let has_metrics = if !previous.is_invalid() {
+        // SAFETY: The DC has the control's font selected and `metrics` is a
+        // valid out-pointer.
+        unsafe { GetTextMetricsW(dc, &mut metrics) }.as_bool()
+    } else {
+        false
+    };
+    let line_height = if has_metrics {
+        (metrics.tmHeight + metrics.tmExternalLeading).max(state.font_px.max(1))
+    } else {
+        state.font_px.max(1)
+    };
+    if !previous.is_invalid() {
+        // SAFETY: Restores the DC's previous font before releasing it.
+        unsafe {
+            let _ = SelectObject(dc, previous);
+        }
+    }
+    // SAFETY: The DC came from GetDC(Some(hwnd)).
+    unsafe {
+        let _ = ReleaseDC(Some(hwnd), dc);
+    }
+    line_height
+}
+
+unsafe fn boxed_scrollbar_for_window(
+    hwnd: HWND,
+    state: &SubclassState,
+) -> Option<BoxedScrollbarGeometry> {
+    let mut client = RECT::default();
+    // SAFETY: `client` is a valid out-pointer for the live window.
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+        return None;
+    }
+    // SAFETY: The live multiline EDIT returns its wrapped line count and
+    // first visible line for these read-only messages.
+    let total_lines =
+        unsafe { SendMessageW(hwnd, EM_GETLINECOUNT, Some(WPARAM(0)), Some(LPARAM(0))) }.0 as i32;
+    // SAFETY: Same live-control query as above.
+    let first_visible = unsafe {
+        SendMessageW(
+            hwnd,
+            EM_GETFIRSTVISIBLELINE,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        )
+    }
+    .0 as i32;
+    // SAFETY: The font metrics query only borrows the live control state.
+    let line_height = unsafe { boxed_line_height(hwnd, state) };
+    boxed_scrollbar_geometry(
+        client.right,
+        client.bottom,
+        line_height,
+        total_lines,
+        first_visible,
+        state.font_px,
+    )
+}
+
+/// Keeps the wrapped-text formatting rectangle clear of the right gutter.
+/// Called after the control is created and whenever its size changes.
+unsafe fn update_boxed_format_rect(hwnd: HWND, state: &SubclassState) {
+    if state.auto_size {
+        return;
+    }
+    let mut client = RECT::default();
+    // SAFETY: `client` is a valid out-pointer for the live window.
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+        return;
+    }
+    let mut text_rect = RECT::default();
+    // SAFETY: `text_rect` is a valid out-pointer; the EDIT is multiline.
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            EM_GETRECT,
+            Some(WPARAM(0)),
+            Some(LPARAM(std::ptr::addr_of_mut!(text_rect) as isize)),
+        );
+    }
+    let gutter = boxed_scrollbar_gutter(state.font_px);
+    let right = client.right.saturating_sub(gutter).max(text_rect.left + 1);
+    if text_rect.right == right {
+        return;
+    }
+    text_rect.right = right;
+    // SAFETY: The RECT lives for the synchronous EM_SETRECTNP call.
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            EM_SETRECTNP,
+            Some(WPARAM(0)),
+            Some(LPARAM(std::ptr::addr_of_mut!(text_rect) as isize)),
+        );
+    }
+}
+
+unsafe fn invalidate_boxed_scrollbar(hwnd: HWND) {
+    // SAFETY: Invalidating a live window with a null rectangle requests only
+    // a repaint; no pointer outlives this call.
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+unsafe fn scroll_boxed_to_first_line(hwnd: HWND, state: &SubclassState, target_first: i32) {
+    // SAFETY: The geometry helper only reads the live control and its state.
+    let Some(geometry) = (unsafe { boxed_scrollbar_for_window(hwnd, state) }) else {
+        return;
+    };
+    let target = target_first.clamp(0, geometry.max_first_line);
+    // SAFETY: Read the current first visible line from the live control.
+    let current = unsafe {
+        SendMessageW(
+            hwnd,
+            EM_GETFIRSTVISIBLELINE,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        )
+    }
+    .0 as i32;
+    let delta = target - current;
+    if delta != 0 {
+        // SAFETY: EM_LINESCROLL takes the signed vertical delta in lParam.
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                EM_LINESCROLL,
+                Some(WPARAM(0)),
+                Some(LPARAM(delta as isize)),
+            );
+        }
+    }
+    // SAFETY: Repaint the live control after scrolling.
+    unsafe {
+        invalidate_boxed_scrollbar(hwnd);
+    }
+}
+
+fn boxed_scrollbar_first_line(geometry: &BoxedScrollbarGeometry, pointer_y: i32, grab: i32) -> i32 {
+    let travel = geometry
+        .track_bottom
+        .saturating_sub(geometry.track_top)
+        .saturating_sub(geometry.thumb_height);
+    if travel <= 0 || geometry.max_first_line <= 0 {
+        return 0;
+    }
+    let top = pointer_y
+        .saturating_sub(grab)
+        .saturating_sub(geometry.track_top)
+        .clamp(0, travel);
+    ((top as i64 * geometry.max_first_line as i64 + travel as i64 / 2) / travel as i64) as i32
+}
+
+/// Handles an EDIT client click on the app-drawn scrollbar; returns true when
+/// the press was consumed so the default text-selection handling is skipped.
+unsafe fn start_boxed_scrollbar_drag(
+    hwnd: HWND,
+    state: &mut SubclassState,
+    lparam: LPARAM,
+) -> bool {
+    // SAFETY: Reading the live control's scrollbar state needs no ownership.
+    let Some(geometry) = (unsafe { boxed_scrollbar_for_window(hwnd, state) }) else {
+        return false;
+    };
+    let x = lparam.0 as i32 as i16 as i32;
+    let y = (lparam.0 >> 16) as i32 as i16 as i32;
+    if x < geometry.track_left
+        || x >= geometry.track_right
+        || y < geometry.track_top
+        || y >= geometry.track_bottom
+    {
+        return false;
+    }
+    let on_thumb = y >= geometry.thumb_top && y < geometry.thumb_top + geometry.thumb_height;
+    let grab = if on_thumb {
+        y - geometry.thumb_top
+    } else {
+        geometry.thumb_height / 2
+    };
+    state.boxed_scroll_drag = Some(grab);
+    if !on_thumb {
+        let target = boxed_scrollbar_first_line(&geometry, y, grab);
+        // SAFETY: The live control can scroll to the computed first line.
+        unsafe {
+            scroll_boxed_to_first_line(hwnd, state, target);
+        }
+    }
+    // SAFETY: Capturing the pointer for the live EDIT keeps drag events here.
+    unsafe {
+        let _ = SetCapture(hwnd);
+        invalidate_boxed_scrollbar(hwnd);
+    }
+    true
+}
+
+unsafe fn drag_boxed_scrollbar(hwnd: HWND, state: &mut SubclassState, lparam: LPARAM) {
+    let Some(grab) = state.boxed_scroll_drag else {
+        return;
+    };
+    // SAFETY: Read geometry only; scrolling is sent after the immutable query.
+    let Some(geometry) = (unsafe { boxed_scrollbar_for_window(hwnd, state) }) else {
+        return;
+    };
+    let y = (lparam.0 >> 16) as i32 as i16 as i32;
+    let target = boxed_scrollbar_first_line(&geometry, y, grab);
+    // SAFETY: The pointer is captured and the live control owns the scrollbar.
+    unsafe {
+        scroll_boxed_to_first_line(hwnd, state, target);
+    }
+}
+
+unsafe fn draw_boxed_scrollbar_bar(
+    dc: HDC,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    color: COLORREF,
+) {
+    if right <= left || bottom <= top {
+        return;
+    }
+    // SAFETY: A plain solid brush is created and released in this function.
+    let brush = unsafe { CreateSolidBrush(color) };
+    if brush.is_invalid() {
+        return;
+    }
+    // SAFETY: The brush and stock null pen are selected only for the
+    // synchronous RoundRect call; both previous objects are restored.
+    let previous_brush = unsafe { SelectObject(dc, HGDIOBJ(brush.0)) };
+    // SAFETY: The stock null pen is a process-owned GDI object used only to
+    // suppress the outline for this synchronous rounded-rectangle draw.
+    let null_pen = unsafe { GetStockObject(NULL_PEN) };
+    // SAFETY: Select the temporary null pen into the valid live DC.
+    let previous_pen = unsafe { SelectObject(dc, null_pen) };
+    let radius = ((right - left) / 2).max(1);
+    // SAFETY: The DC and rounded rectangle coordinates are valid for this call.
+    unsafe {
+        let _ = RoundRect(dc, left, top, right, bottom, radius * 2, radius * 2);
+    }
+    if !previous_pen.is_invalid() {
+        // SAFETY: Restores the prior pen before the DC is released.
+        unsafe {
+            let _ = SelectObject(dc, previous_pen);
+        }
+    }
+    if !previous_brush.is_invalid() {
+        // SAFETY: Restores the prior brush before the created brush is freed.
+        unsafe {
+            let _ = SelectObject(dc, previous_brush);
+        }
+    }
+    // SAFETY: The brush is no longer selected; release its GDI handle.
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+
+unsafe fn draw_boxed_scrollbar(hwnd: HWND, state: &SubclassState) {
+    // SAFETY: Geometry and metrics are read from the live control.
+    let Some(geometry) = (unsafe { boxed_scrollbar_for_window(hwnd, state) }) else {
+        return;
+    };
+    // SAFETY: The DC is obtained for this live EDIT and released below.
+    let dc = unsafe { GetDC(Some(hwnd)) };
+    if dc.0.is_null() {
+        return;
+    }
+    // SAFETY: Both rounded bars are drawn into the live DC.
+    unsafe {
+        draw_boxed_scrollbar_bar(
+            dc,
+            geometry.track_left,
+            geometry.track_top,
+            geometry.track_right,
+            geometry.track_bottom,
+            state.scrollbar_track,
+        );
+        draw_boxed_scrollbar_bar(
+            dc,
+            geometry.track_left,
+            geometry.thumb_top,
+            geometry.track_right,
+            geometry.thumb_top + geometry.thumb_height,
+            state.scrollbar_thumb,
+        );
+        let _ = ReleaseDC(Some(hwnd), dc);
+    }
+}
+
 struct SubclassState {
     original: WNDPROC,
     notify: HWND,
@@ -336,9 +725,22 @@ struct SubclassState {
     key_brush: HBRUSH,
     font: HFONT,
     font_px: i32,
+    scrollbar_track: COLORREF,
+    scrollbar_thumb: COLORREF,
+    /// Pointer offset inside the scrollbar thumb during a boxed-mode drag.
+    boxed_scroll_drag: Option<i32>,
     dragging: bool,
     drag_moved: bool,
     last_mouse: (i32, i32),
+}
+
+/// Colors shared by the opaque history-edit box and its app-drawn scrollbar.
+#[derive(Clone, Copy, Debug)]
+pub struct BoxedInputColors {
+    pub text_argb: u32,
+    pub background_argb: u32,
+    pub scrollbar_track_argb: u32,
+    pub scrollbar_thumb_argb: u32,
 }
 
 /// A live EDIT window on top of a capture overlay.
@@ -468,6 +870,9 @@ impl TextInput {
             key_brush,
             font,
             font_px,
+            scrollbar_track: COLORREF(0),
+            scrollbar_thumb: COLORREF(0),
+            boxed_scroll_drag: None,
             dragging: false,
             drag_moved: false,
             last_mouse: (0, 0),
@@ -494,8 +899,7 @@ impl TextInput {
         parent: WindowHandle,
         bounds: RectI,
         font_px: i32,
-        text_color_argb: u32,
-        background_argb: u32,
+        colors: BoxedInputColors,
         notify: WindowHandle,
         message_token: usize,
     ) -> Result<Self, WinError> {
@@ -506,7 +910,7 @@ impl TextInput {
             .into();
         let font_px = font_px.max(1);
         let style = WINDOW_STYLE(
-            (WS_POPUP | WS_VISIBLE | WS_VSCROLL).0
+            (WS_POPUP | WS_VISIBLE).0
                 | (ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN) as u32,
         );
         // SAFETY: All string pointers are live for the call; `parent` owns the
@@ -559,8 +963,8 @@ impl TextInput {
             );
         }
 
-        let text_color = colorref_from_argb(text_color_argb);
-        let background_color = colorref_from_argb(background_argb);
+        let text_color = colorref_from_argb(colors.text_argb);
+        let background_color = colorref_from_argb(colors.background_argb);
         // SAFETY: The brush is a plain GDI object owned by the subclass state.
         let background_brush = unsafe { CreateSolidBrush(background_color) };
         if font.is_invalid() || background_brush.is_invalid() {
@@ -596,6 +1000,9 @@ impl TextInput {
             key_brush: background_brush,
             font,
             font_px,
+            scrollbar_track: colorref_from_argb(colors.scrollbar_track_argb),
+            scrollbar_thumb: colorref_from_argb(colors.scrollbar_thumb_argb),
+            boxed_scroll_drag: None,
             dragging: false,
             drag_moved: false,
             last_mouse: (0, 0),
@@ -608,6 +1015,11 @@ impl TextInput {
             let previous: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
                 std::mem::transmute(previous);
             (*state).original = Some(previous);
+        }
+        // SAFETY: `state` belongs to the live EDIT and `font` was installed
+        // above; the helper only adjusts the multiline formatting rectangle.
+        unsafe {
+            update_boxed_format_rect(hwnd, &*state);
         }
         Ok(Self { hwnd, state })
     }
@@ -637,6 +1049,11 @@ impl TextInput {
         };
         if auto_size {
             update_layout(self.hwnd, font, font_px, composing);
+        } else {
+            // SAFETY: The control is live while this struct owns it.
+            unsafe {
+                invalidate_boxed_scrollbar(self.hwnd);
+            }
         }
         // SAFETY: Selects through the end of the text; EM_SETSEL treats -1 as
         // "end of text".
@@ -674,6 +1091,7 @@ impl TextInput {
         unsafe {
             let _ = SetFocus(Some(self.hwnd));
             let _ = SendMessageW(self.hwnd, EM_SCROLLCARET, Some(WPARAM(0)), Some(LPARAM(0)));
+            invalidate_boxed_scrollbar(self.hwnd);
         }
     }
 
@@ -790,6 +1208,8 @@ unsafe extern "system" fn subclass_proc(
                 let state = &*state_ptr;
                 if state.auto_size {
                     update_layout(hwnd, state.font, state.font_px, state.composing);
+                } else {
+                    invalidate_boxed_scrollbar(hwnd);
                 }
                 return result;
             }
@@ -798,6 +1218,8 @@ unsafe extern "system" fn subclass_proc(
                 let state = &*state_ptr;
                 if state.auto_size {
                     update_layout(hwnd, state.font, state.font_px, state.composing);
+                } else {
+                    invalidate_boxed_scrollbar(hwnd);
                 }
                 return result;
             }
@@ -813,6 +1235,8 @@ unsafe extern "system" fn subclass_proc(
                 let state = &*state_ptr;
                 if state.auto_size {
                     update_layout(hwnd, state.font, state.font_px, state.composing);
+                } else {
+                    invalidate_boxed_scrollbar(hwnd);
                 }
                 return result;
             }
@@ -825,6 +1249,73 @@ unsafe extern "system" fn subclass_proc(
                 let state = &*state_ptr;
                 if state.auto_size {
                     update_layout(hwnd, state.font, state.font_px, state.composing);
+                } else {
+                    invalidate_boxed_scrollbar(hwnd);
+                }
+                return result;
+            }
+            WM_LBUTTONDOWN if !(*state_ptr).auto_size => {
+                // SAFETY: The pointer belongs to the live EDIT subclass state
+                // for the duration of this synchronous message handler.
+                if start_boxed_scrollbar_drag(hwnd, &mut *state_ptr, lparam) {
+                    return LRESULT(0);
+                }
+                return CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
+            }
+            WM_LBUTTONUP if (*state_ptr).boxed_scroll_drag.is_some() => {
+                (*state_ptr).boxed_scroll_drag = None;
+                // SAFETY: The pointer was captured for this live EDIT when the
+                // scrollbar drag started.
+                let _ = ReleaseCapture();
+                invalidate_boxed_scrollbar(hwnd);
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED if (*state_ptr).boxed_scroll_drag.is_some() => {
+                (*state_ptr).boxed_scroll_drag = None;
+                invalidate_boxed_scrollbar(hwnd);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if (*state_ptr).boxed_scroll_drag.is_some() => {
+                // SAFETY: The pointer belongs to the live EDIT subclass state
+                // for the duration of this synchronous message handler.
+                drag_boxed_scrollbar(hwnd, &mut *state_ptr, lparam);
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL if !(*state_ptr).auto_size => {
+                // No native scrollbar is present, so the boxed editor owns
+                // wheel scrolling and routes it through the same line-scroll
+                // primitive used by keyboard navigation and thumb dragging.
+                let delta = (wparam.0 >> 16) as u16 as i16 as i32;
+                let steps = delta / 120;
+                if steps != 0 {
+                    // SAFETY: EM_LINESCROLL takes a signed vertical delta in
+                    // lParam; the target is the live multiline EDIT.
+                    let _ = SendMessageW(
+                        hwnd,
+                        EM_LINESCROLL,
+                        Some(WPARAM(0)),
+                        Some(LPARAM((-steps * 3) as isize)),
+                    );
+                }
+                invalidate_boxed_scrollbar(hwnd);
+                return LRESULT(0);
+            }
+            WM_PAINT => {
+                let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
+                if !(*state_ptr).auto_size {
+                    // SAFETY: The subclass state still belongs to this live
+                    // EDIT; the custom bar overlays only the right gutter.
+                    draw_boxed_scrollbar(hwnd, &*state_ptr);
+                }
+                return result;
+            }
+            WM_SIZE => {
+                let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
+                if !(*state_ptr).auto_size {
+                    // SAFETY: The live state supplies the font and fixed
+                    // control metrics used to keep the gutter clear.
+                    update_boxed_format_rect(hwnd, &*state_ptr);
+                    invalidate_boxed_scrollbar(hwnd);
                 }
                 return result;
             }
@@ -923,8 +1414,12 @@ unsafe extern "system" fn subclass_proc(
                 }
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
                 let state = &*state_ptr;
-                if state.auto_size && !state.composing {
-                    update_layout(hwnd, state.font, state.font_px, false);
+                if state.auto_size {
+                    if !state.composing {
+                        update_layout(hwnd, state.font, state.font_px, false);
+                    }
+                } else {
+                    invalidate_boxed_scrollbar(hwnd);
                 }
                 return result;
             }
@@ -982,6 +1477,47 @@ mod tests {
             .map(|unit| char::from_u32(*unit as u32).unwrap_or('?'))
             .collect();
         assert_eq!(decoded, "one\r\ntwo");
+    }
+
+    #[test]
+    fn boxed_scrollbar_is_hidden_until_wrapped_content_overflows() {
+        let line_height = 22;
+        let client_height = 220;
+        // Ten visible lines: exactly fitting content needs no scrollbar.
+        assert!(boxed_scrollbar_geometry(320, client_height, line_height, 10, 0, 15).is_none());
+        let overflowing = boxed_scrollbar_geometry(320, client_height, line_height, 30, 0, 15)
+            .expect("overflowing wrapped text needs a scrollbar");
+        assert!(overflowing.track_left >= 0);
+        assert!(overflowing.track_right <= 320);
+        assert!(overflowing.track_bottom > overflowing.track_top);
+        assert_eq!(overflowing.thumb_top, overflowing.track_top);
+        assert!(overflowing.thumb_height < overflowing.track_bottom - overflowing.track_top);
+
+        let at_bottom = boxed_scrollbar_geometry(320, client_height, line_height, 30, 999, 15)
+            .expect("overflowing wrapped text needs a scrollbar");
+        assert_eq!(
+            at_bottom.thumb_top + at_bottom.thumb_height,
+            at_bottom.track_bottom
+        );
+
+        let half_height = 110;
+        assert!(boxed_scrollbar_geometry(320, half_height, line_height, 10, 0, 15).is_some());
+        assert!(boxed_scrollbar_geometry(320, half_height, line_height, 5, 0, 15).is_none());
+    }
+
+    #[test]
+    fn boxed_scrollbar_pointer_mapping_spans_the_scroll_range() {
+        let geometry =
+            boxed_scrollbar_geometry(320, 220, 22, 30, 0, 15).expect("overflowing geometry");
+        let grab = geometry.thumb_height / 2;
+        assert_eq!(
+            boxed_scrollbar_first_line(&geometry, geometry.track_top + grab, grab),
+            0
+        );
+        assert_eq!(
+            boxed_scrollbar_first_line(&geometry, geometry.track_bottom - grab, grab),
+            geometry.max_first_line
+        );
     }
 
     #[test]

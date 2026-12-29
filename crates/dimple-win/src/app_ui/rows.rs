@@ -4,6 +4,7 @@
 //! Every page renders its content as phone-style grouped cards; the row
 //! helpers here are shared by the home, hotkey and settings pages.
 
+use super::history::draw_scaled_bitmap_ss;
 use super::*;
 
 /// Rounded section card that groups one or more rows.
@@ -500,6 +501,148 @@ pub(super) fn draw_list_row(
         ss(text_top + block),
         &fonts.row_sub,
         subtitle_color,
+        single_left_vcenter_ellipsis(),
+    )
+}
+
+/// Home-page recent-copy row: the same card/row language as `draw_list_row`,
+/// but image entries replace the colored glyph tile with their actual decoded
+/// thumbnail. Text entries keep the amber type tile and show their real
+/// summary plus a type/count metadata line.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_recent_copy_row(
+    dc: HDC,
+    card: RectI,
+    text_right: i32,
+    unit: f32,
+    fonts: &Fonts,
+    kind: RecentCopyKind,
+    thumbnail: Option<&Bitmap>,
+    title: &str,
+    subtitle: &str,
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+) -> Result<(), WinError> {
+    if card.is_empty() || card.width() <= 0 || card.height() <= 0 {
+        return Ok(());
+    }
+    let dip = px_per_dip(unit);
+    draw_row_state(dc, card, unit, hovered, pressed, focused)?;
+    let pad = (CARD_PADDING_DIP as f32 * dip).round() as i32;
+    let tile = (ROW_TILE_DIP as f32 * dip).round() as i32;
+    let tile_top = card.top + (card.height() - tile).max(0) / 2;
+    let tile_rect = RectI::new(
+        card.left + pad,
+        tile_top,
+        card.left + pad + tile,
+        tile_top + tile,
+    );
+    if let Some(bitmap) = thumbnail.filter(|bitmap| !bitmap.is_empty()) {
+        let radius = TILE_RADIUS_DIP * unit;
+        fill_round_rect_ss(
+            dc,
+            ss(tile_rect.left),
+            ss(tile_rect.top),
+            ss(tile_rect.right),
+            ss(tile_rect.bottom),
+            radius,
+            col!(preview_bg),
+        )?;
+        stroke_round_rect_ss(
+            dc,
+            ss(tile_rect.left),
+            ss(tile_rect.top),
+            ss(tile_rect.right),
+            ss(tile_rect.bottom),
+            radius,
+            col!(divider),
+            (1.0 * unit).round().max(1.0) as i32,
+        )?;
+        let inset = (3.0 * dip).round() as i32;
+        let stage_left = tile_rect.left + inset;
+        let stage_top = tile_rect.top + inset;
+        let stage_right = tile_rect.right - inset;
+        let stage_bottom = tile_rect.bottom - inset;
+        let stage_width = i64::from((stage_right - stage_left).max(0));
+        let stage_height = i64::from((stage_bottom - stage_top).max(0));
+        if stage_width > 0 && stage_height > 0 {
+            let source_width = i64::from(bitmap.width().max(1));
+            let source_height = i64::from(bitmap.height().max(1));
+            let (dest_width, dest_height) =
+                if stage_width * source_height <= stage_height * source_width {
+                    let height = (source_height * stage_width / source_width)
+                        .max(1)
+                        .min(stage_height) as i32;
+                    (stage_width as i32, height)
+                } else {
+                    let width = (source_width * stage_height / source_height)
+                        .max(1)
+                        .min(stage_width) as i32;
+                    (width, stage_height as i32)
+                };
+            let dest_left = stage_left + ((stage_right - stage_left) - dest_width) / 2;
+            let dest_top = stage_top + ((stage_bottom - stage_top) - dest_height) / 2;
+            draw_scaled_bitmap_ss(
+                dc,
+                bitmap,
+                RectI::new(
+                    ss(dest_left),
+                    ss(dest_top),
+                    ss(dest_left + dest_width),
+                    ss(dest_top + dest_height),
+                ),
+            )?;
+        }
+    } else {
+        let (glyph, tint) = match kind {
+            RecentCopyKind::Image => (RowGlyph::Capture, TINT_BLUE),
+            RecentCopyKind::Text => (RowGlyph::Clipboard, TINT_AMBER),
+        };
+        draw_icon_tile(dc, tile_rect, unit, tint, glyph)?;
+    }
+
+    let gap = (CARD_LABEL_GAP_DIP as f32 * dip).round() as i32;
+    let text_left = tile_rect.right + gap;
+    let text_right = text_right.max(text_left);
+    let title_height = (21.0 * dip).round() as i32;
+    let subtitle_height = (16.0 * dip).round() as i32;
+    if subtitle.is_empty() {
+        draw_text_ss(
+            dc,
+            title,
+            ss(text_left),
+            ss(card.top),
+            ss(text_right),
+            ss(card.bottom),
+            &fonts.row_title,
+            col!(text_primary),
+            single_left_vcenter_ellipsis(),
+        )?;
+        return Ok(());
+    }
+    let block = title_height + subtitle_height;
+    let text_top = card.top + (card.height() - block).max(0) / 2;
+    draw_text_ss(
+        dc,
+        title,
+        ss(text_left),
+        ss(text_top),
+        ss(text_right),
+        ss(text_top + title_height),
+        &fonts.row_title,
+        col!(text_primary),
+        single_left_vcenter_ellipsis(),
+    )?;
+    draw_text_ss(
+        dc,
+        subtitle,
+        ss(text_left),
+        ss(text_top + title_height),
+        ss(text_right),
+        ss(text_top + block),
+        &fonts.row_sub,
+        col!(text_secondary),
         single_left_vcenter_ellipsis(),
     )
 }

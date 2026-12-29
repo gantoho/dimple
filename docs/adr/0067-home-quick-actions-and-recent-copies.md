@@ -1,6 +1,6 @@
 # ADR-0067：首页快捷操作与最近复制
 
-- **状态**：已接受（首页最近复制视图本身仍不新增持久化；复制历史的跨重启持久化由 [ADR-0069](0069-history-persistence-active-monitor-and-edit-writeback.md) 增补、容量/时间保留与固定条目由 [ADR-0070](0070-history-retention-and-lazy-payloads.md) 增补）
+- **状态**：已接受（首页最近复制视图本身仍不新增持久化；复制历史的跨重启持久化由 [ADR-0069](0069-history-persistence-active-monitor-and-edit-writeback.md) 增补、容量/时间保留与固定条目由 [ADR-0070](0070-history-retention-and-lazy-payloads.md) 增补；最近复制显示真实文字摘要与图片缩略图的决定由 [ADR-0077](0077-home-recent-copy-content-previews.md) 修订，原“只显示类型元数据/不在首页解码缩略图”的细节不再适用）
 - **日期**：2026-12-28
 - **决策者**：用户反馈驱动（首页内容过空，确认采用“快捷操作 + 最近复制”方案），编码代理同步规范与实现
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[实现计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[ADR-0031](0031-bounded-copy-history.md)、[ADR-0048](0048-native-reminders-immediate-settings-and-continuous-loupe.md)、[ADR-0065](0065-window-height-and-single-status-source.md)

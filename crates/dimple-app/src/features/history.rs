@@ -16,7 +16,8 @@ use dimple_win::app_ui::{
     HOME_RECENT_COUNT, HistoryAction, HistoryPanelRow, HistoryPanelSurface, HistoryPreviewContent,
     RecentCopyKind, RecentCopyView, clamp_history_preview_pan, clamp_history_preview_zoom,
     compact_clipboard_bounds_for, compact_clipboard_bounds_near, compact_clipboard_layout,
-    history_edit_background, history_edit_layout, history_edit_text_color, history_panel_layout,
+    history_edit_background, history_edit_layout, history_edit_scrollbar_thumb,
+    history_edit_scrollbar_track, history_edit_text_color, history_panel_layout,
     history_preview_fit_rect, history_preview_viewport, history_scrollbar_geometry,
     render_compact_clipboard, render_history_panel,
 };
@@ -59,6 +60,10 @@ pub(in crate::app) const HISTORY_OVERLAY_BLUR_SIGMA_DIP: f32 = 16.0;
 pub(in crate::app) const HISTORY_OVERLAY_BLUR_MAX_DIMENSION: u32 = 512;
 
 pub(in crate::app) const HISTORY_THUMBNAIL_MAX_DIMENSION: u32 = 1024;
+
+/// Decoded thumbnails for the compact home-page recent rows stay small and
+/// bounded independently of the history panel's larger row previews.
+pub(in crate::app) const HOME_RECENT_THUMBNAIL_MAX_DIMENSION: u32 = 256;
 
 /// Preview images decode at source resolution up to this side (ADR-0049).
 pub(in crate::app) const HISTORY_PREVIEW_MAX_DECODE_DIMENSION: u32 = 4096;
@@ -448,6 +453,20 @@ pub(in crate::app) struct PendingHistoryThumbnail {
     pub(in crate::app) receiver: Receiver<Result<Bitmap, String>>,
     pub(in crate::app) job: JobHandle,
     pub(in crate::app) key: ImageFingerprint,
+}
+
+/// Small decoded previews for the home page's three recent-copy rows. Kept
+/// separate from the history panel cache so closing the panel does not discard
+/// the home previews, and bounded by `HOME_RECENT_COUNT` keys.
+pub(in crate::app) enum HomeRecentThumbnailStatus {
+    Loading,
+    Ready(Arc<Bitmap>),
+    Failed,
+}
+
+pub(in crate::app) struct HomeRecentThumbnailEntry {
+    pub(in crate::app) key: ImageFingerprint,
+    pub(in crate::app) status: HomeRecentThumbnailStatus,
 }
 
 type ClipboardImageRecord = (Arc<Vec<u8>>, ImageFingerprint);
@@ -970,9 +989,10 @@ impl App {
         }
     }
 
-    /// Type-only summaries of the newest in-memory copy-history entries shown
-    /// on the home page (ADR-0067). Text content is never copied into the
-    /// view; only the character count and image dimensions are exposed.
+    /// Content-bearing views of the newest in-memory copy-history entries for
+    /// the home page (ADR-0067, ADR-0077): text entries show their stored
+    /// one-line summary; image entries carry a lazily decoded thumbnail when
+    /// ready and remain metadata-only while it loads or fails.
     pub(in crate::app) fn home_recent_views(&self, limit: usize) -> Vec<RecentCopyView> {
         self.history
             .store
@@ -980,14 +1000,49 @@ impl App {
             .iter()
             .take(limit.min(HOME_RECENT_COUNT))
             .map(|entry| match entry {
-                CopyHistoryEntry::Image { fingerprint, .. } => RecentCopyView {
-                    kind: RecentCopyKind::Image,
-                    title: format!("图片 · {} × {}", fingerprint.width, fingerprint.height),
-                },
-                CopyHistoryEntry::Text { text, .. } => RecentCopyView {
-                    kind: RecentCopyKind::Text,
-                    title: format!("文字 · {} 字", text.chars()),
-                },
+                CopyHistoryEntry::Image {
+                    png,
+                    fingerprint,
+                    meta,
+                } => {
+                    let thumbnail = self.history.home_thumbnails.iter().find_map(|entry| {
+                        if entry.key != *fingerprint {
+                            return None;
+                        }
+                        match &entry.status {
+                            HomeRecentThumbnailStatus::Ready(bitmap) => Some(Arc::clone(bitmap)),
+                            HomeRecentThumbnailStatus::Loading
+                            | HomeRecentThumbnailStatus::Failed => None,
+                        }
+                    });
+                    RecentCopyView {
+                        kind: RecentCopyKind::Image,
+                        title: format!("图片 · {} × {}", fingerprint.width, fingerprint.height),
+                        subtitle: format!(
+                            "{}PNG · {}",
+                            if meta.pinned { "已固定 · " } else { "" },
+                            format_history_bytes(png.len())
+                        ),
+                        thumbnail,
+                    }
+                }
+                CopyHistoryEntry::Text { text, meta } => {
+                    let summary = text.summary();
+                    RecentCopyView {
+                        kind: RecentCopyKind::Text,
+                        title: if summary.is_empty() {
+                            "（空白文字）".to_owned()
+                        } else {
+                            summary.to_owned()
+                        },
+                        subtitle: format!(
+                            "{}文字 · {}",
+                            if meta.pinned { "已固定 · " } else { "" },
+                            text.meta()
+                        ),
+                        thumbnail: None,
+                    }
+                }
             })
             .collect()
     }
@@ -1382,6 +1437,7 @@ impl App {
         self.clamp_history_scroll();
         self.start_history_preview();
         self.sync_history_thumbnails();
+        self.history.activated = false;
         handle.show_restored();
         if !handle.activate()
             && let Some(host) = self.shell.tray_menu_host.as_ref().map(Window::handle)
@@ -1516,12 +1572,17 @@ impl App {
             Theme::Dark
         };
         let font_px = scale_dip(15, dpi).max(10);
+        let colors = text_input::BoxedInputColors {
+            text_argb: history_edit_text_color(theme),
+            background_argb: history_edit_background(theme),
+            scrollbar_track_argb: history_edit_scrollbar_track(theme),
+            scrollbar_thumb_argb: history_edit_scrollbar_thumb(theme),
+        };
         let input = match text_input::TextInput::create_box(
             handle,
             input_bounds,
             font_px,
-            history_edit_text_color(theme),
-            history_edit_background(theme),
+            colors,
             main_handle,
             self.message_token,
         ) {
@@ -1706,6 +1767,7 @@ impl App {
         }
         self.cancel_history_anchor_query();
         self.history.visible = false;
+        self.history.activated = false;
         self.history.bounds = None;
         self.history.compact = false;
         self.history.close_after_copy = false;
@@ -2268,6 +2330,99 @@ impl App {
         self.history.thumbnails.clear();
     }
 
+    /// Keeps the small thumbnail cache aligned with the newest three history
+    /// entries shown on the home page. Called from main-window paint so it also
+    /// covers restored history, tab switches and records while the panel was
+    /// hidden; each new image decodes once on the CPU worker pool.
+    pub(in crate::app) fn sync_home_recent_thumbnails(&mut self) {
+        let targets: Vec<(ImageFingerprint, HistoryPng)> = self
+            .history
+            .store
+            .entries
+            .iter()
+            .take(HOME_RECENT_COUNT)
+            .filter_map(|entry| match entry {
+                CopyHistoryEntry::Image {
+                    png, fingerprint, ..
+                } => Some((*fingerprint, png.clone())),
+                CopyHistoryEntry::Text { .. } => None,
+            })
+            .collect();
+        self.history
+            .home_thumbnails
+            .retain(|entry| targets.iter().any(|(key, _)| *key == entry.key));
+        let mut kept_pending = Vec::with_capacity(self.history.pending_home_thumbnails.len());
+        for pending in self.history.pending_home_thumbnails.drain(..) {
+            if targets.iter().any(|(key, _)| *key == pending.key) {
+                kept_pending.push(pending);
+            } else {
+                pending.job.cancel();
+            }
+        }
+        self.history.pending_home_thumbnails = kept_pending;
+        let Some(main_handle) = self.shell.main_handle else {
+            return;
+        };
+        let message_token = self.message_token;
+        for (key, png) in targets {
+            if self
+                .history
+                .home_thumbnails
+                .iter()
+                .any(|entry| entry.key == key)
+                || self
+                    .history
+                    .pending_home_thumbnails
+                    .iter()
+                    .any(|pending| pending.key == key)
+            {
+                continue;
+            }
+            let (sender, receiver) = mpsc::channel();
+            let job = match jobs::spawn_cpu(move |cancel| {
+                let result = (|| -> Result<Bitmap, String> {
+                    let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
+                    if cancel.is_cancelled() {
+                        return Err("缩略图解码已取消".to_owned());
+                    }
+                    let png = png.load()?;
+                    decode_png_scaled(&png, HOME_RECENT_THUMBNAIL_MAX_DIMENSION)
+                        .map_err(|error| error.to_string())
+                })();
+                if sender.send(result).is_ok()
+                    && let Err(error) =
+                        main_handle.post_app_message(MSG_HISTORY_THUMBNAIL_READY, message_token, 0)
+                {
+                    log::warn!("failed to wake UI after decoding home recent thumbnail: {error}");
+                }
+            }) {
+                Ok(job) => job,
+                Err(error) => {
+                    log::warn!("failed to start home recent history thumbnail worker: {error}");
+                    self.history.home_thumbnails.push(HomeRecentThumbnailEntry {
+                        key,
+                        status: HomeRecentThumbnailStatus::Failed,
+                    });
+                    continue;
+                }
+            };
+            self.history.home_thumbnails.push(HomeRecentThumbnailEntry {
+                key,
+                status: HomeRecentThumbnailStatus::Loading,
+            });
+            self.history
+                .pending_home_thumbnails
+                .push(PendingHistoryThumbnail { receiver, job, key });
+        }
+    }
+
+    pub(in crate::app) fn cancel_home_recent_thumbnails(&mut self) {
+        for pending in self.history.pending_home_thumbnails.drain(..) {
+            pending.job.cancel();
+        }
+        self.history.home_thumbnails.clear();
+    }
+
     /// Returns actual history-entry indices of image rows intersecting the
     /// visible range. Thumbnail filtering must use entry order, not the
     /// compacted image-only vector order, or mixed text/image lists request
@@ -2387,9 +2542,6 @@ impl App {
     }
 
     pub(in crate::app) fn on_history_thumbnail_ready(&mut self) {
-        if !self.history.visible {
-            return;
-        }
         let mut completed: Vec<(ImageFingerprint, Result<Bitmap, String>)> = Vec::new();
         let mut still_pending = Vec::with_capacity(self.history.pending_thumbnails.len());
         for pending in self.history.pending_thumbnails.drain(..) {
@@ -2402,17 +2554,76 @@ impl App {
             }
         }
         self.history.pending_thumbnails = still_pending;
-        if completed.is_empty() {
-            return;
+        if !completed.is_empty() {
+            let mut changed = false;
+            for (key, result) in completed {
+                if !history_thumbnail_result_applies(
+                    self.history.visible,
+                    &self.history.store,
+                    &key,
+                ) {
+                    continue;
+                }
+                let Some(entry) = self
+                    .history
+                    .thumbnails
+                    .iter_mut()
+                    .find(|entry| entry.key == key)
+                else {
+                    continue;
+                };
+                match result {
+                    Ok(bitmap) => {
+                        entry.status = HistoryThumbnailStatus::Ready(bitmap);
+                        changed = true;
+                    }
+                    Err(error) => {
+                        log::warn!("failed to decode copy history thumbnail: {error}");
+                        entry.status = HistoryThumbnailStatus::Failed;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.invalidate_history_panel();
+            }
         }
-        let mut changed = false;
-        for (key, result) in completed {
-            if !history_thumbnail_result_applies(self.history.visible, &self.history.store, &key) {
+
+        // Home thumbnails use the same wake message but an independent cache,
+        // so they must still complete while the history panel is hidden.
+        let mut home_completed: Vec<(ImageFingerprint, Result<Bitmap, String>)> = Vec::new();
+        let mut still_home_pending = Vec::with_capacity(self.history.pending_home_thumbnails.len());
+        for pending in self.history.pending_home_thumbnails.drain(..) {
+            match pending.receiver.try_recv() {
+                Err(TryRecvError::Empty) => still_home_pending.push(pending),
+                Err(TryRecvError::Disconnected) => {
+                    home_completed
+                        .push((pending.key, Err("缩略图解码工作线程提前结束".to_owned())));
+                }
+                Ok(result) => home_completed.push((pending.key, result)),
+            }
+        }
+        self.history.pending_home_thumbnails = still_home_pending;
+        let mut home_changed = false;
+        for (key, result) in home_completed {
+            let still_recent = self
+                .history
+                .store
+                .entries
+                .iter()
+                .take(HOME_RECENT_COUNT)
+                .any(|entry| {
+                    matches!(
+                        entry,
+                        CopyHistoryEntry::Image { fingerprint, .. } if *fingerprint == key
+                    )
+                });
+            if !still_recent {
                 continue;
             }
             let Some(entry) = self
                 .history
-                .thumbnails
+                .home_thumbnails
                 .iter_mut()
                 .find(|entry| entry.key == key)
             else {
@@ -2420,18 +2631,18 @@ impl App {
             };
             match result {
                 Ok(bitmap) => {
-                    entry.status = HistoryThumbnailStatus::Ready(bitmap);
-                    changed = true;
+                    entry.status = HomeRecentThumbnailStatus::Ready(Arc::new(bitmap));
+                    home_changed = true;
                 }
                 Err(error) => {
-                    log::warn!("failed to decode copy history thumbnail: {error}");
-                    entry.status = HistoryThumbnailStatus::Failed;
-                    changed = true;
+                    log::warn!("failed to decode home recent history thumbnail: {error}");
+                    entry.status = HomeRecentThumbnailStatus::Failed;
+                    home_changed = true;
                 }
             }
         }
-        if changed {
-            self.invalidate_history_panel();
+        if home_changed {
+            self.invalidate_main();
         }
     }
 
@@ -3355,25 +3566,10 @@ impl App {
                 self.refresh_history_thumbnails_for_geometry();
                 self.invalidate_history_panel();
             }
-            WindowEventKind::Activated { active: false } => {
-                let mut changed = false;
-                if self.history.hovered.take().is_some() {
-                    changed = true;
-                }
-                if self.history.pressed.take().is_some() {
-                    changed = true;
-                }
-                self.history.backdrop_pressed = false;
-                self.history.preview_drag = None;
-                self.history.scroll_drag = None;
-                if self.history.clear_confirm {
-                    self.history.clear_confirm = false;
-                    changed = true;
-                }
-                if changed {
-                    self.invalidate_history_panel();
-                }
+            WindowEventKind::Activated { active: true } => {
+                self.history.activated = true;
             }
+            WindowEventKind::Activated { active: false } => self.on_history_deactivated(),
             WindowEventKind::MouseMove { x, y, .. } => {
                 if let Some(drag) = self.history.scroll_drag {
                     let next = drag.offset_for_pointer(y);
@@ -3483,6 +3679,37 @@ impl App {
                 modifiers,
             } => self.on_history_key(virtual_key, modifiers),
             _ => {}
+        }
+    }
+
+    pub(in crate::app) fn on_history_deactivated(&mut self) {
+        // A compact clipboard is a transient popup: clicking blank space (or
+        // switching to another window) deactivates it and dismisses it without
+        // pasting. Native menus/save dialogs run inside ModalScope and their
+        // activation events are filtered, so they do not trip this path; the
+        // true -> false edge also ignores the initial inactive WM_ACTIVATE
+        // sent while a freshly shown window is being handed foreground.
+        if self.history.compact && self.history.activated {
+            self.hide_history_panel();
+            return;
+        }
+        self.history.activated = false;
+        let mut changed = false;
+        if self.history.hovered.take().is_some() {
+            changed = true;
+        }
+        if self.history.pressed.take().is_some() {
+            changed = true;
+        }
+        self.history.backdrop_pressed = false;
+        self.history.preview_drag = None;
+        self.history.scroll_drag = None;
+        if self.history.clear_confirm {
+            self.history.clear_confirm = false;
+            changed = true;
+        }
+        if changed {
+            self.invalidate_history_panel();
         }
     }
 

@@ -1,6 +1,6 @@
 # ADR-0064：复制历史/剪贴板面板文字再次编辑
 
-- **状态**：已接受（成功保存后写回系统剪贴板的决定由 [ADR-0069](0069-history-persistence-active-monitor-and-edit-writeback.md) 增补；富文本保格式再次编辑、图片条目编辑与紧凑面板编辑后自动粘贴由 [ADR-0071](0071-history-rich-image-edit-and-auto-paste.md) 修订）
+- **状态**：已接受（成功保存后写回系统剪贴板的决定由 [ADR-0069](0069-history-persistence-active-monitor-and-edit-writeback.md) 增补；富文本保格式再次编辑、图片条目编辑与紧凑面板编辑后自动粘贴由 [ADR-0071](0071-history-rich-image-edit-and-auto-paste.md) 修订；固定框 EDIT 使用原生自带滚动条的细节由 [ADR-0076](0076-history-editor-themed-scrollbar.md) 修订为按需自绘主题滚动条）
 - **日期**：2026-12-25
 - **决策者**：用户反馈驱动（历史面板/剪贴板面板应支持再次编辑与简单编辑操作），编码代理实施
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[Windows 兼容性规范](../WINDOWS_COMPATIBILITY.md)、[ADR-0033](0033-history-side-panel.md)、[ADR-0035](0035-fullscreen-history-overlay.md)、[ADR-0049](0049-history-thumbnail-list-preview-zoom-and-copy-menu.md)、[ADR-0056](0056-clipboard-history-and-rich-text.md)、[ADR-0057](0057-compact-clipboard-mode-and-history-performance.md)、[ADR-0061](0061-compact-clipboard-anchor-near-input.md)

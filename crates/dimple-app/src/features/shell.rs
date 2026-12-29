@@ -1171,7 +1171,7 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn paint_main_window(&self) {
+    pub(in crate::app) fn paint_main_window(&mut self) {
         let Some(handle) = self.shell.main_handle else {
             return;
         };
@@ -1186,6 +1186,7 @@ impl App {
         let header = self.header_surface();
         let frame = match self.shell.active_tab {
             MainTab::Home => {
+                self.sync_home_recent_thumbnails();
                 let pin_hotkey = self
                     .hotkeys
                     .pin

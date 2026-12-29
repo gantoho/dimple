@@ -3021,7 +3021,7 @@ fn history_storage_and_retention_options_default_and_step() {
 }
 
 #[test]
-fn home_recent_views_expose_only_type_metadata_for_newest_three_entries() {
+fn home_recent_views_show_text_summary_and_thumbnail_for_newest_three_entries() {
     let (mut app, dir) = app_for_update_test("home-recent-views");
     app.history.store.record(history_image(1, 10));
     app.history.store.record(history_text("secret words"));
@@ -3031,14 +3031,34 @@ fn home_recent_views_expose_only_type_metadata_for_newest_three_entries() {
     let views = app.home_recent_views(HOME_RECENT_COUNT);
     assert_eq!(views.len(), 3);
     assert_eq!(views[0].kind, RecentCopyKind::Text);
-    assert_eq!(views[0].title, "文字 · 4 字");
-    assert!(!views[0].title.contains("last"));
+    assert_eq!(views[0].title, "last");
+    assert_eq!(views[0].subtitle, "文字 · 4 字 · 1 行");
+    assert!(views[0].thumbnail.is_none());
     assert_eq!(views[1].kind, RecentCopyKind::Image);
     assert_eq!(views[1].title, "图片 · 2 × 2");
+    assert_eq!(views[1].subtitle, "PNG · 10 B");
+    assert!(views[1].thumbnail.is_none());
     assert_eq!(views[2].kind, RecentCopyKind::Text);
-    assert_eq!(views[2].title, "文字 · 12 字");
-    assert!(!views[2].title.contains("secret words"));
+    assert_eq!(views[2].title, "secret words");
+    assert_eq!(views[2].subtitle, "文字 · 12 字 · 1 行");
     assert!(app.home_recent_views(0).is_empty());
+
+    let image_key = match app.history.store.get(1) {
+        Some(CopyHistoryEntry::Image { fingerprint, .. }) => *fingerprint,
+        _ => panic!("second entry is the image"),
+    };
+    let thumbnail = Bitmap::from_bgra8(2, 2, [0, 255, 0, 255].repeat(4)).expect("thumbnail");
+    app.history.home_thumbnails.push(HomeRecentThumbnailEntry {
+        key: image_key,
+        status: HomeRecentThumbnailStatus::Ready(Arc::new(thumbnail.clone())),
+    });
+    let with_thumbnail = app.home_recent_views(HOME_RECENT_COUNT);
+    assert_eq!(
+        with_thumbnail[1].thumbnail.as_deref(),
+        Some(&thumbnail),
+        "ready home thumbnail is exposed by the image view"
+    );
+    assert!(with_thumbnail[0].thumbnail.is_none());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -4148,6 +4168,36 @@ fn history_save_as_menu_is_available_only_for_images() {
     app.history.visible = false;
     app.queue_history_save_dialog(image_key);
     assert!(app.take_effects().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compact_clipboard_hides_on_deactivation_but_full_overlay_stays() {
+    let (mut app, dir) = app_for_update_test("compact-deactivation-hide");
+    app.history.visible = true;
+    app.history.compact = true;
+
+    // The initial inactive activation while showing a window is not a dismiss.
+    app.on_history_deactivated();
+    assert!(app.history.visible);
+    assert!(app.history.compact);
+
+    app.history.activated = true;
+    app.history.clear_confirm = true;
+    app.on_history_deactivated();
+    assert!(!app.history.visible);
+    assert!(!app.history.activated);
+    assert!(!app.history.clear_confirm);
+
+    app.history.visible = true;
+    app.history.compact = false;
+    app.history.activated = true;
+    app.history.clear_confirm = true;
+    app.on_history_deactivated();
+    assert!(app.history.visible);
+    assert!(!app.history.activated);
+    assert!(!app.history.clear_confirm);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -11,6 +11,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::Arc;
 
 use dimple_core::{Bitmap, PointI, RectI};
 use windows::Win32::Foundation::{COLORREF, POINT, RECT};
@@ -330,8 +331,9 @@ impl MainAction {
     ];
 }
 
-/// Type-only representation of one copy-history entry on the home page
-/// (ADR-0067). It never contains text content or a decoded image.
+/// One copy-history entry rendered on the home page (ADR-0067, ADR-0077).
+/// Text entries carry their stored one-line summary; image entries carry a
+/// lazily decoded thumbnail when available and metadata while it loads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecentCopyKind {
     Image,
@@ -342,6 +344,9 @@ pub enum RecentCopyKind {
 pub struct RecentCopyView {
     pub kind: RecentCopyKind,
     pub title: String,
+    /// Secondary metadata line (type/count or PNG size).
+    pub subtitle: String,
+    pub thumbnail: Option<Arc<Bitmap>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2384,22 +2389,16 @@ pub fn render_main_window(surface: &MainWindowSurface<'_>) -> Result<Bitmap, Win
             let hovered = surface.hovered == Some(action);
             let pressed = surface.pressed == Some(action) && hovered;
             let focused = surface.focused == Some(action);
-            let (glyph, tint) = match view.kind {
-                RecentCopyKind::Image => (RowGlyph::Capture, TINT_BLUE),
-                RecentCopyKind::Text => (RowGlyph::Clipboard, TINT_AMBER),
-            };
-            draw_list_row(
+            draw_recent_copy_row(
                 dc,
                 row,
                 row.right - control_inset,
                 unit,
                 &fonts,
-                glyph,
-                tint,
+                view.kind,
+                view.thumbnail.as_deref(),
                 &view.title,
-                &fonts.row_title,
-                "",
-                col!(text_secondary),
+                &view.subtitle,
                 hovered,
                 pressed,
                 focused,
@@ -3157,7 +3156,7 @@ pub use header::{
 use rows::action_row_button_rect;
 use rows::{
     RowGlyph, draw_action_row, draw_group_card, draw_hotkey_keycap, draw_list_row, draw_option_row,
-    draw_shortcut_pill, draw_stepper_row,
+    draw_recent_copy_row, draw_shortcut_pill, draw_stepper_row,
 };
 
 pub use history::{
@@ -3168,7 +3167,8 @@ pub use history::{
     HistoryPanelRow, HistoryPanelSurface, HistoryPreviewContent, HistoryScrollbarGeometry,
     clamp_history_preview_pan, clamp_history_preview_zoom, compact_clipboard_bounds_for,
     compact_clipboard_bounds_near, compact_clipboard_height_dip, compact_clipboard_layout,
-    history_edit_background, history_edit_layout, history_edit_text_color, history_panel_layout,
+    history_edit_background, history_edit_layout, history_edit_scrollbar_thumb,
+    history_edit_scrollbar_track, history_edit_text_color, history_panel_layout,
     history_preview_fit_rect, history_preview_viewport, history_preview_zoom_percent,
     history_scrollbar_geometry, render_compact_clipboard, render_history_panel,
 };
