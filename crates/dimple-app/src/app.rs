@@ -494,6 +494,12 @@ struct ShellUiState {
     tray_menu_host: Option<Window>,
     main_handle: Option<WindowHandle>,
     main_visible: bool,
+    /// True after the tray popup's own activation arrived; the initial
+    /// inactive notification while showing must not dismiss it.
+    main_activated: bool,
+    /// When the tray popup was dismissed by losing activation, used to keep
+    /// the tray click that caused the dismissal from immediately reopening it.
+    main_dismissed_at: Option<Instant>,
     active_tab: MainTab,
     main_hovered: Option<MainControl>,
     main_pressed: Option<MainControl>,
@@ -515,6 +521,8 @@ impl Default for ShellUiState {
             tray_menu_host: None,
             main_handle: None,
             main_visible: false,
+            main_activated: false,
+            main_dismissed_at: None,
             active_tab: MainTab::Home,
             main_hovered: None,
             main_pressed: None,

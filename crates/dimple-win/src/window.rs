@@ -77,8 +77,9 @@ pub enum WindowKind {
     TrayMenuHost,
     /// Ordinary caption window, intended for settings and development spikes.
     Standard,
-    /// Fixed-size ordinary window with a system caption and a self-drawn client
-    /// area (main control and settings windows, ADR-0008).
+    /// Fixed-size frameless tray popup with a self-drawn client area (main
+    /// control and settings interface, ADR-0008, ADR-0026, ADR-0081); topmost
+    /// tool window with no taskbar or Alt-Tab entry.
     Canvas,
     /// Frameless topmost side panel with a self-drawn client area (copy
     /// history, ADR-0033); no taskbar or Alt-Tab entry.
@@ -1116,10 +1117,11 @@ fn styles_for(kind: WindowKind) -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
         WindowKind::Toolbar => (WS_POPUP, WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
         WindowKind::TrayMenuHost => (WS_POPUP, WS_EX_TOOLWINDOW),
         WindowKind::Standard => (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0)),
-        // The main window is frameless (ADR-0026): no caption, no system
-        // buttons, no title-bar drag; window actions live in the self-drawn
-        // header. The window text still names the app for taskbar/Alt-Tab.
-        WindowKind::Canvas => (WS_POPUP, WINDOW_EX_STYLE(0)),
+        // The main interface is a frameless topmost tray popup (ADR-0026,
+        // ADR-0081): no caption, system buttons or title-bar drag, and the
+        // tool-window style keeps it out of the taskbar and Alt-Tab. Window
+        // actions live in the self-drawn header.
+        WindowKind::Canvas => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST),
         WindowKind::HistoryPanel => (WS_POPUP, WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
     }
 }
@@ -1766,6 +1768,15 @@ mod tests {
         // opaque window relationship without dereferencing Rust memory.
         let actual = unsafe { GetWindow(owned_hwnd, GW_OWNER) }.expect("query owner");
         assert_eq!(actual, owner_hwnd);
+    }
+
+    #[test]
+    fn canvas_is_a_frameless_topmost_tool_window() {
+        let (style, ex_style) = styles_for(WindowKind::Canvas);
+        assert_eq!(style.0 & WS_POPUP.0, WS_POPUP.0);
+        assert_ne!(ex_style.0 & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(ex_style.0 & WS_EX_TOPMOST.0, 0);
+        assert_eq!(ex_style.0 & WS_EX_LAYERED.0, 0);
     }
 
     #[test]

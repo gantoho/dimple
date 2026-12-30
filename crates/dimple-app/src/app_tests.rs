@@ -4376,6 +4376,58 @@ fn history_save_as_menu_is_available_only_for_images() {
 }
 
 #[test]
+fn tray_click_toggles_main_popup_and_suppresses_dismiss_click_reopen() {
+    let now = std::time::Instant::now();
+    let recently = now
+        .checked_sub(std::time::Duration::from_millis(100))
+        .expect("recent instant");
+    let long_ago = now
+        .checked_sub(std::time::Duration::from_millis(500))
+        .expect("earlier instant");
+    assert_eq!(
+        tray_main_action(now, None, false, None),
+        TrayMainAction::Show
+    );
+    assert_eq!(
+        tray_main_action(now, None, true, None),
+        TrayMainAction::Hide
+    );
+    // Repeated Shell_NotifyIcon flavors for one physical click are collapsed.
+    assert_eq!(
+        tray_main_action(now, Some(recently), false, None),
+        TrayMainAction::IgnoreDebounce
+    );
+    // Clicking the tray while open dismisses the popup first; the immediately
+    // following tray callback must keep it closed instead of reopening it.
+    assert_eq!(
+        tray_main_action(now, None, false, Some(recently)),
+        TrayMainAction::SuppressDismiss
+    );
+    assert_eq!(
+        tray_main_action(now, Some(long_ago), false, Some(long_ago)),
+        TrayMainAction::Show
+    );
+}
+
+#[test]
+fn main_popup_hides_on_real_deactivation_but_not_initial_inactive() {
+    let (mut app, dir) = app_for_update_test("main-popup-deactivation");
+    app.shell.main_visible = true;
+    app.shell.main_activated = false;
+    app.on_main_deactivated();
+    assert!(app.shell.main_visible);
+    assert!(app.shell.main_dismissed_at.is_none());
+
+    app.shell.main_activated = true;
+    app.on_main_deactivated();
+    assert!(!app.shell.main_visible);
+    assert!(!app.shell.main_activated);
+    assert!(app.shell.main_dismissed_at.is_some());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn compact_clipboard_hides_on_deactivation_but_full_overlay_stays() {
     let (mut app, dir) = app_for_update_test("compact-deactivation-hide");
     app.history.visible = true;

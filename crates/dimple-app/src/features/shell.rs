@@ -98,6 +98,39 @@ pub(in crate::app) enum AppMessage {
     SearchBlur,
 }
 
+const TRAY_ACTIVATE_DEBOUNCE: Duration = Duration::from_millis(400);
+const TRAY_DISMISS_GUARD: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum TrayMainAction {
+    IgnoreDebounce,
+    Hide,
+    SuppressDismiss,
+    Show,
+}
+
+/// Decides what a left-click on the tray icon does to the main popup. A click
+/// on the tray while the popup is open first deactivates and dismisses it, so
+/// a tray callback arriving immediately after that dismissal must not reopen
+/// it (ADR-0081).
+pub(in crate::app) fn tray_main_action(
+    now: Instant,
+    last_tray_activate: Option<Instant>,
+    main_visible: bool,
+    main_dismissed_at: Option<Instant>,
+) -> TrayMainAction {
+    if last_tray_activate.is_some_and(|last| now.duration_since(last) < TRAY_ACTIVATE_DEBOUNCE) {
+        return TrayMainAction::IgnoreDebounce;
+    }
+    if main_visible {
+        return TrayMainAction::Hide;
+    }
+    if main_dismissed_at.is_some_and(|at| now.duration_since(at) < TRAY_DISMISS_GUARD) {
+        return TrayMainAction::SuppressDismiss;
+    }
+    TrayMainAction::Show
+}
+
 fn with_token(
     actual: usize,
     expected: usize,
@@ -423,13 +456,6 @@ impl App {
         self.shell.main_handle = Some(handle);
         theme::apply_title_bar_theme(handle, self.shell.theme);
 
-        if show_main {
-            handle.show();
-            handle.activate();
-            let _ = handle.focus();
-            self.shell.main_visible = true;
-        }
-
         let mut setup_errors = Vec::new();
         if let Some(error) = hotkey_config_error {
             setup_errors.push(format!(
@@ -642,11 +668,8 @@ impl App {
         }
         setup_errors.extend(startup_notices(&self.context));
 
-        if !show_main && self.shell.tray.is_none() {
-            handle.show();
-            handle.activate();
-            let _ = handle.focus();
-            self.shell.main_visible = true;
+        if show_main || self.shell.tray.is_none() {
+            self.show_main();
         }
 
         if !setup_errors.is_empty() {
@@ -736,6 +759,8 @@ impl App {
                 return;
             }
             WindowEventKind::Activated { active: true } => {
+                self.shell.main_activated = true;
+                self.shell.main_dismissed_at = None;
                 self.refresh_hotkey_conflicts();
                 return;
             }
@@ -937,6 +962,8 @@ impl App {
     }
 
     pub(in crate::app) fn on_main_deactivated(&mut self) {
+        let activated = self.shell.main_activated;
+        self.shell.main_activated = false;
         let mut changed = false;
         self.shell.settings_scroll_drag = None;
         if self.shell.main_hovered.take().is_some() {
@@ -949,6 +976,16 @@ impl App {
             self.invalidate_main();
         }
         self.cancel_recording_if_active();
+        // The initial inactive notification while a window is being shown can
+        // arrive while our own popup is still foreground; only a real loss to
+        // another window dismisses the tray popup (ADR-0081).
+        let foreground_self = self.shell.main_handle.is_some_and(|handle| {
+            dimple_win::window::foreground_window_raw() == handle.raw_handle()
+        });
+        if activated && self.shell.main_visible && !foreground_self {
+            self.hide_main();
+            self.shell.main_dismissed_at = Some(Instant::now());
+        }
     }
 
     pub(in crate::app) fn close_main_window(&mut self) {
@@ -1423,17 +1460,8 @@ impl App {
                 // One physical click can deliver several left-button flavors,
                 // so activations within a short window are collapsed.
                 Some(TrayEvent::Activate) => {
-                    let now = Instant::now();
-                    let debounced = self
-                        .shell
-                        .last_tray_activate
-                        .is_some_and(|last| now.duration_since(last) < Duration::from_millis(400));
-                    if debounced {
-                        return;
-                    }
-                    self.shell.last_tray_activate = Some(now);
                     log::info!("tray icon activated");
-                    self.show_primary_window();
+                    self.on_tray_activate();
                 }
                 Some(TrayEvent::ContextMenu) => {
                     log::info!("tray context menu requested");
@@ -1579,6 +1607,10 @@ impl App {
         }
         self.hide_history_panel();
         if let Some(handle) = self.shell.main_handle {
+            if !self.shell.main_visible {
+                self.shell.main_activated = false;
+            }
+            self.shell.main_dismissed_at = None;
             // show_restored: SW_SHOW alone cannot bring back a minimized
             // window, which made the window appear unrecoverable from the tray.
             handle.show_restored();
@@ -1593,6 +1625,7 @@ impl App {
             }
             let _ = handle.focus();
             self.shell.main_visible = true;
+            self.shell.main_activated = handle.is_foreground();
             self.shell.main_hovered = None;
             self.shell.main_pressed = None;
             self.invalidate_main();
@@ -1614,10 +1647,11 @@ impl App {
     pub(in crate::app) fn hide_main(&mut self) {
         if let Some(handle) = self.shell.main_handle {
             handle.hide();
-            self.shell.main_visible = false;
-            self.shell.main_hovered = None;
-            self.shell.main_pressed = None;
         }
+        self.shell.main_visible = false;
+        self.shell.main_activated = false;
+        self.shell.main_hovered = None;
+        self.shell.main_pressed = None;
     }
 
     /// Former inline status messages are logged only; user-visible reminders
@@ -1760,6 +1794,31 @@ impl App {
             && let Err(error) = tray.notify(title, message)
         {
             log::warn!("failed to show tray notification: {error}");
+        }
+    }
+
+    fn on_tray_activate(&mut self) {
+        let now = Instant::now();
+        match tray_main_action(
+            now,
+            self.shell.last_tray_activate,
+            self.shell.main_visible,
+            self.shell.main_dismissed_at,
+        ) {
+            TrayMainAction::IgnoreDebounce => {}
+            TrayMainAction::Hide => {
+                self.shell.last_tray_activate = Some(now);
+                self.hide_main();
+                self.shell.main_dismissed_at = Some(now);
+            }
+            TrayMainAction::SuppressDismiss => {
+                self.shell.last_tray_activate = Some(now);
+            }
+            TrayMainAction::Show => {
+                self.shell.last_tray_activate = Some(now);
+                self.shell.main_dismissed_at = None;
+                self.show_primary_window();
+            }
         }
     }
 
