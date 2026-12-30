@@ -27,6 +27,7 @@ use dimple_win::layered::LayeredWindowSurface;
 use dimple_win::os::ComApartment;
 use dimple_win::single_instance;
 use dimple_win::single_instance::SingleInstance;
+use dimple_win::text_input::TextInput;
 use dimple_win::theme;
 use dimple_win::theme::Theme;
 use dimple_win::tray::TrayIcon;
@@ -348,6 +349,17 @@ struct HistoryUiState {
     /// monitor cannot make painting/repositioning switch monitors mid-session.
     bounds: Option<RectI>,
     edit: Option<HistoryEditState>,
+    /// Native single-line search EDIT over the header field. Dropped while the
+    /// text-edit card or the panel itself is hidden; the query/matches remain
+    /// so the field can be recreated with the same filter.
+    search_input: Option<TextInput>,
+    search_query: String,
+    /// Raw history indices matching the trimmed query, or `None` when the
+    /// query is empty and the full store is visible.
+    search_matches: Option<Vec<usize>>,
+    /// Set when a history entry is recorded while the panel is hidden; the
+    /// next open selects the newest entry instead of remembering the old one.
+    select_latest_on_open: bool,
     /// True while the window is showing the compact clipboard panel (ADR-0057).
     compact: bool,
     /// Compact mode closes after a row-triggered copy completes.
@@ -397,6 +409,10 @@ impl Default for HistoryUiState {
             activated: false,
             bounds: None,
             edit: None,
+            search_input: None,
+            search_query: String::new(),
+            search_matches: None,
+            select_latest_on_open: false,
             compact: false,
             close_after_copy: false,
             scroll_drag: None,

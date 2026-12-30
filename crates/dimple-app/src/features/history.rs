@@ -19,7 +19,7 @@ use dimple_win::app_ui::{
     history_edit_background, history_edit_layout, history_edit_scrollbar_thumb,
     history_edit_scrollbar_track, history_edit_text_color, history_panel_layout,
     history_preview_fit_rect, history_preview_viewport, history_scrollbar_geometry,
-    render_compact_clipboard, render_history_panel,
+    history_search_input_rect, render_compact_clipboard, render_history_panel,
 };
 use dimple_win::capture_gdi::capture_monitor;
 use dimple_win::clipboard::{self, ClipboardContent, ClipboardImageData, PublishError};
@@ -31,7 +31,7 @@ use dimple_win::text_input;
 use dimple_win::theme::Theme;
 use dimple_win::window::{
     KeyModifiers, Window, WindowEvent, WindowEventKind, WindowHandle, foreground_input_anchor,
-    foreground_paste_target, send_paste_shortcut,
+    foreground_paste_target, foreground_window_raw, send_paste_shortcut,
 };
 use dimple_win::window_elements::focused_input_anchor;
 
@@ -39,8 +39,8 @@ use crate::app::{
     App, Effect, MSG_CLIPBOARD_HISTORY_READY, MSG_HISTORY_ANCHOR_READY, MSG_HISTORY_BACKDROP_READY,
     MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_SAVE_READY,
     MSG_HISTORY_THUMBNAIL_READY, PendingSaveOwnership, Phase, SaveFailure, SaveResult,
-    ScrollbarDrag, VK_C, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_S, VK_UP,
-    clear_pending_save_marker, discard_abandoned_save_result, io_error_summary,
+    ScrollbarDrag, VK_C, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_RETURN, VK_S,
+    VK_UP, clear_pending_save_marker, discard_abandoned_save_result, io_error_summary,
     normalize_png_destination, save_png_bytes_to_temp_with_cancel, scale_dip,
 };
 use crate::jobs;
@@ -966,6 +966,7 @@ impl App {
                 self.drop_history_edit();
             }
             if self.history.visible {
+                self.refresh_history_matches();
                 let previous = self.history.selected.clone();
                 self.reconcile_history_selection();
                 if self
@@ -976,12 +977,12 @@ impl App {
                 {
                     self.cancel_pending_history_image_edit();
                 }
-                if self.history.selected != previous {
+                if self.history.selected != previous || self.history_selected_index().is_none() {
                     self.reset_history_preview_view();
                     self.start_history_preview();
                 }
-                if let Some(index) = self.history_selected_index() {
-                    self.ensure_history_index_visible(index);
+                if let Some(visible) = self.history_selected_visible_index() {
+                    self.ensure_history_index_visible(visible);
                 }
                 self.clamp_history_scroll();
                 self.sync_history_thumbnails();
@@ -1083,6 +1084,7 @@ impl App {
         let Some(key) = self.history.store.key_at(index) else {
             return;
         };
+        self.history.select_latest_on_open = false;
         self.history.selected = Some(key);
         self.history.scroll = index;
         self.open_history_panel();
@@ -1098,6 +1100,7 @@ impl App {
             return;
         }
         self.history.pending_image_edit = None;
+        self.history.select_latest_on_open = false;
         if self.history.store.index_of(&state.key).is_some() {
             self.history.selected = Some(state.key);
         }
@@ -1322,11 +1325,10 @@ impl App {
                 }
                 Err(_) => (history_panel_bounds(), handle_dpi),
             };
+            let visible = self.history_visible_len();
             return match anchor {
-                Some(anchor) => {
-                    compact_clipboard_bounds_near(work_area, dpi, self.history.store.len(), anchor)
-                }
-                None => compact_clipboard_bounds_for(work_area, dpi, self.history.store.len()),
+                Some(anchor) => compact_clipboard_bounds_near(work_area, dpi, visible, anchor),
+                None => compact_clipboard_bounds_for(work_area, dpi, visible),
             };
         }
         if self.history.visible
@@ -1446,6 +1448,7 @@ impl App {
         if !handle.is_valid() {
             return;
         }
+        self.drop_history_search();
         let _ = handle.move_to(bounds);
         self.history.visible = true;
         self.history.bounds = (!self.history.compact).then_some(bounds);
@@ -1459,7 +1462,7 @@ impl App {
             self.history.status = self.history_usage_text();
         }
         self.reset_history_preview_view();
-        self.reconcile_history_selection();
+        self.prepare_history_selection_for_open();
         self.clamp_history_scroll();
         self.start_history_preview();
         self.sync_history_thumbnails();
@@ -1471,6 +1474,8 @@ impl App {
             let _ = host.activate();
             let _ = handle.activate();
         }
+        let _ = handle.focus();
+        self.ensure_history_search_input();
         let _ = handle.focus();
         // Single scheduled paint per open instead of a direct render plus an
         // immediate invalidate (ADR-0057 performance).
@@ -1500,12 +1505,149 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn restore_history_focus(&self) {
+    fn drop_history_search_input(&mut self) {
+        if let Some(input) = self.history.search_input.take()
+            && let Err(error) = input.destroy()
+        {
+            log::warn!("failed to release history search input: {error}");
+        }
+    }
+
+    pub(in crate::app) fn drop_history_search(&mut self) {
+        self.drop_history_search_input();
+        self.history.search_query.clear();
+        self.history.search_matches = None;
+    }
+
+    fn history_search_screen_rect(&self) -> Option<RectI> {
+        let layout = self.history_layout()?;
+        let handle = self.history.handle?;
+        let dpi = handle.dpi().max(96);
+        let input = history_search_input_rect(&layout, dpi);
+        let bounds = self.history_bounds();
+        Some(RectI::new(
+            bounds.left.saturating_add(input.left),
+            bounds.top.saturating_add(input.top),
+            bounds.left.saturating_add(input.right),
+            bounds.top.saturating_add(input.bottom),
+        ))
+    }
+
+    /// Creates or repositions the native single-line search EDIT over the
+    /// rendered header field. Native IME composition is owned by this popup so
+    /// the self-drawn history window itself can keep suppressing IME.
+    pub(in crate::app) fn ensure_history_search_input(&mut self) {
+        if !self.history.visible || self.history.edit.is_some() {
+            return;
+        }
+        let Some(handle) = self.history.handle else {
+            return;
+        };
+        let Some(main_handle) = self.shell.main_handle else {
+            return;
+        };
+        if let Some(input) = self.history.search_input.as_ref() {
+            if let Some(rect) = self.history_search_screen_rect() {
+                input.move_to(rect);
+            }
+            return;
+        }
+        let Some(rect) = self.history_search_screen_rect() else {
+            return;
+        };
+        let dpi = handle.dpi().max(96);
+        let theme = if self.history.compact {
+            self.shell.theme
+        } else {
+            Theme::Dark
+        };
+        let colors = text_input::BoxedInputColors {
+            text_argb: history_edit_text_color(theme),
+            background_argb: history_edit_background(theme),
+            scrollbar_track_argb: history_edit_scrollbar_track(theme),
+            scrollbar_thumb_argb: history_edit_scrollbar_thumb(theme),
+        };
+        let font_px = scale_dip(13, dpi).max(10);
+        match text_input::TextInput::create_search(
+            handle,
+            rect,
+            font_px,
+            colors,
+            main_handle,
+            self.message_token,
+        ) {
+            Ok(input) => {
+                if !self.history.search_query.is_empty()
+                    && let Err(error) = input.set_text(&self.history.search_query)
+                {
+                    log::warn!("failed to restore history search text: {error}");
+                }
+                self.history.search_input = Some(input);
+            }
+            Err(error) => {
+                log::warn!("failed to open history search input: {error}");
+                self.history.status = format!("无法打开搜索框：{error}");
+            }
+        }
+    }
+
+    pub(in crate::app) fn restore_history_focus(&mut self) {
         if let Some(handle) = self.history.handle
             && self.history.visible
         {
             let _ = handle.activate();
             let _ = handle.focus();
+            self.ensure_history_search_input();
+            let _ = handle.focus();
+        }
+    }
+
+    pub(in crate::app) fn on_history_search_changed(&mut self) {
+        let Some(input) = self.history.search_input.as_ref() else {
+            return;
+        };
+        let query = input.text();
+        self.apply_history_search_query(query);
+    }
+
+    pub(in crate::app) fn on_history_search_commit(&mut self) {
+        if self.history.compact {
+            self.begin_compact_history_copy();
+        } else {
+            self.try_pin_history_selected();
+        }
+    }
+
+    pub(in crate::app) fn on_history_search_cancel(&mut self) {
+        if self.history.search_query.trim().is_empty() {
+            self.hide_history_panel();
+            return;
+        }
+        if let Some(input) = self.history.search_input.as_ref()
+            && let Err(error) = input.set_text("")
+        {
+            log::warn!("failed to clear history search input: {error}");
+        }
+        self.apply_history_search_query(String::new());
+        self.restore_history_focus();
+    }
+
+    pub(in crate::app) fn on_history_search_blur(&mut self) {
+        if !self.history.visible || !self.history.compact || !self.history.activated {
+            return;
+        }
+        let Some(handle) = self.history.handle else {
+            return;
+        };
+        let foreground = foreground_window_raw();
+        let owned_foreground = foreground == handle.raw_handle()
+            || self
+                .history
+                .search_input
+                .as_ref()
+                .is_some_and(|input| foreground == input.raw_hwnd());
+        if !owned_foreground {
+            self.hide_history_panel();
         }
     }
 
@@ -1642,6 +1784,7 @@ impl App {
             self.invalidate_history_panel();
             return;
         }
+        self.drop_history_search_input();
         self.history.edit = Some(HistoryEditState {
             key: HistoryKey::Text(text.fingerprint()),
             input,
@@ -1718,17 +1861,24 @@ impl App {
             && other != index
         {
             self.history.store.remove(index);
-            let merged_index = if index < other { other - 1 } else { other };
+            self.refresh_history_matches();
             self.history.selected = Some(new_key.clone());
+            self.reconcile_history_selection();
             self.reset_history_preview_view();
-            self.ensure_history_index_visible(merged_index);
+            if let Some(visible) = self.history_selected_visible_index() {
+                self.ensure_history_index_visible(visible);
+            }
             self.start_history_preview();
             saved_summary = Some("已合并相同文字记录");
         } else if self.history.store.replace(index, new_entry) {
+            self.refresh_history_matches();
             self.history.selected = Some(new_key.clone());
+            self.reconcile_history_selection();
             self.reset_history_preview_view();
+            if let Some(visible) = self.history_selected_visible_index() {
+                self.ensure_history_index_visible(visible);
+            }
             self.start_history_preview();
-            self.ensure_history_index_visible(index);
             saved_summary = Some("已保存文字编辑");
         } else {
             saved_summary = None;
@@ -1743,7 +1893,7 @@ impl App {
         }
         let mut edited_text_copied = false;
         if let Some(summary) = saved_summary {
-            match self.publish_edited_history_text() {
+            match self.publish_edited_history_text(&new_key) {
                 Ok(()) => {
                     self.history.status = format!("{summary}并复制到剪贴板。");
                     edited_text_copied = true;
@@ -1763,11 +1913,11 @@ impl App {
         log::info!("history text edit committed");
     }
 
-    fn publish_edited_history_text(&mut self) -> Result<(), String> {
+    fn publish_edited_history_text(&mut self, key: &HistoryKey) -> Result<(), String> {
         if self.exiting {
             return Err("应用正在退出，未写入剪贴板".to_owned());
         }
-        let Some(index) = self.history_selected_index() else {
+        let Some(index) = self.history.store.index_of(key) else {
             return Err("找不到已编辑的条目".to_owned());
         };
         let Some(CopyHistoryEntry::Text { text, .. }) = self.history.store.get(index).cloned()
@@ -1796,6 +1946,7 @@ impl App {
 
     pub(in crate::app) fn hide_history_panel(&mut self) {
         self.drop_history_edit();
+        self.drop_history_search();
         if let Some(handle) = self.history.handle {
             handle.hide();
         }
@@ -1844,6 +1995,12 @@ impl App {
                 ));
             }
         }
+        if self.history.edit.is_none()
+            && let Some(input) = self.history.search_input.as_ref()
+            && let Some(rect) = self.history_search_screen_rect()
+        {
+            input.move_to(rect);
+        }
         if !self.history.compact
             && self
                 .history
@@ -1869,15 +2026,158 @@ impl App {
         }
     }
 
+    /// Number of rows currently exposed to layout, keyboard and actions:
+    /// the filtered match count while searching, otherwise the full store.
+    pub(in crate::app) fn history_visible_len(&self) -> usize {
+        self.history
+            .search_matches
+            .as_ref()
+            .map_or(self.history.store.len(), Vec::len)
+    }
+
+    pub(in crate::app) fn history_searching(&self) -> bool {
+        self.history.search_matches.is_some()
+    }
+
+    fn history_raw_index(&self, visible_index: usize) -> Option<usize> {
+        match self.history.search_matches.as_ref() {
+            Some(matches) => matches.get(visible_index).copied(),
+            None => (visible_index < self.history.store.len()).then_some(visible_index),
+        }
+    }
+
+    fn history_visible_index_of_raw(&self, raw_index: usize) -> Option<usize> {
+        match self.history.search_matches.as_ref() {
+            Some(matches) => matches.iter().position(|index| *index == raw_index),
+            None => (raw_index < self.history.store.len()).then_some(raw_index),
+        }
+    }
+
+    pub(in crate::app) fn history_visible_index_of_key(&self, key: &HistoryKey) -> Option<usize> {
+        let raw = self.history.store.index_of(key)?;
+        self.history_visible_index_of_raw(raw)
+    }
+
+    fn history_visible_raw_indices(&self, start: usize, count: usize) -> Vec<usize> {
+        let end = start.saturating_add(count).min(self.history_visible_len());
+        (start.min(end)..end)
+            .filter_map(|index| self.history_raw_index(index))
+            .collect()
+    }
+
+    fn history_entry_matches_query(entry: &CopyHistoryEntry, query_lower: &str) -> bool {
+        match entry {
+            CopyHistoryEntry::Image {
+                png,
+                fingerprint,
+                meta,
+            } => {
+                let pinned = if meta.pinned { "已固定 " } else { "" };
+                let haystack = format!(
+                    "{pinned}图片 {} × {} PNG {}",
+                    fingerprint.width,
+                    fingerprint.height,
+                    format_history_bytes(png.len())
+                );
+                haystack.to_lowercase().contains(query_lower)
+            }
+            CopyHistoryEntry::Text { text, meta } => {
+                let pinned = if meta.pinned { "已固定 " } else { "" };
+                let haystack = format!("{pinned}文字 {} {}", text.summary(), text.meta());
+                if haystack.to_lowercase().contains(query_lower) {
+                    return true;
+                }
+                // Search the complete copied text, not only the 120-character
+                // row summary. Persisted payloads populate the existing lazy
+                // text cache for the duration of this panel session.
+                text.load()
+                    .is_ok_and(|payload| payload.text.to_lowercase().contains(query_lower))
+            }
+        }
+    }
+
+    /// Rebuilds the visible raw-index map from `search_query`. An empty or
+    /// whitespace-only query clears the filter and exposes the full store.
+    pub(in crate::app) fn refresh_history_matches(&mut self) {
+        let query = self.history.search_query.trim().to_lowercase();
+        if query.is_empty() {
+            self.history.search_matches = None;
+            return;
+        }
+        let matches = self
+            .history
+            .store
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                Self::history_entry_matches_query(entry, &query).then_some(index)
+            })
+            .collect();
+        self.history.search_matches = Some(matches);
+    }
+
+    /// Applies a new live query, resets scroll/hover, re-selects the first
+    /// visible match when needed and keeps preview/thumbnail work in sync.
+    pub(in crate::app) fn apply_history_search_query(&mut self, query: String) {
+        self.history.search_query = query;
+        self.refresh_history_matches();
+        self.history.scroll = 0;
+        self.history.scroll_drag = None;
+        self.history.hovered = None;
+        self.history.pressed = None;
+        self.history.backdrop_pressed = false;
+        self.history.clear_confirm = false;
+        let previous = self.history.selected.clone();
+        self.reconcile_history_selection();
+        if self.history.selected != previous {
+            self.cancel_pending_history_image_edit();
+            self.reset_history_preview_view();
+        }
+        if self.history_selected_index().is_some() {
+            let preview_matches_selection = self
+                .history
+                .preview
+                .as_ref()
+                .is_some_and(|preview| self.history.selected.as_ref() == Some(&preview.key));
+            if self.history.selected != previous || !preview_matches_selection {
+                self.start_history_preview();
+            }
+        } else {
+            self.cancel_history_preview();
+        }
+        if self.history.visible && self.history.compact {
+            self.reposition_history_panel();
+        } else {
+            self.clamp_history_scroll();
+        }
+        self.sync_history_thumbnails();
+        self.invalidate_history_panel();
+    }
+
+    /// Applies the remembered-selection rule at panel open: a record added
+    /// while hidden selects the newest entry; otherwise the previous key stays
+    /// selected if it still exists, falling back to the newest entry.
+    pub(in crate::app) fn prepare_history_selection_for_open(&mut self) {
+        if self.history.select_latest_on_open {
+            self.history.select_latest_on_open = false;
+            self.history.selected = self.history.store.key_at(0);
+            self.history.scroll = 0;
+            return;
+        }
+        self.reconcile_history_selection();
+    }
+
     pub(in crate::app) fn history_layout(&self) -> Option<dimple_win::app_ui::HistoryPanelLayout> {
         let handle = self.history.handle?;
         let size = handle.client_size().ok()?;
+        let count = self.history_visible_len();
         if self.history.compact {
             Some(compact_clipboard_layout(
                 size.width,
                 size.height,
                 handle.dpi(),
-                self.history.store.len(),
+                count,
                 self.history.scroll,
                 self.history.clear_confirm,
             ))
@@ -1886,7 +2186,7 @@ impl App {
                 size.width,
                 size.height,
                 handle.dpi(),
-                self.history.store.len(),
+                count,
                 self.history.scroll,
                 self.history.clear_confirm,
                 self.history.preview_zoom,
@@ -1897,7 +2197,7 @@ impl App {
     pub(in crate::app) fn history_hit_test(&self, x: i32, y: i32) -> Option<HistoryAction> {
         let layout = self.history_layout()?;
         match layout.hit_test(PointI::new(x, y))? {
-            HistoryAction::Select(index) if index >= self.history.store.len() => None,
+            HistoryAction::Select(index) if index >= self.history_visible_len() => None,
             action => Some(action),
         }
     }
@@ -1908,10 +2208,15 @@ impl App {
     }
 
     pub(in crate::app) fn history_selected_index(&self) -> Option<usize> {
-        self.history
-            .selected
-            .as_ref()
-            .and_then(|key| self.history.store.index_of(key))
+        let key = self.history.selected.as_ref()?;
+        let raw = self.history.store.index_of(key)?;
+        self.history_visible_index_of_raw(raw)?;
+        Some(raw)
+    }
+
+    pub(in crate::app) fn history_selected_visible_index(&self) -> Option<usize> {
+        let key = self.history.selected.as_ref()?;
+        self.history_visible_index_of_key(key)
     }
 
     pub(in crate::app) fn history_choice_pending(&self) -> bool {
@@ -1922,15 +2227,18 @@ impl App {
     }
 
     pub(in crate::app) fn reconcile_history_selection(&mut self) {
-        if self
-            .history
-            .selected
-            .as_ref()
-            .is_some_and(|key| self.history.store.index_of(key).is_some())
-        {
+        if self.history_selected_index().is_some() {
             return;
         }
-        self.history.selected = self.history.store.key_at(0);
+        if let Some(first_raw) = self.history_raw_index(0) {
+            self.history.selected = self.history.store.key_at(first_raw);
+            return;
+        }
+        if self.history.search_matches.is_none() {
+            self.history.selected = self.history.store.key_at(0);
+        }
+        // While filtering with zero matches, keep a still-existing previous
+        // key hidden so clearing the query can restore it.
     }
 
     pub(in crate::app) fn clamp_history_scroll(&mut self) {
@@ -1938,7 +2246,7 @@ impl App {
             return;
         };
         let visible = layout.visible_rows().max(1);
-        let max_scroll = self.history.store.len().saturating_sub(visible);
+        let max_scroll = self.history_visible_len().saturating_sub(visible);
         if self.history.scroll > max_scroll {
             self.history.scroll = max_scroll;
         }
@@ -1962,7 +2270,10 @@ impl App {
     }
 
     pub(in crate::app) fn select_history_entry(&mut self, index: usize) {
-        let Some(key) = self.history.store.key_at(index) else {
+        let Some(raw_index) = self.history_raw_index(index) else {
+            return;
+        };
+        let Some(key) = self.history.store.key_at(raw_index) else {
             return;
         };
         let changed = self.history.selected.as_ref() != Some(&key);
@@ -1982,7 +2293,7 @@ impl App {
             return;
         };
         let visible = layout.visible_rows().max(1);
-        let max_scroll = self.history.store.len().saturating_sub(visible);
+        let max_scroll = self.history_visible_len().saturating_sub(visible);
         let next = (self.history.scroll as i64 + i64::from(delta_rows)).clamp(0, max_scroll as i64)
             as usize;
         if next != self.history.scroll {
@@ -2000,7 +2311,7 @@ impl App {
             HistoryAction::Close => self.hide_history_panel(),
             HistoryAction::Clear => self.on_history_clear_action(),
             HistoryAction::Select(index) => {
-                if index < self.history.store.len() {
+                if index < self.history_visible_len() {
                     self.select_history_entry(index);
                     if self.history.compact {
                         self.begin_compact_history_copy();
@@ -2061,6 +2372,7 @@ impl App {
         }
         self.history.clear_confirm = false;
         self.history.store.clear();
+        self.refresh_history_matches();
         self.cancel_pending_history_image_edit();
         self.history.selected = None;
         self.history.close_after_copy = false;
@@ -2087,10 +2399,14 @@ impl App {
         let Some(index) = self.history_selected_index() else {
             return;
         };
+        let Some(selected_visible) = self.history_selected_visible_index() else {
+            return;
+        };
         let selected_key = self.history.store.key_at(index);
         if self.history.store.remove(index).is_none() {
             return;
         }
+        self.refresh_history_matches();
         if self
             .history
             .pending_copy
@@ -2103,16 +2419,18 @@ impl App {
         self.history.clear_confirm = false;
         self.history.status.clear();
         self.reset_history_preview_view();
-        let remaining = self.history.store.len();
-        match history_next_selection(index, remaining) {
+        let remaining = self.history_visible_len();
+        match history_next_selection(selected_visible, remaining) {
             None => {
                 self.history.selected = None;
                 self.history.scroll = 0;
                 self.cancel_history_preview();
             }
-            Some(next_index) => {
-                self.history.selected = self.history.store.key_at(next_index);
-                self.ensure_history_index_visible(next_index);
+            Some(next_visible) => {
+                self.history.selected = self
+                    .history_raw_index(next_visible)
+                    .and_then(|raw| self.history.store.key_at(raw));
+                self.ensure_history_index_visible(next_visible);
                 self.start_history_preview();
             }
         }
@@ -2140,13 +2458,13 @@ impl App {
         {
             return;
         }
-        let Some(key) = self.history.selected.clone() else {
+        let Some(index) = self.history_selected_index() else {
+            return;
+        };
+        let Some(key) = self.history.store.key_at(index) else {
             return;
         };
         self.history.store.clear_text_caches_except(Some(&key));
-        let Some(index) = self.history.store.index_of(&key) else {
-            return;
-        };
         let Some(entry) = self.history.store.get(index).cloned() else {
             return;
         };
@@ -2510,11 +2828,15 @@ impl App {
             return;
         };
         let visible_indices = self.history_layout().map(|layout| {
-            Self::visible_history_thumbnail_indices(
-                &self.history.store.entries,
-                layout.row_start(),
-                layout.visible_rows(),
-            )
+            if self.history.search_matches.is_none() {
+                Self::visible_history_thumbnail_indices(
+                    &self.history.store.entries,
+                    layout.row_start(),
+                    layout.visible_rows(),
+                )
+            } else {
+                self.history_visible_raw_indices(layout.row_start(), layout.visible_rows())
+            }
         });
         let max_dimension = self.history_thumbnail_max_dimension();
         let message_token = self.message_token;
@@ -2787,10 +3109,10 @@ impl App {
         {
             return;
         }
-        let Some(key) = self.history.selected.clone() else {
+        let Some(index) = self.history_selected_index() else {
             return;
         };
-        let Some(index) = self.history.store.index_of(&key) else {
+        let Some(key) = self.history.store.key_at(index) else {
             return;
         };
         let Some(entry) = self.history.store.get(index).cloned() else {
@@ -2862,7 +3184,9 @@ impl App {
         if self.history.selected.as_ref() != Some(&key) {
             self.cancel_pending_history_image_edit();
             self.history.selected = Some(key.clone());
-            self.ensure_history_index_visible(index);
+            if let Some(visible) = self.history_visible_index_of_raw(index) {
+                self.ensure_history_index_visible(visible);
+            }
             self.reset_history_preview_view();
             self.start_history_preview();
         }
@@ -3438,11 +3762,16 @@ impl App {
             return;
         }
         let recorded_key = entry.key();
+        let has_content = entry.stored_bytes() > 0;
         let selected_rich_refresh = self.history.visible
             && matches!(&entry, CopyHistoryEntry::Text { text, .. } if text.has_rich());
         self.history.store.record(entry);
+        if has_content && !self.history.visible {
+            self.history.select_latest_on_open = true;
+        }
         self.apply_copy_history_retention(now_unix_seconds());
         if self.history.visible {
+            self.refresh_history_matches();
             let previous = self.history.selected.clone();
             self.reconcile_history_selection();
             let selected_changed = self.history.selected != previous;
@@ -3473,7 +3802,7 @@ impl App {
             return false;
         };
         let dpi = handle.dpi().max(96);
-        let total = self.history.store.len();
+        let total = self.history_visible_len();
         let visible = layout.visible_rows();
         if total <= visible || visible == 0 {
             return false;
@@ -3547,7 +3876,7 @@ impl App {
         let point = PointI::new(x, y);
         match layout.hit_test(point) {
             Some(HistoryAction::Select(index)) => {
-                if index >= self.history.store.len() {
+                if index >= self.history_visible_len() {
                     return;
                 }
                 self.select_history_entry(index);
@@ -3604,7 +3933,9 @@ impl App {
             }
             WindowEventKind::SettingChanged => {
                 self.refresh_theme();
+                self.drop_history_search_input();
                 self.reposition_history_panel();
+                self.ensure_history_search_input();
                 self.invalidate_history_panel();
             }
             WindowEventKind::DisplayChanged | WindowEventKind::DpiChanged { .. } => {
@@ -3612,7 +3943,14 @@ impl App {
                 if !self.history.compact {
                     self.history.bounds = None;
                 }
+                let had_search = self.history.search_input.is_some();
+                if had_search {
+                    self.drop_history_search_input();
+                }
                 self.reposition_history_panel();
+                if had_search {
+                    self.ensure_history_search_input();
+                }
                 self.refresh_history_thumbnails_for_geometry();
                 self.invalidate_history_panel();
             }
@@ -3739,7 +4077,33 @@ impl App {
         // activation events are filtered, so they do not trip this path; the
         // true -> false edge also ignores the initial inactive WM_ACTIVATE
         // sent while a freshly shown window is being handed foreground.
+        if self
+            .history
+            .search_input
+            .as_ref()
+            .is_some_and(|input| input.has_focus())
+        {
+            // The native search EDIT is an owned popup; focusing it
+            // deactivates the layered panel without dismissing it.
+            return;
+        }
+        let foreground = foreground_window_raw();
+        let owned_foreground = self
+            .history
+            .handle
+            .is_some_and(|handle| foreground == handle.raw_handle())
+            || self
+                .history
+                .search_input
+                .as_ref()
+                .is_some_and(|input| foreground == input.raw_hwnd());
         if self.history.compact && self.history.activated {
+            // Creating the owned search popup can deliver a transient
+            // WM_ACTIVATE(WA_INACTIVE) while our panel is still foreground;
+            // only an external foreground owner dismisses the compact panel.
+            if owned_foreground {
+                return;
+            }
             self.hide_history_panel();
             return;
         }
@@ -3772,8 +4136,16 @@ impl App {
             self.copy_history_selected();
             return;
         }
+        if modifiers.control && virtual_key == VK_F {
+            if let Some(input) = self.history.search_input.as_ref() {
+                input.focus();
+            }
+            return;
+        }
         if modifiers.control && virtual_key == VK_S {
-            if let Some(key) = self.history.selected.clone() {
+            if let Some(index) = self.history_selected_index()
+                && let Some(key) = self.history.store.key_at(index)
+            {
                 self.queue_history_save_dialog(key);
             }
             return;
@@ -3800,7 +4172,7 @@ impl App {
             VK_OEM_MINUS | VK_SUBTRACT => self.zoom_history_preview_by(-1),
             VK_0 | VK_NUMPAD0 => self.reset_history_preview_zoom(),
             VK_HOME => {
-                let len = self.history.store.len();
+                let len = self.history_visible_len();
                 if len == 0 {
                     return;
                 }
@@ -3809,7 +4181,7 @@ impl App {
                 self.invalidate_history_panel();
             }
             VK_END => {
-                let len = self.history.store.len();
+                let len = self.history_visible_len();
                 if len == 0 {
                     return;
                 }
@@ -3819,12 +4191,12 @@ impl App {
                 self.invalidate_history_panel();
             }
             VK_UP => {
-                let len = self.history.store.len();
+                let len = self.history_visible_len();
                 if len == 0 {
                     return;
                 }
                 let index = self
-                    .history_selected_index()
+                    .history_selected_visible_index()
                     .map(|index| index.saturating_sub(1))
                     .unwrap_or(0);
                 self.select_history_entry(index);
@@ -3832,11 +4204,11 @@ impl App {
                 self.invalidate_history_panel();
             }
             VK_DOWN => {
-                let len = self.history.store.len();
+                let len = self.history_visible_len();
                 if len == 0 {
                     return;
                 }
-                let index = match self.history_selected_index() {
+                let index = match self.history_selected_visible_index() {
                     Some(index) => (index + 1).min(len - 1),
                     None => 0,
                 };
@@ -3870,12 +4242,13 @@ impl App {
                 .filter(|backdrop| backdrop.bounds == bounds)
                 .map(|backdrop| &backdrop.bitmap)
         };
+        let visible_count = self.history_visible_len();
         let layout = if self.history.compact {
             compact_clipboard_layout(
                 size.width,
                 size.height,
                 dpi,
-                self.history.store.len(),
+                visible_count,
                 self.history.scroll,
                 self.history.clear_confirm,
             )
@@ -3884,7 +4257,7 @@ impl App {
                 size.width,
                 size.height,
                 dpi,
-                self.history.store.len(),
+                visible_count,
                 self.history.scroll,
                 self.history.clear_confirm,
                 self.history.preview_zoom,
@@ -3893,7 +4266,7 @@ impl App {
         let visible_start = layout.row_start();
         let visible_end = visible_start
             .saturating_add(layout.visible_rows())
-            .min(self.history.store.len());
+            .min(visible_count);
 
         struct RowText<'a> {
             badge: &'static str,
@@ -3906,42 +4279,40 @@ impl App {
         // Only visible rows are materialized; the renderer receives the total
         // count plus row_start so an open-ended history does not allocate a
         // row value per entry on every paint (ADR-0070).
-        let row_texts: Vec<RowText<'_>> = self
-            .history
-            .store
-            .entries
-            .iter()
-            .skip(visible_start)
-            .take(visible_end.saturating_sub(visible_start))
-            .map(|entry| match entry {
-                CopyHistoryEntry::Image {
-                    png,
-                    fingerprint,
-                    meta,
-                } => RowText {
-                    badge: "图",
-                    title: format!("图片 {} × {}", fingerprint.width, fingerprint.height),
-                    meta: format!(
-                        "{}PNG · {}",
-                        if meta.pinned { "已固定 · " } else { "" },
-                        format_history_bytes(png.len())
-                    ),
-                    preview_text: String::new(),
-                    thumbnail: self.history_thumbnail_ready(fingerprint),
-                    is_image: true,
-                },
-                CopyHistoryEntry::Text { text, meta } => RowText {
-                    badge: "文",
-                    title: "文字".to_owned(),
-                    meta: format!(
-                        "{}{}",
-                        if meta.pinned { "已固定 · " } else { "" },
-                        text.meta()
-                    ),
-                    preview_text: text.summary().to_owned(),
-                    thumbnail: None,
-                    is_image: false,
-                },
+        let row_texts: Vec<RowText<'_>> = (visible_start..visible_end)
+            .filter_map(|visible_index| {
+                let index = self.history_raw_index(visible_index)?;
+                let entry = self.history.store.get(index)?;
+                Some(match entry {
+                    CopyHistoryEntry::Image {
+                        png,
+                        fingerprint,
+                        meta,
+                    } => RowText {
+                        badge: "图",
+                        title: format!("图片 {} × {}", fingerprint.width, fingerprint.height),
+                        meta: format!(
+                            "{}PNG · {}",
+                            if meta.pinned { "已固定 · " } else { "" },
+                            format_history_bytes(png.len())
+                        ),
+                        preview_text: String::new(),
+                        thumbnail: self.history_thumbnail_ready(fingerprint),
+                        is_image: true,
+                    },
+                    CopyHistoryEntry::Text { text, meta } => RowText {
+                        badge: "文",
+                        title: "文字".to_owned(),
+                        meta: format!(
+                            "{}{}",
+                            if meta.pinned { "已固定 · " } else { "" },
+                            text.meta()
+                        ),
+                        preview_text: text.summary().to_owned(),
+                        thumbnail: None,
+                        is_image: false,
+                    },
+                })
             })
             .collect();
         let rows: Vec<HistoryPanelRow<'_>> = row_texts
@@ -3957,7 +4328,9 @@ impl App {
             .collect();
 
         let selected_index = self.history_selected_index();
+        let selected_visible = self.history_selected_visible_index();
         let choice_pending = self.history_choice_pending();
+        let searching = self.history_searching();
         if self.history.compact {
             let surface = CompactClipboardSurface {
                 width: size.width,
@@ -3965,15 +4338,16 @@ impl App {
                 dpi,
                 theme: self.shell.theme,
                 rows: &rows,
-                row_count: self.history.store.len(),
+                row_count: visible_count,
                 row_start: visible_start,
                 scroll: self.history.scroll,
-                selected: selected_index,
+                selected: selected_visible,
                 hovered: self.history.hovered,
                 pressed: self.history.pressed,
                 clear_confirm: self.history.clear_confirm,
                 clear_enabled: !self.history.store.is_empty() && !choice_pending,
                 editing: self.history.edit.is_some(),
+                searching,
                 status: &self.history.status,
             };
             match render_compact_clipboard(&surface) {
@@ -4092,10 +4466,10 @@ impl App {
             dpi,
             theme: self.shell.theme,
             rows: &rows,
-            row_count: self.history.store.len(),
+            row_count: visible_count,
             row_start: visible_start,
             scroll: self.history.scroll,
-            selected: selected_index,
+            selected: selected_visible,
             hovered: self.history.hovered,
             pressed: self.history.pressed,
             clear_confirm: self.history.clear_confirm,
@@ -4111,6 +4485,7 @@ impl App {
             zoom_enabled: self.history_preview_zoom_enabled(),
             preview_zoom: self.history.preview_zoom,
             preview_pan: self.history.preview_pan,
+            searching,
             status: &self.history.status,
             preview_title: &preview_title,
             preview_meta: &preview_meta,

@@ -93,6 +93,9 @@ pub(in crate::app) enum AppMessage {
     TextCommit,
     TextCancel,
     TextMoved { x: i32, y: i32 },
+    SearchChanged,
+    SearchCommit,
+    SearchBlur,
 }
 
 fn with_token(
@@ -225,6 +228,24 @@ pub(in crate::app) fn decode_app_message(
             token,
             "ignored text cancel with an invalid token",
             AppMessage::TextCancel,
+        ),
+        text_input::MSG_SEARCH_CHANGED => with_token(
+            lparam as usize,
+            token,
+            "ignored search change with an invalid token",
+            AppMessage::SearchChanged,
+        ),
+        text_input::MSG_SEARCH_COMMIT => with_token(
+            lparam as usize,
+            token,
+            "ignored search commit with an invalid token",
+            AppMessage::SearchCommit,
+        ),
+        text_input::MSG_SEARCH_BLUR => with_token(
+            lparam as usize,
+            token,
+            "ignored search blur with an invalid token",
+            AppMessage::SearchBlur,
         ),
         text_input::MSG_TEXT_MOVED => {
             if (wparam >> 32) as u32 != token as u32 {
@@ -1481,11 +1502,28 @@ impl App {
             AppMessage::TextCancel => {
                 if self.history.edit.is_some() {
                     self.cancel_history_edit(true);
+                } else if self.history.search_input.is_some() {
+                    self.on_history_search_cancel();
                 } else {
                     self.cancel_text_edit();
                 }
             }
             AppMessage::TextMoved { x, y } => self.on_text_input_moved(x, y),
+            AppMessage::SearchChanged => {
+                if self.history.search_input.is_some() {
+                    self.on_history_search_changed();
+                }
+            }
+            AppMessage::SearchCommit => {
+                if self.history.search_input.is_some() {
+                    self.on_history_search_commit();
+                }
+            }
+            AppMessage::SearchBlur => {
+                if self.history.search_input.is_some() {
+                    self.on_history_search_blur();
+                }
+            }
         }
     }
 

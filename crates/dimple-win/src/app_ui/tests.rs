@@ -346,6 +346,24 @@ fn header_actions_layout_places_buttons_right_aligned_and_scales_with_dpi() {
 }
 
 #[test]
+fn header_hide_icon_chevron_is_not_closed_into_a_triangle() {
+    let frame = render_main_window(&sample_main_surface()).expect("render main window");
+    let actions = header_actions_layout(MAIN_CLIENT_WIDTH_DIP as u32, 96);
+    let hide = actions.hide;
+    let center_x = hide.left + hide.width() / 2;
+    let center_y = hide.top + hide.height() / 2;
+    // Midpoint of the segment that would close the V into a triangle. The
+    // open chevron must leave the header background visible here.
+    let close_line_y = (f32::from(center_y as i16) + (8.5 - 12.0) * 14.0 / 24.0).round() as i32;
+    let index = (close_line_y as usize * frame.width() as usize + center_x as usize) * 4;
+    let pixel = &frame.data()[index..index + 4];
+    assert!(
+        pixel[0] > 200 && pixel[1] > 200 && pixel[2] > 200,
+        "closed chevron left a stroke at the V top midpoint: {pixel:?}"
+    );
+}
+
+#[test]
 fn main_layout_hit_tests_actions_and_scales_with_dpi() {
     let layout = main_layout(MAIN_CLIENT_WIDTH_DIP as u32, 280, 96);
     let start_width = dip_px(fit_content_button_width_dip("开始截图", 96), 96);

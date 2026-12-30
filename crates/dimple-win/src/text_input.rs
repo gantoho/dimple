@@ -38,19 +38,20 @@ use windows::Win32::UI::Input::Ime::{
     GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_CONTROL, VK_DOWN,
+    VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_NOHIDESEL, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC,
-    GetClientRect, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    LWA_COLORKEY, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_STYLE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLEAR, WM_CUT, WM_IME_CHAR, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PASTE, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_UNDO, WNDPROC, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetClientRect, GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, LWA_COLORKEY, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    WINDOW_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLEAR, WM_CUT, WM_IME_CHAR, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PASTE, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_UNDO, WNDPROC, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -69,6 +70,28 @@ pub const MSG_TEXT_CANCEL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
 /// Posted after a right-drag move. Low 32 bits of `wparam` carry the new x
 /// origin, high 32 bits carry the session message token; `lparam` carries y.
 pub const MSG_TEXT_MOVED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 22;
+/// Posted to the owner after the search input's text changes.
+pub const MSG_SEARCH_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 23;
+/// Posted to the owner when Enter is pressed in the search input.
+pub const MSG_SEARCH_COMMIT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 24;
+/// Posted to the owner after the search input loses keyboard focus.
+pub const MSG_SEARCH_BLUR: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 25;
+
+/// Posts a search notification carrying the session message token in `lparam`.
+///
+/// SAFETY: `state` must point to the live subclass state of a search input
+/// whose `notify` window remains valid for the posted message.
+unsafe fn post_search_notify(state: &SubclassState, message: u32) {
+    // SAFETY: The caller guarantees the live state and owner handle.
+    let _ = unsafe {
+        PostMessageW(
+            Some(state.notify),
+            message,
+            WPARAM(0),
+            LPARAM(state.message_token as isize),
+        )
+    };
+}
 
 thread_local! {
     /// Colors of the active text input: (background brush handle, text color,
@@ -722,6 +745,9 @@ struct SubclassState {
     /// Transparent annotation input grows with its content; opaque boxed
     /// inputs keep their caller-provided bounds and scroll instead.
     auto_size: bool,
+    /// Single-line opaque search input: no scrollbar, no multiline formatting,
+    /// Enter commits and text changes notify the owner.
+    search_mode: bool,
     key_brush: HBRUSH,
     font: HFONT,
     font_px: i32,
@@ -867,6 +893,7 @@ impl TextInput {
             composing: false,
             suppress_commit_newline: false,
             auto_size: true,
+            search_mode: false,
             key_brush,
             font,
             font_px,
@@ -922,16 +949,55 @@ impl TextInput {
         notify: WindowHandle,
         message_token: usize,
     ) -> Result<Self, WinError> {
+        Self::create_opaque(
+            parent,
+            bounds,
+            font_px,
+            colors,
+            notify,
+            message_token,
+            false,
+        )
+    }
+
+    /// Creates an opaque single-line EDIT popup for in-panel search. Text
+    /// changes post [`MSG_SEARCH_CHANGED`], Enter posts [`MSG_SEARCH_COMMIT`]
+    /// and Esc posts [`MSG_TEXT_CANCEL`]; IME composition and paste work as in
+    /// the other native inputs.
+    pub fn create_search(
+        parent: WindowHandle,
+        bounds: RectI,
+        font_px: i32,
+        colors: BoxedInputColors,
+        notify: WindowHandle,
+        message_token: usize,
+    ) -> Result<Self, WinError> {
+        Self::create_opaque(parent, bounds, font_px, colors, notify, message_token, true)
+    }
+
+    fn create_opaque(
+        parent: WindowHandle,
+        bounds: RectI,
+        font_px: i32,
+        colors: BoxedInputColors,
+        notify: WindowHandle,
+        message_token: usize,
+        search_mode: bool,
+    ) -> Result<Self, WinError> {
         // SAFETY: A null module name asks for this executable's module handle,
         // which is process-lifetime and only converted to HINSTANCE.
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }
             .context("GetModuleHandleW(text input)")?
             .into();
         let font_px = font_px.max(1);
-        let style = WINDOW_STYLE(
-            (WS_POPUP | WS_VISIBLE).0
-                | (ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN) as u32,
-        );
+        let style = if search_mode {
+            WINDOW_STYLE((WS_POPUP | WS_VISIBLE).0 | (ES_AUTOHSCROLL | ES_NOHIDESEL) as u32)
+        } else {
+            WINDOW_STYLE(
+                (WS_POPUP | WS_VISIBLE).0
+                    | (ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN) as u32,
+            )
+        };
         // SAFETY: All string pointers are live for the call; `parent` owns the
         // popup and `bounds` is a fixed physical-pixel rectangle.
         let hwnd = unsafe {
@@ -950,7 +1016,11 @@ impl TextInput {
                 None,
             )
         }
-        .context("CreateWindowExW(EDIT box)")?;
+        .context(if search_mode {
+            "CreateWindowExW(EDIT search)"
+        } else {
+            "CreateWindowExW(EDIT box)"
+        })?;
 
         // SAFETY: The font parameters are plain values; the handle is owned by
         // the subclass state and deleted on destroy.
@@ -1009,6 +1079,21 @@ impl TextInput {
             )))
         });
 
+        if search_mode {
+            let cue: Vec<u16> = "搜索剪贴板内容"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: The cue string is NUL-terminated and live for the call.
+            unsafe {
+                let _ = SendMessageW(
+                    hwnd,
+                    0x1501, // EM_SETCUEBANNER
+                    Some(WPARAM(1)),
+                    Some(LPARAM(cue.as_ptr() as isize)),
+                );
+            }
+        }
         let state = Box::into_raw(Box::new(SubclassState {
             original: None,
             notify: notify.hwnd(),
@@ -1016,6 +1101,7 @@ impl TextInput {
             composing: false,
             suppress_commit_newline: false,
             auto_size: false,
+            search_mode,
             key_brush: background_brush,
             font,
             font_px,
@@ -1054,10 +1140,12 @@ impl TextInput {
                 std::mem::transmute(previous);
             (*state).original = Some(previous);
         }
-        // SAFETY: `state` belongs to the live EDIT and `font` was installed
-        // above; the helper only adjusts the multiline formatting rectangle.
-        unsafe {
-            update_boxed_format_rect(hwnd, &*state);
+        if !search_mode {
+            // SAFETY: `state` belongs to the live EDIT and `font` was installed
+            // above; the helper only adjusts the multiline formatting rectangle.
+            unsafe {
+                update_boxed_format_rect(hwnd, &*state);
+            }
         }
         Ok(Self { hwnd, state })
     }
@@ -1066,6 +1154,12 @@ impl TextInput {
     /// window while it is open (interaction spec 3.1).
     pub fn raw_hwnd(&self) -> isize {
         self.hwnd.0 as isize
+    }
+
+    /// Whether this input currently owns keyboard focus.
+    pub fn has_focus(&self) -> bool {
+        // SAFETY: GetFocus only reads the calling thread's focus window.
+        unsafe { GetFocus() == self.hwnd }
     }
 
     /// The current text as typed by the user, with `\n` line breaks.
@@ -1081,13 +1175,19 @@ impl TextInput {
         unsafe { SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr())) }
             .context("SetWindowTextW(text input)")?;
         // SAFETY: The subclass state lives as long as the control.
-        let (font, font_px, composing, auto_size) = unsafe {
+        let (font, font_px, composing, auto_size, search_mode) = unsafe {
             let state = &*self.state;
-            (state.font, state.font_px, state.composing, state.auto_size)
+            (
+                state.font,
+                state.font_px,
+                state.composing,
+                state.auto_size,
+                state.search_mode,
+            )
         };
         if auto_size {
             update_layout(self.hwnd, font, font_px, composing);
-        } else {
+        } else if !search_mode {
             // SAFETY: The control is live while this struct owns it.
             unsafe {
                 invalidate_boxed_scrollbar(self.hwnd);
@@ -1249,7 +1349,9 @@ unsafe extern "system" fn subclass_proc(
                 (*state_ptr).composing = false;
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
                 let state = &*state_ptr;
-                if state.auto_size {
+                if state.search_mode {
+                    post_search_notify(state, MSG_SEARCH_CHANGED);
+                } else if state.auto_size {
                     update_layout(hwnd, state.font, state.font_px, state.composing);
                 } else {
                     invalidate_boxed_scrollbar(hwnd);
@@ -1259,7 +1361,11 @@ unsafe extern "system" fn subclass_proc(
             WM_IME_COMPOSITION => {
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
                 let state = &*state_ptr;
-                if state.auto_size {
+                if state.search_mode {
+                    if wparam.0 & (windows::Win32::UI::Input::Ime::GCS_RESULTSTR.0 as usize) != 0 {
+                        post_search_notify(state, MSG_SEARCH_CHANGED);
+                    }
+                } else if state.auto_size {
                     update_layout(hwnd, state.font, state.font_px, state.composing);
                 } else {
                     invalidate_boxed_scrollbar(hwnd);
@@ -1276,7 +1382,9 @@ unsafe extern "system" fn subclass_proc(
                 }
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
                 let state = &*state_ptr;
-                if state.auto_size {
+                if state.search_mode {
+                    post_search_notify(state, MSG_SEARCH_CHANGED);
+                } else if state.auto_size {
                     update_layout(hwnd, state.font, state.font_px, state.composing);
                 } else {
                     invalidate_boxed_scrollbar(hwnd);
@@ -1289,15 +1397,20 @@ unsafe extern "system" fn subclass_proc(
             }
             WM_IME_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | WM_SETTEXT => {
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
+                if message == WM_SETTEXT && (*state_ptr).search_mode {
+                    return result;
+                }
                 let state = &*state_ptr;
-                if state.auto_size {
+                if state.search_mode {
+                    post_search_notify(state, MSG_SEARCH_CHANGED);
+                } else if state.auto_size {
                     update_layout(hwnd, state.font, state.font_px, state.composing);
                 } else {
                     invalidate_boxed_scrollbar(hwnd);
                 }
                 return result;
             }
-            WM_LBUTTONDOWN if !(*state_ptr).auto_size => {
+            WM_LBUTTONDOWN if !(*state_ptr).auto_size && !(*state_ptr).search_mode => {
                 // SAFETY: The pointer belongs to the live EDIT subclass state
                 // for the duration of this synchronous message handler.
                 if start_boxed_scrollbar_drag(hwnd, &mut *state_ptr, lparam) {
@@ -1324,7 +1437,7 @@ unsafe extern "system" fn subclass_proc(
                 drag_boxed_scrollbar(hwnd, &mut *state_ptr, lparam);
                 return LRESULT(0);
             }
-            WM_MOUSEWHEEL if !(*state_ptr).auto_size => {
+            WM_MOUSEWHEEL if !(*state_ptr).auto_size && !(*state_ptr).search_mode => {
                 // No native scrollbar is present, so the boxed editor owns
                 // wheel scrolling and routes it through the same line-scroll
                 // primitive used by keyboard navigation and thumb dragging.
@@ -1345,7 +1458,7 @@ unsafe extern "system" fn subclass_proc(
             }
             WM_PAINT => {
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
-                if !(*state_ptr).auto_size {
+                if !(*state_ptr).auto_size && !(*state_ptr).search_mode {
                     // SAFETY: The subclass state still belongs to this live
                     // EDIT; the custom bar overlays only the right gutter.
                     draw_boxed_scrollbar(hwnd, &*state_ptr);
@@ -1354,7 +1467,7 @@ unsafe extern "system" fn subclass_proc(
             }
             WM_SIZE => {
                 let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
-                if !(*state_ptr).auto_size {
+                if !(*state_ptr).auto_size && !(*state_ptr).search_mode {
                     // SAFETY: The live state supplies the font and fixed
                     // control metrics used to keep the gutter clear.
                     update_boxed_format_rect(hwnd, &*state_ptr);
@@ -1425,8 +1538,39 @@ unsafe extern "system" fn subclass_proc(
                 }
                 return LRESULT(0);
             }
+            WM_KILLFOCUS if (*state_ptr).search_mode => {
+                let result = CallWindowProcW((*state_ptr).original, hwnd, message, wparam, lparam);
+                post_search_notify(&*state_ptr, MSG_SEARCH_BLUR);
+                return result;
+            }
             WM_KEYDOWN => {
                 let key = wparam.0 as u32;
+                if (*state_ptr).search_mode && !(*state_ptr).composing {
+                    if key == VK_ESCAPE.0 as u32 {
+                        post_search_notify(&*state_ptr, MSG_TEXT_CANCEL);
+                        return LRESULT(0);
+                    }
+                    if key == VK_RETURN.0 as u32 {
+                        post_search_notify(&*state_ptr, MSG_SEARCH_COMMIT);
+                        return LRESULT(0);
+                    }
+                    if key == VK_UP.0 as u32 || key == VK_DOWN.0 as u32 {
+                        // SAFETY: The parent is the history panel for search
+                        // inputs; forwarding navigation lets the result list
+                        // move while the native EDIT keeps focus and IME.
+                        if let Ok(parent) = GetParent(hwnd)
+                            && !parent.is_invalid()
+                        {
+                            let _ = PostMessageW(
+                                Some(parent),
+                                WM_KEYDOWN,
+                                WPARAM(key as usize),
+                                lparam,
+                            );
+                        }
+                        return LRESULT(0);
+                    }
+                }
                 if !(*state_ptr).composing {
                     if key == VK_ESCAPE.0 as u32 {
                         let _ = PostMessageW(
@@ -1461,7 +1605,7 @@ unsafe extern "system" fn subclass_proc(
                     if !state.composing {
                         update_layout(hwnd, state.font, state.font_px, false);
                     }
-                } else {
+                } else if !state.search_mode {
                     invalidate_boxed_scrollbar(hwnd);
                 }
                 return result;

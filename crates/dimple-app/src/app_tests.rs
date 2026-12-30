@@ -3457,6 +3457,117 @@ fn history_selection_and_stale_preview_results_are_bounded() {
 }
 
 #[test]
+fn history_reopen_keeps_selection_unless_new_record_arrives() {
+    let (mut app, dir) = app_for_update_test("history-selection-memory");
+    for text in ["first", "second", "third", "fourth"] {
+        app.record_copy_history(history_text(text));
+    }
+    // Newest order is fourth, third, second, first. Remembering the third
+    // visible row must survive closing/reopening without new records.
+    // The first open consumes the records queued while hidden, then the user
+    // closes on the third row.
+    app.prepare_history_selection_for_open();
+    let remembered = app.history.store.key_at(2).expect("remembered key");
+    app.history.selected = Some(remembered.clone());
+    app.history.scroll = 2;
+    app.history.visible = false;
+    app.prepare_history_selection_for_open();
+    assert_eq!(app.history.selected.as_ref(), Some(&remembered));
+    assert_eq!(app.history.scroll, 2);
+
+    // A record that arrives while the panel is visible does not mark the next
+    // open as "select latest"; the user can still close on a chosen entry.
+    app.history.visible = true;
+    app.record_copy_history(history_text("visible-new"));
+    assert!(!app.history.select_latest_on_open);
+    app.history.visible = false;
+    app.prepare_history_selection_for_open();
+    assert_eq!(app.history.selected.as_ref(), Some(&remembered));
+
+    // A record that arrives while hidden selects the newest entry next time.
+    app.history.scroll = 4;
+    app.record_copy_history(history_text("hidden-new"));
+    assert!(app.history.select_latest_on_open);
+    app.prepare_history_selection_for_open();
+    assert_eq!(app.history.selected, Some(history_text_key("hidden-new")));
+    assert_eq!(
+        app.history.store.key_at(0),
+        Some(history_text_key("hidden-new"))
+    );
+    assert_eq!(app.history.scroll, 0);
+    assert!(!app.history.select_latest_on_open);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_search_filters_rows_actions_and_live_updates() {
+    let (mut app, dir) = app_for_update_test("history-search");
+    app.record_copy_history(history_text("Alpha Report"));
+    app.record_copy_history(history_text("beta notes"));
+    app.record_copy_history(history_image_at(7, 1234, now_unix_seconds()));
+    app.history.visible = true;
+
+    app.apply_history_search_query("report".to_owned());
+    assert!(app.history_searching());
+    assert_eq!(app.history_visible_len(), 1);
+    assert_eq!(app.history_selected_index(), Some(2));
+    assert_eq!(
+        app.history.store.key_at(2),
+        Some(history_text_key("Alpha Report"))
+    );
+
+    // Full text beyond the 120-character row summary is searchable too.
+    let long_text = format!("{}needle-at-end", "a".repeat(150));
+    app.record_copy_history(history_text(&long_text));
+    app.apply_history_search_query("needle-at-end".to_owned());
+    assert_eq!(app.history_visible_len(), 1);
+    assert_eq!(app.history_selected_index(), Some(0));
+
+    app.apply_history_search_query("zzz".to_owned());
+    assert_eq!(app.history_visible_len(), 0);
+    assert_eq!(app.history_selected_index(), None);
+
+    app.apply_history_search_query("2 × 2".to_owned());
+    assert_eq!(app.history_visible_len(), 1);
+    assert_eq!(app.history_selected_index(), Some(1));
+
+    // Whitespace clears the filter and restores every row.
+    app.apply_history_search_query("   ".to_owned());
+    assert!(!app.history_searching());
+    assert_eq!(app.history_visible_len(), 4);
+
+    // Records arriving during an active search rebuild the index mapping
+    // while keeping the current filter and visible selection.
+    app.apply_history_search_query("notes".to_owned());
+    assert_eq!(app.history_selected_index(), Some(2));
+    app.record_copy_history(history_text("fresh notes"));
+    assert_eq!(app.history_visible_len(), 2);
+    assert_eq!(app.history_selected_index(), Some(3));
+
+    // Deleting a filtered selection advances within the filtered rows.
+    app.delete_history_selected();
+    assert_eq!(app.history_visible_len(), 1);
+    assert_eq!(app.history_selected_index(), Some(0));
+    assert_eq!(
+        app.history.store.key_at(0),
+        Some(history_text_key("fresh notes"))
+    );
+
+    // Clearing history keeps the query active with a no-match state.
+    app.on_history_clear_action();
+    assert!(app.history.clear_confirm);
+    app.on_history_clear_action();
+    assert!(app.history_searching());
+    assert_eq!(app.history_visible_len(), 0);
+    app.apply_history_search_query(String::new());
+    assert!(!app.history_searching());
+    assert_eq!(app.history_visible_len(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn stale_history_thumbnail_results_are_filtered() {
     let key = ImageFingerprint {
         width: 2,

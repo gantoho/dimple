@@ -85,6 +85,9 @@ pub struct HistoryPanelLayout {
     pub preview_image_rect: RectI,
     pub preview_status_rect: RectI,
     pub rows_rect: RectI,
+    /// Header search-field chrome; the native EDIT popup sits inside
+    /// [`history_search_input_rect`] and paints its own text and caret.
+    pub search_rect: RectI,
     clear_button: RectI,
     close_button: RectI,
     copy_button: RectI,
@@ -177,6 +180,9 @@ pub struct CompactClipboardSurface<'a> {
     pub clear_confirm: bool,
     pub clear_enabled: bool,
     pub editing: bool,
+    /// True when a non-empty search query filters `row_count`; controls the
+    /// empty-state wording (no matches vs no history yet).
+    pub searching: bool,
     pub status: &'a str,
 }
 
@@ -236,6 +242,7 @@ pub struct HistoryPanelSurface<'a> {
     pub zoom_enabled: bool,
     pub preview_zoom: f32,
     pub preview_pan: PointI,
+    pub searching: bool,
     pub status: &'a str,
     pub preview_title: &'a str,
     pub preview_meta: &'a str,
@@ -289,6 +296,8 @@ pub fn history_panel_layout(
     let clear_right = (close_left - action_gap).max(list_inner_left);
     let clear_left = (clear_right - clear_width).max(list_inner_left);
     let clear_button = RectI::new(clear_left, header_top, clear_right, header_bottom);
+    let search_right = (clear_left - action_gap).max(list_inner_left);
+    let search_rect = RectI::new(list_inner_left, header_top, search_right, header_bottom);
 
     let row_height = dip_px(HISTORY_ROW_HEIGHT_DIP, dpi).max(1);
     let row_gap = dip_px(HISTORY_ROW_GAP_DIP, dpi).max(0);
@@ -378,6 +387,7 @@ pub fn history_panel_layout(
         preview_image_rect,
         preview_status_rect,
         rows_rect,
+        search_rect,
         clear_button,
         close_button,
         copy_button,
@@ -390,6 +400,21 @@ pub fn history_panel_layout(
         row_start,
         rows,
     }
+}
+
+/// Screen-relative input rectangle inside the rendered search-field chrome.
+/// The native single-line EDIT is inset so the custom rounded border stays
+/// visible around it.
+pub fn history_search_input_rect(layout: &HistoryPanelLayout, dpi: u32) -> RectI {
+    let dpi = dpi.max(96);
+    let rect = layout.search_rect;
+    let horizontal = dip_px(8, dpi);
+    let vertical = dip_px(4, dpi);
+    let left = rect.left.saturating_add(horizontal).min(rect.right);
+    let right = rect.right.saturating_sub(horizontal).max(left);
+    let top = rect.top.saturating_add(vertical).min(rect.bottom);
+    let bottom = rect.bottom.saturating_sub(vertical).max(top);
+    RectI::new(left, top, right, bottom)
 }
 
 /// Geometry of the text re-edit card shown over either history panel.
@@ -612,6 +637,8 @@ pub fn compact_clipboard_layout(
     let clear_right = (close_left - action_gap).max(inner_left);
     let clear_left = (clear_right - clear_width).max(inner_left);
     let clear_button = RectI::new(clear_left, header_top, clear_right, header_bottom);
+    let search_right = (clear_left - action_gap).max(inner_left);
+    let search_rect = RectI::new(inner_left, header_top, search_right, header_bottom);
 
     let footer_bottom = (list_rect.bottom - padding).max(list_rect.top);
     let footer_top = (footer_bottom - footer_height).max(list_rect.top);
@@ -649,6 +676,7 @@ pub fn compact_clipboard_layout(
         preview_image_rect: empty,
         preview_status_rect: empty,
         rows_rect,
+        search_rect,
         clear_button,
         close_button,
         copy_button: empty,
@@ -740,6 +768,28 @@ fn downsample_overlay_canvas(
     let data = canvas.downsample_overlay(white, width, height, backdrop_alpha, backdrop);
     canvas.release_selection();
     Bitmap::from_bgra8(width, height, data).map_err(|_| WinError::invalid("history overlay bitmap"))
+}
+
+fn draw_history_search_chrome(dc: HDC, rect: RectI, unit: f32) -> Result<(), WinError> {
+    if rect.is_empty() || rect.width() <= 0 || rect.height() <= 0 {
+        return Ok(());
+    }
+    let left = ss(rect.left);
+    let top = ss(rect.top);
+    let right = ss(rect.right);
+    let bottom = ss(rect.bottom);
+    let radius = 8.0 * unit;
+    fill_round_rect_ss(dc, left, top, right, bottom, radius, col!(preview_bg))?;
+    stroke_round_rect_ss(
+        dc,
+        left,
+        top,
+        right,
+        bottom,
+        radius,
+        col!(divider),
+        (1.0 * unit).round().max(1.0) as i32,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1609,31 +1659,7 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
             (1.0 * unit).round().max(1.0) as i32,
         )?;
 
-        let header_top = layout.list_rect.top + padding;
-        let header_bottom =
-            layout.list_rect.top + padding + dip_px(COMPACT_CLIPBOARD_HEADER_HEIGHT_DIP, dpi);
-        let title_left = layout.list_rect.left + padding;
-        let title_width = dip_px(58, dpi);
-        let title_right = (title_left + title_width).min(layout.clear_button.left);
-        draw_text_px(
-            dc,
-            "剪贴板",
-            RectI::new(title_left, header_top, title_right, header_bottom),
-            &fonts.heading,
-            col!(text_primary),
-            single_left_vcenter(),
-        )?;
-        let count_text = format!("{} 条", surface.row_count);
-        let count_left = (title_left + dip_px(66, dpi)).min(layout.clear_button.left);
-        let count_right = (layout.clear_button.left - dip_px(6, dpi)).max(count_left);
-        draw_text_px(
-            dc,
-            &count_text,
-            RectI::new(count_left, header_top, count_right, header_bottom),
-            &fonts.status,
-            col!(text_secondary),
-            single_left_vcenter(),
-        )?;
+        draw_history_search_chrome(dc, layout.search_rect, unit)?;
 
         let clear_hovered = surface.hovered == Some(HistoryAction::Clear);
         let clear_pressed = surface.pressed == Some(HistoryAction::Clear) && clear_hovered;
@@ -1673,7 +1699,11 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
             let line = (10.0 * unit).round() as i32;
             draw_text_ss(
                 dc,
-                "暂无复制历史",
+                if surface.searching {
+                    "没有匹配的剪贴板内容"
+                } else {
+                    "暂无复制历史"
+                },
                 ss(layout.rows_rect.left),
                 mid - line,
                 ss(layout.rows_rect.right),
@@ -1716,7 +1746,11 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
         let footer_text = if !surface.status.is_empty() {
             surface.status
         } else if surface.row_count == 0 {
-            "复制文字或图片后会记录在这里"
+            if surface.searching {
+                "按 Esc 清除搜索"
+            } else {
+                "复制文字或图片后会记录在这里"
+            }
         } else {
             "点击粘贴 · F2/右键编辑，右键贴图/删除"
         };
@@ -1924,40 +1958,7 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
     );
 
     let draw_contents = |dc: HDC| -> Result<(), WinError> {
-        let list_padding = dip_px(HISTORY_LIST_PADDING_DIP, dpi);
-        let header_top = layout.list_rect.top + list_padding;
-        let header_height = dip_px(HISTORY_HEADER_HEIGHT_DIP, dpi);
-        let title_left = layout.list_rect.left + list_padding;
-        let title_right = (title_left + dip_px(72, dpi)).min(layout.clear_button.left);
-        draw_text_px(
-            dc,
-            "复制历史",
-            RectI::new(
-                title_left,
-                header_top,
-                title_right,
-                header_top + header_height,
-            ),
-            &fonts.heading,
-            col!(text_primary),
-            single_left_vcenter(),
-        )?;
-        let count_text = format!("{} 条", surface.row_count);
-        let count_left = (title_left + dip_px(76, dpi)).min(layout.clear_button.left);
-        let count_right = (layout.clear_button.left - dip_px(8, dpi)).max(count_left);
-        draw_text_px(
-            dc,
-            &count_text,
-            RectI::new(
-                count_left,
-                header_top,
-                count_right,
-                header_top + header_height,
-            ),
-            &fonts.status,
-            col!(text_secondary),
-            single_left_vcenter(),
-        )?;
+        draw_history_search_chrome(dc, layout.search_rect, unit)?;
 
         let clear_hovered = surface.hovered == Some(HistoryAction::Clear);
         let clear_pressed = surface.pressed == Some(HistoryAction::Clear) && clear_hovered;
@@ -2002,7 +2003,11 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
             let line = (10.0 * unit).round() as i32;
             draw_text_ss(
                 dc,
-                "暂无复制历史",
+                if surface.searching {
+                    "没有匹配的剪贴板内容"
+                } else {
+                    "暂无复制历史"
+                },
                 ss(empty_rect.left),
                 mid - line * 2,
                 ss(empty_rect.right),
@@ -2013,7 +2018,11 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
             )?;
             draw_text_ss(
                 dc,
-                "复制图片或文字后会记录在这里",
+                if surface.searching {
+                    "试试其他关键词，或按 Esc 清除搜索"
+                } else {
+                    "复制图片或文字后会记录在这里"
+                },
                 ss(empty_rect.left),
                 mid,
                 ss(empty_rect.right),
@@ -2341,6 +2350,7 @@ mod tests {
             copy_enabled: !rows.is_empty(),
             edit_enabled: !rows.is_empty(),
             editing: false,
+            searching: false,
             delete_enabled: !rows.is_empty(),
             pin_enabled: !rows.is_empty(),
             zoom_enabled,
@@ -2377,6 +2387,16 @@ mod tests {
         assert_eq!(layout.clear_button.width(), close_width);
         assert_eq!(layout.clear_button.top, 28);
         assert_eq!(layout.clear_button.height(), 32);
+        assert_eq!(layout.search_rect.left, layout.list_rect.left + 12);
+        assert_eq!(layout.search_rect.right, layout.clear_button.left - 8);
+        assert_eq!(layout.search_rect.top, layout.clear_button.top);
+        assert_eq!(layout.search_rect.height(), 32);
+        let search_input = history_search_input_rect(&layout, 96);
+        assert_eq!(search_input.left, layout.search_rect.left + 8);
+        assert_eq!(search_input.right, layout.search_rect.right - 8);
+        assert_eq!(search_input.top, layout.search_rect.top + 4);
+        assert_eq!(search_input.bottom, layout.search_rect.bottom - 4);
+        assert!(search_input.width() > 150);
         assert_eq!(layout.list_rect.left, 884);
         assert_eq!(layout.list_rect.right, 1264);
         assert_eq!(layout.list_rect.top, 16);
@@ -2619,6 +2639,11 @@ mod tests {
         dark.theme = Theme::Dark;
         let dark_frame = render_history_panel(&dark).expect("render dark empty panel");
         assert_eq!(empty_frame.data(), dark_frame.data());
+        let mut searching_empty = empty;
+        searching_empty.searching = true;
+        let searching_frame = render_history_panel(&searching_empty)
+            .expect("render history panel with no search matches");
+        assert_ne!(searching_frame.data(), empty_frame.data());
     }
 
     #[test]
@@ -2711,6 +2736,8 @@ mod tests {
         assert_eq!(layout.row_start, 0);
         assert!(layout.preview_rect.is_empty());
         assert_eq!(layout.rows.len(), 4);
+        assert!(!layout.search_rect.is_empty());
+        assert!(history_search_input_rect(&layout, 96).width() > 150);
         let first_center = PointI::new(
             layout.rows[0].left + 12,
             layout.rows[0].top + layout.rows[0].height() / 2,
@@ -2746,6 +2773,7 @@ mod tests {
             clear_confirm: false,
             clear_enabled: true,
             editing: false,
+            searching: false,
             status: "",
         };
         let frame = render_compact_clipboard(&surface).expect("render compact clipboard");
@@ -2772,6 +2800,13 @@ mod tests {
         };
         let empty_frame = render_compact_clipboard(&empty).expect("render empty compact clipboard");
         assert_eq!(empty_frame.height() as i32, compact_clipboard_height_dip(0));
+        let searching_empty = CompactClipboardSurface {
+            searching: true,
+            ..empty
+        };
+        let searching_frame = render_compact_clipboard(&searching_empty)
+            .expect("render compact clipboard with no search matches");
+        assert_ne!(searching_frame.data(), empty_frame.data());
     }
 
     #[test]

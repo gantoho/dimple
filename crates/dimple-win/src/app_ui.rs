@@ -2249,11 +2249,8 @@ impl IconPainter {
         let mapped = self.map_points(points);
         let width = ((self.stroke_px as f32) * width_scale).round().max(1.0) as i32;
         if crate::raster::is_active() {
-            let mut raster_points: Vec<(i32, i32)> =
+            let raster_points: Vec<(i32, i32)> =
                 mapped.iter().map(|point| (point.x, point.y)).collect();
-            if let Some(first) = raster_points.first().copied() {
-                raster_points.push(first);
-            }
             crate::raster::stroke_polyline(&raster_points, width, self.color);
             return Ok(());
         }
@@ -3463,7 +3460,8 @@ pub use history::{
     history_edit_background, history_edit_layout, history_edit_scrollbar_thumb,
     history_edit_scrollbar_track, history_edit_text_color, history_panel_layout,
     history_preview_fit_rect, history_preview_viewport, history_preview_zoom_percent,
-    history_scrollbar_geometry, render_compact_clipboard, render_history_panel,
+    history_scrollbar_geometry, history_search_input_rect, render_compact_clipboard,
+    render_history_panel,
 };
 
 #[cfg(test)]
