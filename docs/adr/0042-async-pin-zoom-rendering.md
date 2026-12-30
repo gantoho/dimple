@@ -3,7 +3,7 @@
 - **状态**：已接受
 - **日期**：2026-12-24
 - **决策者**：项目所有者提出，编码代理实施
-- **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[ADR-0019](0019-pin-desktop-sticker.md)、[ADR-0029](0029-pin-edge-resize.md)
+- **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[ADR-0019](0019-pin-desktop-sticker.md)、[ADR-0029](0029-pin-edge-drag-resize.md)
 - **影响范围**：`dimple-app` 的 `features/pin.rs`（贴图缩放请求、结果应用、取消与陈旧结果丢弃）、`app.rs`（新增 UI 唤醒消息与待处理缩放表）、`features/shell.rs`（消息路由）、`features/capture.rs`（退出与后台任务清理）；架构、实施计划、ADR-0019 说明；不改变用户可见的缩放范围、步进、锚点、光标、拖拽与菜单语义，也不改变 `dimple-win`/`dimple-render` 的接口
 
 ## 背景与问题

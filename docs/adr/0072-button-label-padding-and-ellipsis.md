@@ -3,7 +3,7 @@
 - **状态**：已接受
 - **日期**：2026-12-28
 - **决策者**：用户反馈按钮宽度应像 CSS `width: fit-content` 一样由内容决定，仅分段 Tab 等弹性布局可平分容器；编码代理实施
-- **关联文档**：[视觉规范](../VISUAL_SPEC.md)、[交互规范](../INTERACTION_SPEC.md)、[架构设计](../ARCHITECTURE.md)、[ADR-0047](0047-phone-style-main-window.md)、[ADR-0057](0057-compact-clipboard-mode-and-history-performance.md)
+- **关联文档**：[视觉规范](../VISUAL_SPEC.md)、[交互规范](../INTERACTION_SPEC.md)、[架构设计](../ARCHITECTURE.md)、[ADR-0047](0047-mobile-os-style-main-window.md)、[ADR-0057](0057-compact-clipboard-mode-and-history-performance.md)
 - **影响范围**：`dimple-win::app_ui` 中所有文字动作按钮的布局与绘制、主窗口/快捷键页/设置页/复制历史浮层的布局函数、按钮宽度测量缓存与排版回归测试
 
 ## 背景与问题

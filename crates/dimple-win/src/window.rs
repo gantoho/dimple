@@ -567,6 +567,25 @@ impl WindowHandle {
         .context("SetWindowPos")
     }
 
+    /// Moves the window without resizing it. Used for drag gestures where the
+    /// layered surface size stays unchanged and only the position changes.
+    pub fn move_to_position(self, position: dimple_core::PointI) -> Result<(), WinError> {
+        // SAFETY: The handle is used as an opaque window identity; the call
+        // does not dereference Rust memory.
+        unsafe {
+            SetWindowPos(
+                self.hwnd(),
+                None,
+                position.x,
+                position.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .context("SetWindowPos")
+    }
+
     pub fn client_size(self) -> Result<SizeU, WinError> {
         let mut rect = RECT::default();
         // SAFETY: `rect` is a valid out-pointer for GetClientRect.
@@ -1030,6 +1049,17 @@ fn queue_event(event: WindowEvent) {
             let mut runtime = runtime.borrow_mut();
             if runtime.modal_depth > 0 && is_modal_blocked_event(&event.kind) {
                 return false;
+            }
+            // Coalesce consecutive moves for the same window: handlers only
+            // depend on the latest cursor position, and a slow paint must not
+            // force a backlog of stale positions to be processed one by one.
+            if matches!(event.kind, WindowEventKind::MouseMove { .. })
+                && let Some(last) = runtime.events.back_mut()
+                && last.handle == event.handle
+                && matches!(last.kind, WindowEventKind::MouseMove { .. })
+            {
+                *last = event;
+                return true;
             }
             runtime.events.push_back(event);
             true
@@ -1637,6 +1667,67 @@ mod tests {
                 assert!(matches!(kinds[1], WindowEventKind::Paint));
             });
         }
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.events.clear();
+            runtime.wake_pending = false;
+        });
+    }
+
+    #[test]
+    fn queue_event_coalesces_consecutive_mouse_moves_per_window() {
+        let first = WindowHandle { raw: 0x4321 };
+        let second = WindowHandle { raw: 0x5678 };
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.events.clear();
+            runtime.modal_depth = 0;
+        });
+        let mouse_move = |handle, x, y| WindowEvent {
+            handle,
+            kind: WindowEventKind::MouseMove {
+                x,
+                y,
+                modifiers: KeyModifiers::default(),
+            },
+        };
+        queue_event(mouse_move(first, 1, 1));
+        queue_event(mouse_move(first, 2, 2));
+        queue_event(mouse_move(second, 3, 3));
+        queue_event(WindowEvent {
+            handle: first,
+            kind: WindowEventKind::MouseDown {
+                x: 4,
+                y: 4,
+                modifiers: KeyModifiers::default(),
+            },
+        });
+        queue_event(mouse_move(first, 5, 5));
+        queue_event(mouse_move(first, 6, 6));
+        RUNTIME.with(|runtime| {
+            let runtime = runtime.borrow();
+            let events: Vec<_> = runtime.events.iter().collect();
+            assert_eq!(events.len(), 4);
+            assert_eq!(events[0].handle, first);
+            assert_eq!(
+                events[0].kind,
+                WindowEventKind::MouseMove {
+                    x: 2,
+                    y: 2,
+                    modifiers: KeyModifiers::default(),
+                }
+            );
+            assert_eq!(events[1].handle, second);
+            assert!(matches!(events[2].kind, WindowEventKind::MouseDown { .. }));
+            assert_eq!(
+                events[3].kind,
+                WindowEventKind::MouseMove {
+                    x: 6,
+                    y: 6,
+                    modifiers: KeyModifiers::default(),
+                }
+            );
+        });
         RUNTIME.with(|runtime| {
             let mut runtime = runtime.borrow_mut();
             runtime.events.clear();

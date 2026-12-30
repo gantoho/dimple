@@ -12,7 +12,8 @@ use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -22,6 +23,7 @@ use dimple_win::app_ui::{HistoryAction, MainControl, MainTab};
 use dimple_win::dialog::DialogIcon;
 use dimple_win::hotkey::HotkeyBinding;
 use dimple_win::ime::ImeState;
+use dimple_win::layered::LayeredWindowSurface;
 use dimple_win::os::ComApartment;
 use dimple_win::single_instance;
 use dimple_win::single_instance::SingleInstance;
@@ -153,9 +155,61 @@ type SaveResult = Result<PathBuf, SaveFailure>;
 struct SavingState {
     receiver: Receiver<SaveResult>,
     job: JobHandle,
+    ownership: PendingSaveOwnership,
     destination: PathBuf,
     cancel_requested: bool,
     close_after_save: bool,
+}
+
+const SAVE_OWNERSHIP_PENDING: u8 = 0;
+const SAVE_OWNERSHIP_ACCEPTED: u8 = 1;
+const SAVE_OWNERSHIP_ABANDONED: u8 = 2;
+
+/// Coordinates temporary-file cleanup between a save worker and the UI thread.
+/// After a successful channel send the worker claims the result; if the UI
+/// abandoned the save first, the worker removes the temporary file itself. If
+/// the worker claimed it first, the abandoning UI thread drains and removes it.
+#[derive(Clone)]
+pub(in crate::app) struct PendingSaveOwnership {
+    state: Arc<AtomicU8>,
+}
+
+impl PendingSaveOwnership {
+    pub(in crate::app) fn new() -> Self {
+        Self {
+            state: Arc::new(AtomicU8::new(SAVE_OWNERSHIP_PENDING)),
+        }
+    }
+
+    /// Called by the worker after a successful send. Returns `true` when the
+    /// UI still owns the result; `false` means the UI abandoned it and the
+    /// worker must clean up the temporary file.
+    pub(in crate::app) fn worker_accepted(&self) -> bool {
+        self.state
+            .compare_exchange(
+                SAVE_OWNERSHIP_PENDING,
+                SAVE_OWNERSHIP_ACCEPTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Called by the UI when discarding a pending save. Returns `true` when the
+    /// worker already accepted its sent result, so the UI must drain the
+    /// channel and clean up the temporary file.
+    pub(in crate::app) fn abandon(&self) -> bool {
+        match self.state.compare_exchange(
+            SAVE_OWNERSHIP_PENDING,
+            SAVE_OWNERSHIP_ABANDONED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => false,
+            Err(SAVE_OWNERSHIP_ACCEPTED) => true,
+            Err(_) => false,
+        }
+    }
 }
 
 enum Effect {
@@ -282,6 +336,8 @@ struct HistoryUiState {
     pending_clipboard_image: Option<PendingClipboardImage>,
     window: Option<Window>,
     handle: Option<WindowHandle>,
+    /// Reusable layered DIB while the history window is visible.
+    surface: Option<LayeredWindowSurface>,
     visible: bool,
     /// Whether the history window currently receives activation; compact mode
     /// hides on a true -> false transition so a click on blank space outside
@@ -336,6 +392,7 @@ impl Default for HistoryUiState {
             pending_clipboard_image: None,
             window: None,
             handle: None,
+            surface: None,
             visible: false,
             activated: false,
             bounds: None,
@@ -718,6 +775,27 @@ fn register_pending_save(data_dir: &Path, temporary: &Path) -> Option<PathBuf> {
 /// or removed by the UI thread.
 pub(in crate::app) fn clear_pending_save_marker(data_dir: &Path, temporary: &Path) {
     let _ = fs::remove_file(pending_save_marker_path(data_dir, temporary));
+}
+
+/// Drops a save receiver that the UI abandoned after the worker had already
+/// sent its result, removing any temporary file it reported.
+pub(in crate::app) fn discard_abandoned_save_result(
+    receiver: &Receiver<SaveResult>,
+    data_dir: &Path,
+    context: &'static str,
+) {
+    match receiver.try_recv() {
+        Ok(Ok(temporary)) => {
+            let _ = fs::remove_file(&temporary);
+            clear_pending_save_marker(data_dir, &temporary);
+        }
+        Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        Err(std::sync::mpsc::TryRecvError::Empty) => {
+            log::warn!(
+                "{context}: abandoned save result was not available after worker acceptance"
+            );
+        }
+    }
 }
 
 fn is_managed_temp_path(path: &Path) -> bool {

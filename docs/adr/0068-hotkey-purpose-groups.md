@@ -3,7 +3,7 @@
 - **状态**：已接受
 - **日期**：2026-12-28
 - **决策者**：用户反馈驱动（快捷键页应与设置页一样按相同类型分组），编码代理同步规范与实现
-- **关联文档**：[架构设计](../ARCHITECTURE.md)、[实现计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[ADR-0041](0041-more-configurable-global-hotkeys.md)、[ADR-0048](0048-native-reminders-immediate-settings-and-continuous-loupe.md)、[ADR-0053](0053-more-settings-scroll-and-keyboard-enhancements.md)
+- **关联文档**：[架构设计](../ARCHITECTURE.md)、[实现计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[ADR-0041](0041-more-configurable-global-hotkeys.md)、[ADR-0048](0048-native-reminders-immediate-settings-and-continuous-loupe.md)、[ADR-0053](0053-more-settings-scroll-and-hotkey-extensions.md)
 - **影响范围**：主窗口快捷键页的卡片分组与纵向坐标、绘制和布局测试；不改变六项热键顺序、录制/冲突/保存语义、Tab 顺序、配置或窗口尺寸
 
 ## 背景与问题

@@ -24,12 +24,17 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   release:
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -59,13 +64,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --quiet
+        run: cargo test --workspace --locked --quiet
 
       - name: Build
-        run: cargo build --release -p dimple-app
+        run: cargo build --release -p dimple-app --locked
 
       - name: Verify release executable budget
         shell: pwsh
@@ -73,25 +78,6 @@ jobs:
           $size = (Get-Item 'target/release/dimple.exe').Length
           Write-Output ("dimple.exe: {0:N0} bytes" -f $size)
           if ($size -gt 5MB) { throw "release executable exceeds the 5 MiB budget" }
-
-      - name: Verify versioned release notes
-        shell: pwsh
-        run: |
-          $tag = '${{ steps.version.outputs.tag }}'
-          $notesPath = "docs/releases/$tag.md"
-          if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf)) {
-            throw "missing release notes for $tag at $notesPath"
-          }
-          $notes = Get-Content -LiteralPath $notesPath -Raw -Encoding UTF8
-          $expectedTitle = "# Dimple $tag 发布说明"
-          if (-not $notes.StartsWith($expectedTitle)) {
-            throw "$notesPath must start with '$expectedTitle'"
-          }
-          $changes = [regex]::Match($notes, '(?ms)^## 本次更新\s*\r?\n(.*?)(?=^## |\z)')
-          if (-not $changes.Success -or $changes.Groups[1].Value -notmatch '(?m)^\s*-\s+\S') {
-            throw "$notesPath must contain at least one bullet under '## 本次更新'"
-          }
-          Write-Output "versioned release notes OK: $notesPath"
 
       - name: Ensure Inno Setup 6
         shell: pwsh

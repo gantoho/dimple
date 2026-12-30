@@ -2,8 +2,8 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC,
-    HGDIOBJ, ReleaseDC, SelectObject,
+    CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
+    SelectObject,
 };
 
 use crate::error::WinError;
@@ -88,15 +88,6 @@ pub(crate) struct OwnedBitmap {
 }
 
 impl OwnedBitmap {
-    pub(crate) fn new_compatible(source: HDC, width: i32, height: i32) -> Result<Self, WinError> {
-        // SAFETY: Width and height are validated by the caller.
-        let raw = unsafe { CreateCompatibleBitmap(source, width, height) };
-        if raw.0.is_null() {
-            return Err(WinError::last_os_error("CreateCompatibleBitmap"));
-        }
-        Ok(Self { raw })
-    }
-
     pub(crate) fn from_raw(raw: HBITMAP) -> Self {
         Self { raw }
     }

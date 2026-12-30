@@ -35,10 +35,11 @@ use dimple_win::{clipboard, ime};
 use crate::app::ui::toolbar::ToolbarUi;
 use crate::app::{
     App, CopyPayload, Effect, GraphicsFailure, MSG_CAPTURE_READY, MSG_COPY_READY, MSG_SAVE_READY,
-    MSG_WINDOW_REFINED, Phase, SaveFailure, SavingState, VK_A, VK_C, VK_D, VK_DELETE, VK_DOWN,
-    VK_ESCAPE, VK_F, VK_I, VK_LEFT, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_T, VK_UP, VK_W, VK_Y,
-    VK_Z, clamp_point, clear_pending_save_marker, io_error_summary, normalize_png_destination,
-    path_label, save_image_to_temp_with_cancel, scale_dip,
+    MSG_WINDOW_REFINED, PendingSaveOwnership, Phase, SaveFailure, SavingState, VK_A, VK_C, VK_D,
+    VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F, VK_I, VK_LEFT, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_T,
+    VK_UP, VK_W, VK_Y, VK_Z, clamp_point, clear_pending_save_marker, discard_abandoned_save_result,
+    io_error_summary, normalize_png_destination, path_label, save_image_to_temp_with_cancel,
+    scale_dip,
 };
 use crate::jobs;
 use crate::jobs::JobHandle;
@@ -1513,7 +1514,10 @@ impl App {
     /// 3.1). It is released silently — nothing is written to the clipboard
     /// or disk.
     pub(in crate::app) fn on_session_deactivated(&mut self) {
-        if !matches!(self.phase, Phase::Selecting | Phase::Editing) {
+        if !matches!(
+            self.phase,
+            Phase::Selecting | Phase::Editing | Phase::Copying | Phase::Saving
+        ) {
             return;
         }
         // While the text input is open, its input-method windows may take
@@ -1864,6 +1868,8 @@ impl App {
 
         let message_token = self.message_token;
         let pending_root = self.context.paths.data_dir.clone();
+        let ownership = PendingSaveOwnership::new();
+        let worker_ownership = ownership.clone();
         let job = match jobs::spawn_cpu(move |cancel| {
             let result = save_image_to_temp_with_cancel(
                 &cropped,
@@ -1872,7 +1878,7 @@ impl App {
                 Some(&pending_root),
             );
             let temporary = result.as_ref().ok().cloned();
-            if sender.send(result).is_ok() {
+            if sender.send(result).is_ok() && worker_ownership.worker_accepted() {
                 if let Err(error) = main_handle.post_app_message(MSG_SAVE_READY, message_token, 0) {
                     log::warn!("failed to wake UI after saving: {error}");
                 }
@@ -1894,6 +1900,7 @@ impl App {
         self.pending_save = Some(SavingState {
             receiver,
             job,
+            ownership,
             destination,
             cancel_requested: false,
             close_after_save: false,
@@ -1921,6 +1928,7 @@ impl App {
         let SavingState {
             receiver: _,
             job: _,
+            ownership: _,
             destination,
             cancel_requested,
             close_after_save,
@@ -2097,9 +2105,12 @@ impl App {
     pub(in crate::app) fn discard_pending_save(&mut self) {
         if let Some(saving) = self.pending_save.take() {
             saving.job.cancel();
-            if let Ok(Ok(temporary)) = saving.receiver.try_recv() {
-                let _ = fs::remove_file(&temporary);
-                clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
+            if saving.ownership.abandon() {
+                discard_abandoned_save_result(
+                    &saving.receiver,
+                    &self.context.paths.data_dir,
+                    "capture save",
+                );
             }
         }
     }
@@ -2136,19 +2147,19 @@ impl App {
                     );
                 }
             }
-            if let Some(saving) = self.history.pending_save.take() {
-                saving.job.cancel();
-                match saving.receiver.recv_timeout(EXIT_SAVE_GRACE) {
-                    Ok(Ok(temporary)) => {
-                        let _ = fs::remove_file(&temporary);
-                        clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
-                    }
-                    Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        log::warn!(
-                            "history save worker did not finish cleanup within the exit grace period"
-                        );
-                    }
+        }
+        if let Some(saving) = self.history.pending_save.take() {
+            saving.job.cancel();
+            match saving.receiver.recv_timeout(EXIT_SAVE_GRACE) {
+                Ok(Ok(temporary)) => {
+                    let _ = fs::remove_file(&temporary);
+                    clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    log::warn!(
+                        "history save worker did not finish cleanup within the exit grace period"
+                    );
                 }
             }
         }

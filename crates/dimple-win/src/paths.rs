@@ -16,6 +16,9 @@ fn known_folder(folder: &GUID, context: &'static str) -> Result<PathBuf, WinErro
     // SAFETY: The Known Folder ID is a static GUID. The returned PWSTR is
     // allocated by the shell and freed below with CoTaskMemFree.
     let raw = unsafe { SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None) }.context(context)?;
+    if raw.0.is_null() {
+        return Err(WinError::invalid(context));
+    }
 
     // SAFETY: SHGetKnownFolderPath returns a NUL-terminated UTF-16 string. The
     // memory stays valid until CoTaskMemFree is called below.

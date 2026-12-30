@@ -24,13 +24,13 @@ use dimple_win::app_ui::{
 use dimple_win::capture_gdi::capture_monitor;
 use dimple_win::clipboard::{self, ClipboardContent, ClipboardImageData, PublishError};
 use dimple_win::history_menu::HistoryMenuChoice;
-use dimple_win::layered::update_layered_window;
+use dimple_win::layered::LayeredWindowSurface;
 use dimple_win::monitor::{MonitorInfo, enumerate_monitors};
 use dimple_win::os::{ComApartment, cursor_position, settle_desktop_composition};
 use dimple_win::text_input;
 use dimple_win::theme::Theme;
 use dimple_win::window::{
-    KeyModifiers, Window, WindowEvent, WindowEventKind, foreground_input_anchor,
+    KeyModifiers, Window, WindowEvent, WindowEventKind, WindowHandle, foreground_input_anchor,
     foreground_paste_target, send_paste_shortcut,
 };
 use dimple_win::window_elements::focused_input_anchor;
@@ -38,9 +38,10 @@ use dimple_win::window_elements::focused_input_anchor;
 use crate::app::{
     App, Effect, MSG_CLIPBOARD_HISTORY_READY, MSG_HISTORY_ANCHOR_READY, MSG_HISTORY_BACKDROP_READY,
     MSG_HISTORY_COPY_READY, MSG_HISTORY_PREVIEW_READY, MSG_HISTORY_SAVE_READY,
-    MSG_HISTORY_THUMBNAIL_READY, Phase, SaveFailure, SaveResult, ScrollbarDrag, VK_C, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_S, VK_UP, clear_pending_save_marker,
-    io_error_summary, normalize_png_destination, save_png_bytes_to_temp_with_cancel, scale_dip,
+    MSG_HISTORY_THUMBNAIL_READY, PendingSaveOwnership, Phase, SaveFailure, SaveResult,
+    ScrollbarDrag, VK_C, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_S, VK_UP,
+    clear_pending_save_marker, discard_abandoned_save_result, io_error_summary,
+    normalize_png_destination, save_png_bytes_to_temp_with_cancel, scale_dip,
 };
 use crate::jobs;
 use crate::jobs::JobHandle;
@@ -377,7 +378,7 @@ pub(in crate::app) enum CopyHistoryEntry {
     },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::app) struct CopyHistory {
     pub(in crate::app) entries: VecDeque<CopyHistoryEntry>,
     pub(in crate::app) bytes: usize,
@@ -493,6 +494,7 @@ pub(in crate::app) struct PendingHistoryCopy {
 pub(in crate::app) struct PendingHistorySave {
     pub(in crate::app) receiver: Receiver<SaveResult>,
     pub(in crate::app) job: JobHandle,
+    pub(in crate::app) ownership: PendingSaveOwnership,
     pub(in crate::app) destination: PathBuf,
 }
 
@@ -939,6 +941,22 @@ impl App {
         let policy = self.history_retention_policy();
         let removed = self.history.store.apply_retention(&policy, now);
         if removed {
+            if self
+                .history
+                .pending_copy
+                .as_ref()
+                .is_some_and(|pending| self.history.store.index_of(&pending.key).is_none())
+            {
+                self.cancel_history_copy();
+            }
+            let pending_edit_removed = self
+                .history
+                .pending_image_edit
+                .as_ref()
+                .is_some_and(|key| self.history.store.index_of(key).is_none());
+            if pending_edit_removed {
+                self.cancel_pending_history_image_edit();
+            }
             let edit_removed = self
                 .history
                 .edit
@@ -950,6 +968,14 @@ impl App {
             if self.history.visible {
                 let previous = self.history.selected.clone();
                 self.reconcile_history_selection();
+                if self
+                    .history
+                    .pending_image_edit
+                    .as_ref()
+                    .is_some_and(|key| self.history.selected.as_ref() != Some(key))
+                {
+                    self.cancel_pending_history_image_edit();
+                }
                 if self.history.selected != previous {
                     self.reset_history_preview_view();
                     self.start_history_preview();
@@ -1491,6 +1517,14 @@ impl App {
         self.invalidate_history_panel();
     }
 
+    fn cancel_pending_history_image_edit(&mut self) {
+        if self.history.pending_image_edit.take().is_some()
+            && self.history.status == "正在准备图片编辑…"
+        {
+            self.history.status.clear();
+        }
+    }
+
     fn request_history_image_edit(&mut self, key: HistoryKey) {
         if self.exiting
             || !self.history.visible
@@ -1786,6 +1820,7 @@ impl App {
         self.cancel_history_preview();
         self.cancel_history_backdrop();
         self.cancel_history_thumbnails();
+        self.history.surface = None;
         self.history.store.clear_text_caches_except(None);
     }
 
@@ -2026,6 +2061,7 @@ impl App {
         }
         self.history.clear_confirm = false;
         self.history.store.clear();
+        self.cancel_pending_history_image_edit();
         self.history.selected = None;
         self.history.close_after_copy = false;
         self.history.scroll_drag = None;
@@ -2063,6 +2099,7 @@ impl App {
         {
             self.cancel_history_copy();
         }
+        self.cancel_pending_history_image_edit();
         self.history.clear_confirm = false;
         self.history.status.clear();
         self.reset_history_preview_view();
@@ -2823,6 +2860,7 @@ impl App {
             return;
         };
         if self.history.selected.as_ref() != Some(&key) {
+            self.cancel_pending_history_image_edit();
             self.history.selected = Some(key.clone());
             self.ensure_history_index_visible(index);
             self.reset_history_preview_view();
@@ -2893,6 +2931,8 @@ impl App {
         let worker_destination = destination.clone();
         let (sender, receiver) = mpsc::channel();
         let message_token = self.message_token;
+        let ownership = PendingSaveOwnership::new();
+        let worker_ownership = ownership.clone();
         let job = match jobs::spawn_cpu(move |cancel| {
             let result = save_png_bytes_to_temp_with_cancel(
                 png.as_slice(),
@@ -2901,7 +2941,7 @@ impl App {
                 Some(&pending_root),
             );
             let temporary = result.as_ref().ok().cloned();
-            if sender.send(result).is_ok() {
+            if sender.send(result).is_ok() && worker_ownership.worker_accepted() {
                 if let Err(error) =
                     main_handle.post_app_message(MSG_HISTORY_SAVE_READY, message_token, 0)
                 {
@@ -2924,6 +2964,7 @@ impl App {
         self.history.pending_save = Some(PendingHistorySave {
             receiver,
             job,
+            ownership,
             destination,
         });
         self.history.status = "正在保存图片…".to_owned();
@@ -3002,9 +3043,12 @@ impl App {
     pub(in crate::app) fn discard_pending_history_save(&mut self) {
         if let Some(saving) = self.history.pending_save.take() {
             saving.job.cancel();
-            if let Ok(Ok(temporary)) = saving.receiver.try_recv() {
-                let _ = fs::remove_file(&temporary);
-                clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
+            if saving.ownership.abandon() {
+                discard_abandoned_save_result(
+                    &saving.receiver,
+                    &self.context.paths.data_dir,
+                    "history save",
+                );
             }
         }
     }
@@ -3191,6 +3235,12 @@ impl App {
             .take()
             .expect("pending history copy checked above");
         if self.exiting {
+            return;
+        }
+        if self.history.store.index_of(&pending.key).is_none() {
+            self.history.close_after_copy = false;
+            self.history.status = "该历史内容已移除，未复制。".to_owned();
+            self.invalidate_history_panel();
             return;
         }
         let result = match received {
@@ -3798,7 +3848,7 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn paint_history_panel(&self) {
+    pub(in crate::app) fn paint_history_panel(&mut self) {
         let Some(handle) = self.history.handle else {
             return;
         };
@@ -3928,14 +3978,13 @@ impl App {
             };
             match render_compact_clipboard(&surface) {
                 Ok(frame) => {
-                    if let Err(error) = update_layered_window(
+                    present_history_frame(
+                        &mut self.history.surface,
                         handle,
                         &frame,
                         PointI::new(bounds.left, bounds.top),
-                        255,
-                    ) {
-                        log::warn!("failed to present compact clipboard frame: {error}");
-                    }
+                        "compact clipboard",
+                    );
                 }
                 Err(error) => log::warn!("failed to render compact clipboard frame: {error}"),
             }
@@ -4070,11 +4119,13 @@ impl App {
         };
         match render_history_panel(&surface) {
             Ok(frame) => {
-                if let Err(error) =
-                    update_layered_window(handle, &frame, PointI::new(bounds.left, bounds.top), 255)
-                {
-                    log::warn!("failed to present copy history panel frame: {error}");
-                }
+                present_history_frame(
+                    &mut self.history.surface,
+                    handle,
+                    &frame,
+                    PointI::new(bounds.left, bounds.top),
+                    "copy history panel",
+                );
             }
             Err(error) => log::warn!("failed to render copy history panel frame: {error}"),
         }
@@ -4085,8 +4136,38 @@ impl App {
         self.hide_history_panel();
         self.history.selected = None;
         self.history.scroll = 0;
+        self.history.surface = None;
         self.history.window = None;
         self.history.handle = None;
+    }
+}
+
+fn present_history_frame(
+    slot: &mut Option<LayeredWindowSurface>,
+    handle: WindowHandle,
+    frame: &Bitmap,
+    position: PointI,
+    label: &str,
+) {
+    if slot.is_none() {
+        match LayeredWindowSurface::from_frame(frame) {
+            Ok(surface) => *slot = Some(surface),
+            Err(error) => {
+                log::warn!("failed to allocate {label} layered surface: {error}");
+                return;
+            }
+        }
+    } else if let Some(surface) = slot.as_mut()
+        && let Err(error) = surface.set_frame(frame)
+    {
+        log::warn!("failed to update {label} layered surface: {error}");
+        *slot = None;
+        return;
+    }
+    if let Some(surface) = slot.as_ref()
+        && let Err(error) = surface.present(handle, position, 255)
+    {
+        log::warn!("failed to present {label} frame: {error}");
     }
 }
 

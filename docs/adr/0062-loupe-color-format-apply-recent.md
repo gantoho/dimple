@@ -3,7 +3,7 @@
 - **状态**：已接受
 - **日期**：2026-12-25
 - **决策者**：用户反馈驱动（完善颜色吸取功能），编码代理实施
-- **关联文档**：[架构设计](../ARCHITECTURE.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[Windows 兼容性规范](../WINDOWS_COMPATIBILITY.md)、[ADR-0020](0020-overlay-crosshair-and-loupe.md)、[ADR-0032](0032-loupe-zoom-and-content-pan.md)、[ADR-0048](0048-loupe-zoom-presets-and-editable-settings.md)、[ADR-0053](0053-persistent-default-annotation-style-and-settings-page.md)
+- **关联文档**：[架构设计](../ARCHITECTURE.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[Windows 兼容性规范](../WINDOWS_COMPATIBILITY.md)、[ADR-0020](0020-loupe-and-pixel-nudge.md)、[ADR-0032](0032-configurable-loupe-zoom-and-offset.md)、[ADR-0048](0048-native-reminders-immediate-settings-and-continuous-loupe.md)、[ADR-0053](0053-more-settings-scroll-and-hotkey-extensions.md)
 - **影响范围**：`dimple-render` 放大镜颜色值格式与 HSL 转换、`dimple-win` 快捷键参考、`dimple-app` 放大镜按键/取色应用/最近取色持久化与工具栏颜色面板；不改变选区/标注几何、放大镜几何与渲染管线
 
 ## 背景与问题

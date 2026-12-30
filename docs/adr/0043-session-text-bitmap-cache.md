@@ -3,7 +3,7 @@
 - **状态**：已接受
 - **日期**：2026-12-24
 - **决策者**：项目所有者提出，编码代理实施
-- **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[ADR-0022](0022-gdi-text-rasterization.md)、[ADR-0023](0023-text-edit-gdi-metrics.md)
+- **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[ADR-0022](0022-text-rasterization-matches-native-edit.md)、[ADR-0023](0023-text-bounds-use-measured-extent.md)
 - **影响范围**：`dimple-render::annotations`（新增 `TextBitmapCache` 与 `AnnotationTarget::text_bitmaps`）、`dimple-render::overlay`（`OverlayRenderer` 持有缓存并传入绘制目标）、`dimple-render::offscreen`（一次性栅格化传 `None`）、`text_raster::normalize_text` 可见性；架构与实施计划说明；不改变文本的字体、栅格化像素、颜色、位置与命中语义，也不改变复制/保存输出
 
 ## 背景与问题
@@ -23,7 +23,7 @@
 ## 理由
 
 - 复用 `ID2D1Bitmap` 才消除真正的重复成本：GDI 光栅结果原本已缓存，但每帧仍要分配 D2D 位图并复制像素。
-- 缓存挂在渲染器而非进程级：文本像素包含用户内容，且位图绑定设备；跟随会话释放同时满足空闲内存与隐私边界（[ADR-0022](0022-gdi-text-rasterization.md) 的“会话结束不保留文本像素”）。
+- 缓存挂在渲染器而非进程级：文本像素包含用户内容，且位图绑定设备；跟随会话释放同时满足空闲内存与隐私边界（[ADR-0022](0022-text-rasterization-matches-native-edit.md) 的“会话结束不保留文本像素”）。
 - 预算固定且策略简单，不需要在绘制热路径里维护访问顺序；文本图元通常很小，正常文档远低于预算。
 - 键与 `rasterize_text` 使用同一规范化与同一字号/颜色，命中即等价于重新栅格化，预览与最终输出像素保持一致。
 

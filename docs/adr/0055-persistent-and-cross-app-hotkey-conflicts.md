@@ -3,7 +3,7 @@
 - **状态**：已接受
 - **日期**：2026-12-25
 - **决策者**：用户请求
-- **关联文档**：[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[架构设计](../ARCHITECTURE.md)、[ADR-0041](0041-more-configurable-global-hotkeys.md)、[ADR-0048](0048-mobile-os-compact-window-and-native-alerts.md)
+- **关联文档**：[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[架构设计](../ARCHITECTURE.md)、[ADR-0041](0041-more-configurable-global-hotkeys.md)、[ADR-0048](0048-native-reminders-immediate-settings-and-continuous-loupe.md)
 - **影响范围**：`dimple-app::app`（冲突状态移到 App 级）、`dimple-app::features::{preferences, shell}`（持久冲突、跨程序重试/探测、提醒去重）、视觉/交互文档与测试
 
 ## 背景与问题

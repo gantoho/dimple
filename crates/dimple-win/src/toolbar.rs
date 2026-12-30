@@ -15,9 +15,9 @@ use windows::Win32::Graphics::Gdi::{
     CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
     DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
     DT_SINGLELINE, DT_VCENTER, DeleteObject, Ellipse, ExtCreatePen, FF_DONTCARE, FW_NORMAL,
-    FillRect, GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, LOGBRUSH, NULL_BRUSH, NULL_PEN,
-    OUT_DEFAULT_PRECIS, PS_ENDCAP_ROUND, PS_GEOMETRIC, PS_JOIN_ROUND, PS_SOLID, Polygon, Polyline,
-    RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    FillRect, GdiFlush, GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, LOGBRUSH, NULL_BRUSH,
+    NULL_PEN, OUT_DEFAULT_PRECIS, PS_ENDCAP_ROUND, PS_GEOMETRIC, PS_JOIN_ROUND, PS_SOLID, Polygon,
+    Polyline, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::core::PCWSTR;
 
@@ -329,10 +329,10 @@ pub fn render_toolbar(surface: &ToolbarSurface<'_>) -> Result<Bitmap, WinError> 
     let raw_bitmap =
         unsafe { CreateDIBSection(Some(screen.hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
             .context("CreateDIBSection(toolbar)")?;
+    let dib = OwnedBitmap::from_raw(raw_bitmap);
     if bits.is_null() {
         return Err(WinError::invalid("toolbar DIB bits"));
     }
-    let dib = OwnedBitmap::from_raw(raw_bitmap);
     let selected = SelectedBitmapGuard::select(memory.hdc, dib.raw)?;
     let dc = memory.hdc;
     let unit = surface.dpi as f32 / 96.0 * SS as f32;
@@ -430,6 +430,11 @@ pub fn render_toolbar(surface: &ToolbarSurface<'_>) -> Result<Bitmap, WinError> 
         .checked_mul(ss_height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| WinError::invalid("toolbar bitmap size"))?;
+    // Flush batched GDI drawing before reading the DIB directly.
+    // SAFETY: GdiFlush has no pointer preconditions.
+    unsafe {
+        let _ = GdiFlush();
+    }
     // SAFETY: The DIB has exactly ss_width * ss_height * 4 valid bytes.
     let source = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), byte_count) };
     let data = downsample(
@@ -1083,6 +1088,11 @@ fn fill_gradient_rect(
         .ss_width
         .saturating_mul(canvas.ss_height)
         .saturating_mul(4);
+    // Flush batched GDI drawing before writing the DIB directly.
+    // SAFETY: GdiFlush has no pointer preconditions.
+    unsafe {
+        let _ = GdiFlush();
+    }
     // SAFETY: The DIB owns `ss_width * ss_height` 32-bit top-down pixels and stays
     // alive for the duration of this call; painting is synchronous on the render thread.
     let pixels = unsafe { std::slice::from_raw_parts_mut(canvas.bits, byte_count) };

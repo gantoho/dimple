@@ -317,7 +317,7 @@ pub fn spawn_updater(
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
     let shell = format!("{system_root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
     let shell_wide: Vec<u16> = shell.encode_utf16().chain(std::iter::once(0)).collect();
-    let startup = STARTUPINFOW::default();
+    let startup = updater_startup_info();
     // SAFETY: The command line and application path live in NUL-terminated
     // buffers owned here for the duration of the call; the updater runs
     // detached and does not reference this process's memory.
@@ -336,10 +336,13 @@ pub fn spawn_updater(
             &mut info,
         );
         if created.is_err() {
-            // Fall back to letting CreateProcess search by command line.
+            // CreateProcessW may have modified the command-line buffer even on
+            // failure, so rebuild it before falling back to a PATH lookup.
+            let mut fallback_cmdline: Vec<u16> =
+                command.encode_utf16().chain(std::iter::once(0)).collect();
             CreateProcessW(
                 PCWSTR::null(),
-                Some(PWSTR(cmdline.as_mut_ptr())),
+                Some(PWSTR(fallback_cmdline.as_mut_ptr())),
                 None,
                 None,
                 false,
@@ -355,6 +358,13 @@ pub fn spawn_updater(
         let _ = CloseHandle(info.hThread);
     }
     Ok(())
+}
+
+fn updater_startup_info() -> STARTUPINFOW {
+    STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..STARTUPINFOW::default()
+    }
 }
 
 /// Inline PowerShell updater. Every failure path writes a short receipt and
@@ -849,6 +859,16 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn updater_startup_info_sets_structure_size() {
+        let startup = updater_startup_info();
+        assert_eq!(
+            startup.cb as usize,
+            std::mem::size_of::<STARTUPINFOW>(),
+            "CreateProcessW rejects a STARTUPINFOW with cb == 0"
+        );
     }
 
     #[test]

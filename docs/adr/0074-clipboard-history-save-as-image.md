@@ -3,7 +3,7 @@
 - **状态**：已接受
 - **日期**：2026-12-28
 - **决策者**：用户要求“剪贴板支持另存为图片”；编码代理实施
-- **关联文档**：[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[架构设计](../ARCHITECTURE.md)、[ADR-0033](0033-copy-content-history.md)、[ADR-0049](0049-history-overlay-zoom-and-context-menu.md)、[ADR-0053](0053-pin-window-visual-interaction-redesign.md)、[ADR-0057](0057-compact-clipboard-mode-and-history-performance.md)、[ADR-0070](0070-layered-copy-history-retention-and-lazy-payloads.md)、[ADR-0071](0071-rich-text-editing-and-history-image-editing.md)
+- **关联文档**：[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[架构设计](../ARCHITECTURE.md)、[ADR-0033](0033-history-side-panel.md)、[ADR-0049](0049-history-thumbnail-list-preview-zoom-and-copy-menu.md)、[ADR-0053](0053-more-settings-scroll-and-hotkey-extensions.md)、[ADR-0057](0057-compact-clipboard-mode-and-history-performance.md)、[ADR-0070](0070-history-retention-and-lazy-payloads.md)、[ADR-0071](0071-history-rich-image-edit-and-auto-paste.md)
 - **影响范围**：`dimple-win::history_menu` 的原生右键菜单项；`dimple-app` 复制历史图片另存为的 Effect、保存任务、状态反馈与退出清理；复制历史/紧凑剪贴板的右键菜单与 `Ctrl+S`；不改变截图保存、贴图保存和剪贴板发布语义
 
 ## 背景与问题

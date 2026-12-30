@@ -4,7 +4,7 @@
 - **日期**：2026-12-20
 - **决策者**：项目所有者提出（参考 JetBrains Toolbox 形态），编码代理实施
 - **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)
-- **影响范围**：`dimple-win` 主窗口样式与 DWM 圆角、`dimple-app` 窗口定位与重定位；视觉规范 §1/§2、交互规范 §7.1、README；修订 [ADR-0016](0016-compact-main-window-width.md) 中“标题栏不变”的部分
+- **影响范围**：`dimple-win` 主窗口样式与 DWM 圆角、`dimple-app` 窗口定位与重定位；视觉规范 §1/§2、交互规范 §7.1、README；修订 [ADR-0016](0016-narrow-main-window-and-center-card-content.md) 中“标题栏不变”的部分
 
 ## 背景与问题
 

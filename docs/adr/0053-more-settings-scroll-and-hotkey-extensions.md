@@ -3,7 +3,7 @@
 - **状态**：已接受
 - **日期**：2026-12-24
 - **决策者**：用户请求继续完善设置项与快捷键自定义
-- **关联文档**：[架构设计](../ARCHITECTURE.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[ADR-0041](0041-more-configurable-global-hotkeys.md)、[ADR-0047](0047-mobile-os-style-main-window.md)、[ADR-0048](0048-mobile-os-compact-window-and-native-alerts.md)
+- **关联文档**：[架构设计](../ARCHITECTURE.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[ADR-0041](0041-more-configurable-global-hotkeys.md)、[ADR-0047](0047-mobile-os-style-main-window.md)、[ADR-0048](0048-native-reminders-immediate-settings-and-continuous-loupe.md)
 - **影响范围**：`dimple-app::config`（新增配置字段与归一化）、`dimple-app` 热点/设置/历史/贴图切片、`dimple-win::app_ui`（快捷键页第六行、设置页五组十一行与纵向滚动）、`dimple-win::tray`、`dimple-win::shortcuts`、规范文档
 
 ## 背景与问题

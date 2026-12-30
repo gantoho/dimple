@@ -21,9 +21,10 @@ use windows::Win32::Graphics::Gdi::{
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS,
     DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteObject,
     DrawTextW, Ellipse, ExtCreatePen, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, GdiAlphaBlend,
-    GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, IntersectClipRect, LOGBRUSH, NULL_BRUSH,
-    NULL_PEN, OUT_DEFAULT_PRECIS, PS_ENDCAP_ROUND, PS_GEOMETRIC, PS_JOIN_ROUND, PS_SOLID, Polyline,
-    RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    GdiFlush, GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, IntersectClipRect, LOGBRUSH,
+    NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PS_ENDCAP_ROUND, PS_GEOMETRIC, PS_JOIN_ROUND,
+    PS_SOLID, Polyline, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::core::PCWSTR;
 
@@ -1399,10 +1400,10 @@ impl DibCanvas {
             CreateDIBSection(Some(screen.hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
         }
         .context("CreateDIBSection(app ui)")?;
+        let dib = OwnedBitmap::from_raw(raw);
         if bits.is_null() {
             return Err(WinError::invalid("app ui DIB bits"));
         }
-        let dib = OwnedBitmap::from_raw(raw);
         let selection = SelectedBitmapGuard::select(memory.hdc, dib.raw)?;
         let mut canvas = Self {
             selection: Some(selection),
@@ -1611,6 +1612,12 @@ impl DibCanvas {
     }
 
     fn pixels(&self) -> &[u8] {
+        // Flush batched GDI drawing before reading the DIB directly.
+        // SAFETY: GdiFlush has no pointer preconditions and drains the calling
+        // thread's batched GDI output.
+        unsafe {
+            let _ = GdiFlush();
+        }
         let byte_count = (self.ss_width as usize)
             .saturating_mul(self.ss_height as usize)
             .saturating_mul(4);

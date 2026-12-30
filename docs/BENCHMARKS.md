@@ -90,6 +90,17 @@ $p = Get-Process dimple; [math]::Round($p.PrivateMemorySize64 / 1MB, 1)
 `GetClipboardSequenceNumber`），结构与上文一致；合成键含约 10–50 ms 节拍误差，
 真人热键只会更快。
 
+## 贴图性能优化微基准（2026-12-30）
+
+同一参考机 release 构建下，对 `1920×1080` 源图 + `18px` 贴图阴影帧（`render_pin_frame`）交替采样 20 次：
+
+| 实现 | P50 | P95 |
+| --- | --- | --- |
+| 优化前逐像素边界判断 | 2.79 ms | 2.92 ms |
+| 优化后整行拷贝 + 边缘环阴影 | 1.84 ms | 2.08 ms |
+
+分层窗口复用（`LayeredWindowSurface`）使贴图、工具栏和历史浮层的重绘不再每次创建 DIB/内存 DC；贴图透明度调整仅调用 `UpdateLayeredWindow`（不再复制整帧，4K 贴图每档约省去 33 MB 拷贝）。GDI 抓屏改为 DIB section 直接写入，去掉兼容位图与 `GetDIBits` 中间步骤。真实桌面下的热键→遮罩与拖动帧率仍按上方方法在实机复测后记录。
+
 ## 备注
 
 - 抓屏→剪贴板基线包含：框选释放后 Enter 触发、最终图栅格化（含标注）、PNG 编码、DIBV5 发布、剪贴板序号写入，且不覆盖已变化的剪贴板。

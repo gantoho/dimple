@@ -1,6 +1,7 @@
 //! Toolbar control layout and hit-testing helpers.
 
 use dimple_core::{PointI, RectI};
+use dimple_win::layered::LayeredWindowSurface;
 use dimple_win::toolbar::ToolbarIcon;
 use dimple_win::window::{Window, WindowHandle};
 
@@ -133,6 +134,8 @@ pub(in crate::app) struct BuiltPanelLayout {
 pub(in crate::app) struct ToolbarUi {
     pub(in crate::app) _window: Window,
     pub(in crate::app) handle: WindowHandle,
+    /// Reusable layered DIB for hover and drag repaints.
+    pub(in crate::app) surface: LayeredWindowSurface,
     pub(in crate::app) buttons: Vec<ToolbarButton>,
     pub(in crate::app) panel: Option<ToolbarPanelLayout>,
     pub(in crate::app) pressed: Option<ToolbarHit>,

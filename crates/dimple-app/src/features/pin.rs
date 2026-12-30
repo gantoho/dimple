@@ -14,7 +14,7 @@ use dimple_render::{
     decode_png_scaled, encode_png, render_rich_text_pin, render_text_pin, scale_bitmap,
 };
 use dimple_win::clipboard::{ClipboardContent, ClipboardImageData, PublishError};
-use dimple_win::layered::update_layered_window;
+use dimple_win::layered::LayeredWindowSurface;
 use dimple_win::monitor::{MonitorInfo, enumerate_monitors};
 use dimple_win::os::{ComApartment, cursor_position, mouse_drag_threshold};
 use dimple_win::window::{
@@ -25,8 +25,9 @@ use dimple_win::{clipboard, pin};
 
 use crate::app::{
     App, CopyPayload, CopyResult, Effect, MSG_PIN_CLIPBOARD_READY, MSG_PIN_COPY_READY,
-    MSG_PIN_SAVE_READY, MSG_PIN_ZOOM_READY, Phase, SaveFailure, SaveResult, VK_0, VK_C, VK_D, VK_E,
-    VK_S, clamp_point, clear_pending_save_marker, io_error_summary, normalize_png_destination,
+    MSG_PIN_SAVE_READY, MSG_PIN_ZOOM_READY, PendingSaveOwnership, Phase, SaveFailure, SaveResult,
+    VK_0, VK_C, VK_D, VK_E, VK_S, clamp_point, clear_pending_save_marker,
+    discard_abandoned_save_result, io_error_summary, normalize_png_destination,
     save_image_to_temp_with_cancel, scale_dip,
 };
 use crate::jobs;
@@ -103,9 +104,10 @@ pub(in crate::app) struct PinState {
     pub(in crate::app) rich_text: Option<Arc<RichTextDoc>>,
     /// Pixel identity for image pins; used to skip already-pinned history items.
     pub(in crate::app) fingerprint: Option<ImageFingerprint>,
-    /// Last shadow-composited frame submitted to the layered window. Kept so
-    /// opacity changes only update the window's constant alpha.
-    pub(in crate::app) frame: Bitmap,
+    /// Reusable layered DIB holding the shadow-composited frame. Opacity and
+    /// position updates present through it without allocating a new DIB or
+    /// copying the frame again.
+    pub(in crate::app) surface: LayeredWindowSurface,
     pub(in crate::app) zoom_percent: i32,
     pub(in crate::app) opacity_percent: i32,
     pub(in crate::app) display_size: SizeU,
@@ -165,6 +167,7 @@ pub(in crate::app) enum PinCreateOutcome {
 pub(in crate::app) struct PendingPinSave {
     pub(in crate::app) receiver: Receiver<SaveResult>,
     pub(in crate::app) job: JobHandle,
+    pub(in crate::app) ownership: PendingSaveOwnership,
     pub(in crate::app) destination: PathBuf,
 }
 
@@ -675,14 +678,8 @@ impl App {
             .or_else(|| monitors.first());
         let dpi = monitor.map(|monitor| monitor.dpi.max(96)).unwrap_or(96);
         let padding = pin_shadow_padding(dpi);
-        let scaled = if width == source.width() && height == source.height() {
-            source.as_ref().clone()
-        } else {
-            scale_bitmap(source.as_ref(), width, height)
-                .map_err(|error| format!("无法缩放贴图：{error}"))?
-        };
         let (frame, padding) =
-            pin::render_pin_frame(&scaled, padding).map_err(|error| error.to_string())?;
+            render_pin_frame_for_source(source.as_ref(), width, height, padding)?;
         let display_size = SizeU::new(width, height);
         let frame_pos = PointI::new(
             position.x.saturating_sub(padding),
@@ -715,7 +712,10 @@ impl App {
         .map_err(|error| error.to_string())?;
         let handle = window.handle();
         let opacity = crate::config::normalize_pin_opacity(self.context.config.pin_opacity);
-        update_layered_window(handle, &frame, frame_pos, pin_constant_alpha(opacity))
+        let surface =
+            LayeredWindowSurface::from_frame(&frame).map_err(|error| error.to_string())?;
+        surface
+            .present(handle, frame_pos, pin_constant_alpha(opacity))
             .map_err(|error| error.to_string())?;
         handle.show_inactive();
         self.pin_ui.pins.push(PinState {
@@ -726,7 +726,7 @@ impl App {
             text,
             rich_text,
             fingerprint,
-            frame,
+            surface,
             zoom_percent: zoom,
             opacity_percent: opacity,
             display_size,
@@ -836,10 +836,14 @@ impl App {
                             .y
                             .saturating_add(cursor.y.saturating_sub(drag.cursor_origin.y)),
                     );
-                    pin.position = new_position;
-                    let bounds =
-                        pin_frame_bounds(new_position, pin.display_size, pin.shadow_padding);
-                    let _ = pin.handle.move_to(bounds);
+                    if new_position != pin.position {
+                        pin.position = new_position;
+                        let frame_position = PointI::new(
+                            new_position.x.saturating_sub(pin.shadow_padding),
+                            new_position.y.saturating_sub(pin.shadow_padding),
+                        );
+                        let _ = pin.handle.move_to_position(frame_position);
+                    }
                     return;
                 }
                 let rect = pin_image_rect(pin);
@@ -1065,17 +1069,17 @@ impl App {
         let job = jobs::spawn_cpu(move |cancel| {
             let result = (|| -> Result<PinZoomFrame, String> {
                 let _com = ComApartment::initialize().map_err(|error| error.to_string())?;
-                let scaled = if width == source.width() && height == source.height() {
-                    source.as_ref().clone()
+                let (frame, padding) = if width == source.width() && height == source.height() {
+                    pin::render_pin_frame(source.as_ref(), padding)
+                        .map_err(|error| error.to_string())?
                 } else {
-                    scale_bitmap(source.as_ref(), width, height)
-                        .map_err(|error| format!("无法缩放贴图：{error}"))?
+                    let scaled = scale_bitmap(source.as_ref(), width, height)
+                        .map_err(|error| format!("无法缩放贴图：{error}"))?;
+                    if cancel.is_cancelled() {
+                        return Err("缩放已取消".to_owned());
+                    }
+                    pin::render_pin_frame(&scaled, padding).map_err(|error| error.to_string())?
                 };
-                if cancel.is_cancelled() {
-                    return Err("缩放已取消".to_owned());
-                }
-                let (frame, padding) =
-                    pin::render_pin_frame(&scaled, padding).map_err(|error| error.to_string())?;
                 Ok(PinZoomFrame { frame, padding })
             })();
             if sender.send(result).is_ok()
@@ -1156,9 +1160,20 @@ impl App {
         );
         let handle = self.pin_ui.pins[index].handle;
         let opacity = self.pin_ui.pins[index].opacity_percent;
-        if let Err(error) =
-            update_layered_window(handle, &frame.frame, frame_pos, pin_constant_alpha(opacity))
-        {
+        let result = {
+            let pin = &mut self.pin_ui.pins[index];
+            let result = pin.surface.set_frame(&frame.frame).and_then(|()| {
+                pin.surface
+                    .present(handle, frame_pos, pin_constant_alpha(opacity))
+            });
+            if result.is_err()
+                && let Err(rollback) = rebuild_pin_surface_frame(pin)
+            {
+                log::warn!("failed to restore pin surface after zoom failure: {rollback}");
+            }
+            result
+        };
+        if let Err(error) = result {
             self.pin_operation_failed(&format!("无法缩放贴图：{error}"));
             return;
         }
@@ -1167,7 +1182,6 @@ impl App {
         pin.display_size = target.display_size;
         pin.shadow_padding = frame.padding;
         pin.position = position;
-        pin.frame = frame.frame;
     }
 
     /// Zoom currently requested for a pin: the queued target wins over the
@@ -1211,15 +1225,10 @@ impl App {
             position.x.saturating_sub(padding),
             position.y.saturating_sub(padding),
         );
-        let handle = self.pin_ui.pins[index].handle;
-        update_layered_window(
-            handle,
-            &self.pin_ui.pins[index].frame,
-            frame_pos,
-            pin_constant_alpha(opacity),
-        )
-        .map_err(|error| error.to_string())?;
         let pin = &mut self.pin_ui.pins[index];
+        pin.surface
+            .present(pin.handle, frame_pos, pin_constant_alpha(opacity))
+            .map_err(|error| error.to_string())?;
         pin.opacity_percent = opacity;
         Ok(())
     }
@@ -1271,35 +1280,34 @@ impl App {
                 return;
             }
         };
-        let scaled = if width == source.width() && height == source.height() {
-            source.as_ref().clone()
-        } else {
-            match scale_bitmap(source.as_ref(), width, height) {
-                Ok(bitmap) => bitmap,
+        let (frame, padding) =
+            match render_pin_frame_for_source(source.as_ref(), width, height, new_padding) {
+                Ok(frame) => frame,
                 Err(error) => {
-                    log::warn!("pin geometry refresh failed to scale: {error}");
+                    log::warn!("pin geometry refresh failed to render frame: {error}");
                     return;
                 }
-            }
-        };
-        let (frame, padding) = match pin::render_pin_frame(&scaled, new_padding) {
-            Ok(frame) => frame,
-            Err(error) => {
-                log::warn!("pin geometry refresh failed to render frame: {error}");
-                return;
-            }
-        };
+            };
         let frame_pos = PointI::new(
             new_position.x.saturating_sub(padding),
             new_position.y.saturating_sub(padding),
         );
         let handle = self.pin_ui.pins[index].handle;
-        if let Err(error) = update_layered_window(
-            handle,
-            &frame,
-            frame_pos,
-            pin_constant_alpha(self.pin_ui.pins[index].opacity_percent),
-        ) {
+        let opacity = pin_constant_alpha(self.pin_ui.pins[index].opacity_percent);
+        let result = {
+            let pin = &mut self.pin_ui.pins[index];
+            let result = pin
+                .surface
+                .set_frame(&frame)
+                .and_then(|()| pin.surface.present(handle, frame_pos, opacity));
+            if result.is_err()
+                && let Err(rollback) = rebuild_pin_surface_frame(pin)
+            {
+                log::warn!("failed to restore pin surface after geometry failure: {rollback}");
+            }
+            result
+        };
+        if let Err(error) = result {
             log::warn!("pin geometry refresh failed to update layered window: {error}");
             let _ = handle.move_to(pin_frame_bounds(
                 new_position,
@@ -1315,7 +1323,6 @@ impl App {
         pin.shadow_padding = padding;
         pin.drag = None;
         pin.resize = None;
-        pin.frame = frame;
     }
 
     /// Opens an image pin in the existing single-session annotation editor.
@@ -1926,6 +1933,8 @@ impl App {
         let pending_root = self.context.paths.data_dir.clone();
         let (sender, receiver) = mpsc::channel();
         let message_token = self.message_token;
+        let ownership = PendingSaveOwnership::new();
+        let worker_ownership = ownership.clone();
         let job = match jobs::spawn_cpu(move |cancel| {
             let result = save_image_to_temp_with_cancel(
                 source.as_ref(),
@@ -1934,7 +1943,7 @@ impl App {
                 Some(&pending_root),
             );
             let temporary = result.as_ref().ok().cloned();
-            if sender.send(result).is_ok() {
+            if sender.send(result).is_ok() && worker_ownership.worker_accepted() {
                 if let Err(error) =
                     main_handle.post_app_message(MSG_PIN_SAVE_READY, message_token, 0)
                 {
@@ -1954,6 +1963,7 @@ impl App {
         self.pin_ui.pending_save = Some(PendingPinSave {
             receiver,
             job,
+            ownership,
             destination,
         });
     }
@@ -1977,6 +1987,7 @@ impl App {
         let PendingPinSave {
             receiver: _,
             job: _,
+            ownership: _,
             destination,
         } = saving;
         match result {
@@ -2040,14 +2051,25 @@ impl App {
         );
         let handle = self.pin_ui.pins[index].handle;
         let opacity = self.pin_ui.pins[index].opacity_percent;
-        update_layered_window(handle, &frame, frame_pos, pin_constant_alpha(opacity))
-            .map_err(|error| error.to_string())?;
+        let result = {
+            let pin = &mut self.pin_ui.pins[index];
+            let result = pin.surface.set_frame(&frame).and_then(|()| {
+                pin.surface
+                    .present(handle, frame_pos, pin_constant_alpha(opacity))
+            });
+            if result.is_err()
+                && let Err(rollback) = rebuild_pin_surface_frame(pin)
+            {
+                log::warn!("failed to restore pin surface after edit failure: {rollback}");
+            }
+            result
+        };
+        result.map_err(|error| error.to_string())?;
         let pin = &mut self.pin_ui.pins[index];
         pin.source = source;
         pin.text = None;
         pin.rich_text = None;
         pin.fingerprint = Some(bitmap_fingerprint(&pin.source));
-        pin.frame = frame;
         pin.zoom_percent = PIN_DEFAULT_ZOOM;
         pin.display_size = display_size;
         pin.position = position;
@@ -2071,6 +2093,8 @@ impl App {
         let Some(index) = self.history.store.index_of(&state.key) else {
             return Err("原复制历史图片已不存在".to_owned());
         };
+        let store_snapshot = self.history.store.clone();
+        let selected_snapshot = self.history.selected.clone();
         let png = encode_png(&image).map_err(|error| error.to_string())?;
         if png.len() > HISTORY_TRANSIENT_MAX_BYTES {
             return Err("编辑后的图片过大，超出当前会话临时内存预算。".to_owned());
@@ -2109,6 +2133,13 @@ impl App {
         self.reset_history_preview_view();
         self.apply_copy_history_retention(now_unix_seconds());
         if self.history.store.index_of(&new_key).is_none() {
+            self.history.store = store_snapshot;
+            self.history.selected = selected_snapshot;
+            self.reset_history_preview_view();
+            if self.history.visible {
+                self.start_history_preview();
+            }
+            self.invalidate_history_panel();
             return Err("编辑后的图片过大，超出当前会话临时预算，未保留".to_owned());
         }
         self.persist_copy_history();
@@ -2122,9 +2153,12 @@ impl App {
     pub(in crate::app) fn discard_pending_pin_save(&mut self) {
         if let Some(saving) = self.pin_ui.pending_save.take() {
             saving.job.cancel();
-            if let Ok(Ok(temporary)) = saving.receiver.try_recv() {
-                let _ = fs::remove_file(&temporary);
-                clear_pending_save_marker(&self.context.paths.data_dir, &temporary);
+            if saving.ownership.abandon() {
+                discard_abandoned_save_result(
+                    &saving.receiver,
+                    &self.context.paths.data_dir,
+                    "pin save",
+                );
             }
         }
     }
@@ -2481,6 +2515,49 @@ pub(in crate::app) fn pin_resize_target_zoom(resize: PinResize, cursor: PointI) 
     };
     let ratio = ratio.clamp(0.01, 20.0);
     ((f64::from(resize.start_zoom) * ratio).round() as i32).clamp(PIN_ZOOM_MIN, PIN_ZOOM_MAX)
+}
+
+/// Renders the shadow-composited frame for a pin at its display size, avoiding
+/// a full source clone when the display size already matches the source.
+fn render_pin_frame_for_source(
+    source: &Bitmap,
+    width: u32,
+    height: u32,
+    padding: i32,
+) -> Result<(Bitmap, i32), String> {
+    if width == source.width() && height == source.height() {
+        pin::render_pin_frame(source, padding).map_err(|error| error.to_string())
+    } else {
+        let scaled = scale_bitmap(source, width, height)
+            .map_err(|error| format!("无法缩放贴图：{error}"))?;
+        pin::render_pin_frame(&scaled, padding).map_err(|error| error.to_string())
+    }
+}
+
+/// Rebuilds and presents the pin's current on-screen frame after a failed
+/// layered update, keeping the visible window consistent with the committed
+/// PinState without retaining a second full-frame copy for every pin.
+fn rebuild_pin_surface_frame(pin: &mut PinState) -> Result<(), String> {
+    let (frame, padding) = render_pin_frame_for_source(
+        pin.source.as_ref(),
+        pin.display_size.width,
+        pin.display_size.height,
+        pin.shadow_padding,
+    )?;
+    let frame_pos = PointI::new(
+        pin.position.x.saturating_sub(padding),
+        pin.position.y.saturating_sub(padding),
+    );
+    pin.surface
+        .set_frame(&frame)
+        .map_err(|error| error.to_string())?;
+    pin.surface
+        .present(
+            pin.handle,
+            frame_pos,
+            pin_constant_alpha(pin.opacity_percent),
+        )
+        .map_err(|error| error.to_string())
 }
 
 pub(in crate::app) fn pin_frame_bounds(

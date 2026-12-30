@@ -2979,6 +2979,98 @@ fn history_image_edit_commit_replaces_merges_and_preserves_pin() {
 }
 
 #[test]
+fn history_delete_and_clear_cancel_pending_image_edit() {
+    let (mut app, dir) = app_for_update_test("history-delete-clear-pending-edit");
+    app.history.store.record(history_text("first"));
+    app.history.store.record(history_text("second"));
+    let first_key = history_text_key("first");
+    app.history.selected = Some(first_key.clone());
+    app.history.pending_image_edit = Some(first_key.clone());
+    app.history.status = "正在准备图片编辑…".to_owned();
+    app.delete_history_selected();
+    assert!(app.history.pending_image_edit.is_none());
+    assert!(app.history.status.is_empty());
+    assert_eq!(app.history.store.len(), 1);
+
+    let remaining_key = app.history.store.key_at(0).expect("remaining key");
+    app.history.selected = Some(remaining_key.clone());
+    app.history.pending_image_edit = Some(remaining_key);
+    app.history.status = "正在准备图片编辑…".to_owned();
+    app.on_history_clear_action();
+    app.on_history_clear_action();
+    assert!(app.history.store.is_empty());
+    assert!(app.history.pending_image_edit.is_none());
+    assert!(app.history.status.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_retention_cancels_pending_copy_and_edit_for_removed_entry() {
+    let (mut app, dir) = app_for_update_test("history-retention-pending-copy");
+    let now = now_unix_seconds();
+    let old_key = history_text_key("old");
+    app.history
+        .store
+        .record(history_text_at("old", now - 40 * 80_000));
+    app.history.pending_image_edit = Some(old_key.clone());
+    app.history.status = "正在准备图片编辑…".to_owned();
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    let job = crate::jobs::spawn_cpu(|_| {}).expect("spawn dummy copy job");
+    app.history.pending_copy = Some(PendingHistoryCopy {
+        receiver,
+        job,
+        key: old_key,
+        sequence: 1,
+    });
+    assert!(app.apply_copy_history_retention(now));
+    assert!(app.history.store.is_empty());
+    assert!(app.history.pending_copy.is_none());
+    assert!(!app.history.close_after_copy);
+    assert!(app.history.pending_image_edit.is_none());
+    assert!(app.history.status.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn history_copy_result_is_rejected_after_target_entry_is_removed() {
+    let (mut app, dir) = app_for_update_test("history-copy-removed");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender
+        .send(Ok((Vec::new(), Arc::new(Vec::new()))))
+        .expect("queue copy result");
+    let job = crate::jobs::spawn_cpu(|_| {}).expect("spawn dummy copy job");
+    app.history.pending_copy = Some(PendingHistoryCopy {
+        receiver,
+        job,
+        key: history_text_key("gone"),
+        sequence: 1,
+    });
+    app.history.close_after_copy = true;
+    app.on_history_copy_ready();
+    assert!(app.history.pending_copy.is_none());
+    assert!(!app.history.close_after_copy);
+    assert_eq!(app.history.status, "该历史内容已移除，未复制。");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pending_save_ownership_handshake_assigns_cleanup_to_one_side() {
+    let ownership = PendingSaveOwnership::new();
+    assert!(ownership.worker_accepted());
+    assert!(
+        ownership.abandon(),
+        "UI must drain a result accepted by worker"
+    );
+
+    let ownership = PendingSaveOwnership::new();
+    assert!(
+        !ownership.abandon(),
+        "worker must clean up an abandoned result"
+    );
+    assert!(!ownership.worker_accepted());
+}
+
+#[test]
 fn history_storage_and_retention_options_default_and_step() {
     use crate::config::{
         DEFAULT_HISTORY_RETENTION_DAYS, DEFAULT_HISTORY_STORAGE_MB, HISTORY_RETENTION_OPTIONS_DAYS,

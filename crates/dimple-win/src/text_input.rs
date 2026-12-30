@@ -883,6 +883,25 @@ impl TextInput {
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
             let previous =
                 SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass_proc as *const () as isize);
+            if previous == 0 {
+                let error = WinError::last_os_error("SetWindowLongPtrW(text input)");
+                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let key_brush = (*state).key_brush;
+                let font = (*state).font;
+                drop(Box::from_raw(state));
+                let _ = DestroyWindow(hwnd);
+                let _ = DeleteObject(HGDIOBJ(key_brush.0));
+                let _ = DeleteObject(HGDIOBJ(font.0));
+                ACTIVE_COLORS.with(|colors| {
+                    if colors
+                        .get()
+                        .is_some_and(|(brush, _, _)| brush == key_brush.0 as usize)
+                    {
+                        colors.set(None);
+                    }
+                });
+                return Err(error);
+            }
             let previous: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
                 std::mem::transmute(previous);
             (*state).original = Some(previous);
@@ -1012,6 +1031,25 @@ impl TextInput {
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
             let previous =
                 SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass_proc as *const () as isize);
+            if previous == 0 {
+                let error = WinError::last_os_error("SetWindowLongPtrW(text input box)");
+                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let key_brush = (*state).key_brush;
+                let font = (*state).font;
+                drop(Box::from_raw(state));
+                let _ = DestroyWindow(hwnd);
+                let _ = DeleteObject(HGDIOBJ(key_brush.0));
+                let _ = DeleteObject(HGDIOBJ(font.0));
+                ACTIVE_COLORS.with(|colors| {
+                    if colors
+                        .get()
+                        .is_some_and(|(brush, _, _)| brush == key_brush.0 as usize)
+                    {
+                        colors.set(None);
+                    }
+                });
+                return Err(error);
+            }
             let previous: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
                 std::mem::transmute(previous);
             (*state).original = Some(previous);
@@ -1148,22 +1186,27 @@ impl TextInput {
         if self.state.is_null() {
             return Ok(());
         }
-        ACTIVE_COLORS.with(|colors| colors.set(None));
+        // SAFETY: `self.state` is non-null and owned by this struct until it is
+        // freed below.
+        let key_brush = unsafe { (*self.state).key_brush };
+        ACTIVE_COLORS.with(|colors| {
+            if colors
+                .get()
+                .is_some_and(|(brush, _, _)| brush == key_brush.0 as usize)
+            {
+                colors.set(None);
+            }
+        });
         // SAFETY: Both handles are owned by this struct; the subclass state is
         // freed only after the window no longer references it. The original
         // procedure is restored before destruction so no message reaches the
         // subclass after its state is released.
         unsafe {
             let original = (*self.state).original;
-            let _ = SetWindowLongPtrW(
-                self.hwnd,
-                GWLP_WNDPROC,
-                original
-                    .map(|procedure| procedure as usize as isize)
-                    .unwrap_or(0),
-            );
+            if let Some(procedure) = original {
+                let _ = SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, procedure as usize as isize);
+            }
             let result = DestroyWindow(self.hwnd).context("DestroyWindow(text input)");
-            let key_brush = (*self.state).key_brush;
             let font = (*self.state).font;
             drop(Box::from_raw(self.state));
             self.state = std::ptr::null_mut();

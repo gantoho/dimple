@@ -3,7 +3,7 @@
 - **状态**：已接受（固定底部右侧锚定由 [ADR-0061](0061-compact-clipboard-anchor-near-input.md) 修订为跟随输入锚点弹出，保留鼠标/无锚点时的右下角回退；无锚点时优先鼠标所在显示器由 [ADR-0069](0069-history-persistence-active-monitor-and-edit-writeback.md) 修订；全屏历史超采样阈值从 `1,200,000` 恢复为 `3,000,000` 由 [ADR-0078](0078-history-overlay-text-quality-and-rich-preview-fit.md) 修订以修复 1080p 文字/按钮锯齿，其余性能优化保留）
 - **日期**：2026-12-25
 - **决策者**：用户请求
-- **关联文档**：[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[ADR-0035](0035-copy-history-overlay.md)、[ADR-0049](0049-history-thumbnail-list-preview-zoom-and-copy-menu.md)、[ADR-0053](0053-more-settings-scroll-and-hotkey-extensions.md)、[ADR-0056](0056-clipboard-history-and-rich-text.md)
+- **关联文档**：[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[ADR-0035](0035-fullscreen-history-overlay.md)、[ADR-0049](0049-history-thumbnail-list-preview-zoom-and-copy-menu.md)、[ADR-0053](0053-more-settings-scroll-and-hotkey-extensions.md)、[ADR-0056](0056-clipboard-history-and-rich-text.md)
 - **影响范围**：`dimple-app`（配置、设置应用、历史浮层打开/定位/命中/复制/缩略图）、`dimple-win`（紧凑面板布局与渲染、全屏历史渲染性能）、`dimple-core`（无变化）
 
 ## 背景与问题

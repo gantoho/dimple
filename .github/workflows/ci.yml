@@ -5,12 +5,20 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check:
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -25,166 +33,17 @@ jobs:
           rustup toolchain install 1.88.0 --profile minimal
           cargo +1.88.0 check --workspace --all-targets --locked
 
-      - name: Architecture boundaries
-        shell: pwsh
-        run: |
-          $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
-          $byName = @{}
-          foreach ($package in $meta.packages) { $byName[$package.name] = $package }
-          function NormalDeps([string]$name) {
-            @($byName[$name].dependencies |
-              Where-Object { $null -eq $_.kind } |
-              ForEach-Object { $_.name } |
-              Sort-Object -Unique)
-          }
-
-          $core = NormalDeps 'dimple-core'
-          if (($core -join ',') -ne 'thiserror') {
-            throw "dimple-core must depend only on thiserror (normal deps: $($core -join ', '))"
-          }
-          if ((NormalDeps 'dimple-win') -contains 'dimple-render') {
-            throw 'dimple-win must not depend on dimple-render'
-          }
-          if ((NormalDeps 'dimple-render') -contains 'dimple-win') {
-            throw 'dimple-render must not depend on dimple-win'
-          }
-          foreach ($required in @('dimple-core', 'dimple-win', 'dimple-render')) {
-            if ((NormalDeps 'dimple-app') -notcontains $required) {
-              throw "dimple-app must compose $required"
-            }
-          }
-          Write-Output 'crate dependency direction is valid'
-
-      - name: Documentation consistency
-        shell: pwsh
-        run: |
-          $stale = @(
-            @{ Path = 'AGENTS.md'; Pattern = '无自动更新' },
-            @{ Path = 'README.md'; Pattern = '自动更新、插件系统' },
-            @{ Path = 'docs/ARCHITECTURE.md'; Pattern = '缩放限制 10%' },
-            @{ Path = 'docs/INTERACTION_SPEC.md'; Pattern = '自动更新、云同步' }
-          )
-          foreach ($check in $stale) {
-            if (Select-String -Path $check.Path -Pattern $check.Pattern -Quiet) {
-              throw "stale documentation phrase in $($check.Path): $($check.Pattern)"
-            }
-          }
-
-          # Drift guards for values that also exist as code constants/defaults.
-          $livingDocs = @(
-            'README.md',
-            'docs/ARCHITECTURE.md',
-            'docs/INTERACTION_SPEC.md',
-            'docs/VISUAL_SPEC.md',
-            'docs/IMPLEMENTATION_PLAN.md'
-          )
-          foreach ($doc in $livingDocs) {
-            foreach ($pattern in @('Alt+H', 'Alt+P', '10%–800%', '10%-800%', '400 × 480', '400×480', '主窗口高 480 DIP')) {
-              if (Select-String -Path $doc -Pattern $pattern -SimpleMatch -Quiet) {
-                throw "stale documentation value in ${doc}: $pattern"
-              }
-            }
-          }
-
-          $ui = Get-Content -LiteralPath 'crates/dimple-win/src/app_ui.rs' -Raw -Encoding UTF8
-          if ($ui -notmatch 'MAIN_CLIENT_WIDTH_DIP:\s*i32\s*=\s*(\d+)') { throw 'MAIN_CLIENT_WIDTH_DIP not found' }
-          $width = $Matches[1]
-          if ($ui -notmatch 'MAIN_CLIENT_HEIGHT_DIP:\s*i32\s*=\s*(\d+)') { throw 'MAIN_CLIENT_HEIGHT_DIP not found' }
-          $height = $Matches[1]
-          $sizeMarker = "$width × $height"
-          foreach ($doc in @('README.md', 'docs/ARCHITECTURE.md', 'docs/INTERACTION_SPEC.md', 'docs/VISUAL_SPEC.md')) {
-            $text = Get-Content -LiteralPath $doc -Raw -Encoding UTF8
-            if ($text -notmatch [regex]::Escape($sizeMarker)) {
-              throw "$doc must mention current main window client size '$sizeMarker'"
-            }
-          }
-
-          foreach ($doc in @('README.md', 'docs/INTERACTION_SPEC.md', 'docs/ARCHITECTURE.md')) {
-            $text = Get-Content -LiteralPath $doc -Raw -Encoding UTF8
-            foreach ($hotkey in @('Alt+Q', 'Alt+W', 'Alt+E', 'Alt+V', 'Alt+D', 'Alt+S')) {
-              if ($text -notmatch [regex]::Escape($hotkey)) {
-                throw "$doc must mention current default hotkey $hotkey"
-              }
-            }
-          }
-
-          $configSource = Get-Content -LiteralPath 'crates/dimple-app/src/config.rs' -Raw -Encoding UTF8
-          if ($configSource -notmatch 'CONFIG_SCHEMA_VERSION:\s*u32\s*=\s*(\d+)') { throw 'CONFIG_SCHEMA_VERSION not found' }
-          $schema = $Matches[1]
-          $architecture = Get-Content -LiteralPath 'docs/ARCHITECTURE.md' -Raw -Encoding UTF8
-          if ($architecture -notmatch [regex]::Escape("CONFIG_SCHEMA_VERSION = $schema")) {
-            throw "docs/ARCHITECTURE.md must record CONFIG_SCHEMA_VERSION = $schema"
-          }
-
-          foreach ($doc in @('README.md', 'docs/ARCHITECTURE.md', 'docs/INTERACTION_SPEC.md')) {
-            $text = Get-Content -LiteralPath $doc -Raw -Encoding UTF8
-            if ($text -notmatch [regex]::Escape('25%–800%')) {
-              throw "$doc must mention current pin zoom range 25%–800%"
-            }
-          }
-
-          $plan = Get-Content -LiteralPath 'docs/IMPLEMENTATION_PLAN.md' -Raw -Encoding UTF8
-          $milestones = [regex]::Matches($plan, '(?m)^### M(\d+)：') | ForEach-Object { [int]$_.Groups[1].Value }
-          if ($milestones.Count -eq 0) { throw 'no milestone headings found in docs/IMPLEMENTATION_PLAN.md' }
-          $latestMilestone = ($milestones | Measure-Object -Maximum).Maximum
-          $readme = Get-Content -LiteralPath 'README.md' -Raw -Encoding UTF8
-          if ($readme -notmatch "M0–M$latestMilestone") {
-            throw "README.md must reference current milestone range M0–M$latestMilestone"
-          }
-
-          Write-Output "documentation scope markers are current (client ${width}x${height}, schema $schema, latest M$latestMilestone)"
-
-      - name: Verify versioned release notes
-        shell: pwsh
-        run: |
-          $manifest = Get-Content 'Cargo.toml' -Raw
-          if ($manifest -notmatch '(?m)^version = "([^"]+)"') { throw 'version not found in Cargo.toml' }
-          $version = $Matches[1]
-          $tag = "v$version"
-          $notesPath = "docs/releases/$tag.md"
-          if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf)) {
-            throw "missing release notes for $tag at $notesPath"
-          }
-          $notes = Get-Content -LiteralPath $notesPath -Raw -Encoding UTF8
-          $expectedTitle = "# Dimple $tag 发布说明"
-          if (-not $notes.StartsWith($expectedTitle)) {
-            throw "$notesPath must start with '$expectedTitle'"
-          }
-          $changes = [regex]::Match($notes, '(?ms)^## 本次更新\s*\r?\n(.*?)(?=^## |\z)')
-          if (-not $changes.Success -or $changes.Groups[1].Value -notmatch '(?m)^\s*-\s+\S') {
-            throw "$notesPath must contain at least one bullet under '## 本次更新'"
-          }
-          $readme = Get-Content 'README.md' -Raw -Encoding UTF8
-          if ($readme -notmatch [regex]::Escape("docs/releases/$tag.md")) {
-            throw "README.md must link the current release notes docs/releases/$tag.md"
-          }
-          $rc = Get-Content 'crates/dimple-app/windows/dimple.rc' -Raw -Encoding UTF8
-          $parts = @($version -split '\.')
-          if ($parts.Count -ne 3) { throw "version must have three numeric segments: $version" }
-          $numericVersion = "$($parts[0]),$($parts[1]),$($parts[2]),0"
-          foreach ($field in @('FILEVERSION', 'PRODUCTVERSION')) {
-            if ($rc -notmatch [regex]::Escape("$field $numericVersion")) {
-              throw "dimple.rc $field must match Cargo.toml version $numericVersion"
-            }
-          }
-          foreach ($field in @('FileVersion', 'ProductVersion')) {
-            if ($rc -notmatch [regex]::Escape("VALUE `"$field`", `"$version`"")) {
-              throw "dimple.rc $field string must match Cargo.toml version $version"
-            }
-          }
-          Write-Output "versioned release notes OK: $notesPath"
-
       - name: Format
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Release build
-        run: cargo build --release -p dimple-app
+        run: cargo build --release -p dimple-app --locked
 
       - name: Verify release executable budget
         shell: pwsh

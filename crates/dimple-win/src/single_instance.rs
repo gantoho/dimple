@@ -22,6 +22,7 @@ const MAIN_WINDOW_CLASS: &str = "DimpleNativeWindow";
 const MAIN_WINDOW_TITLE: &str = "Dimple";
 const COMMAND_TOKEN_FILE: &str = "instance.token";
 static COMMAND_TOKEN: OnceLock<u64> = OnceLock::new();
+static COMMAND_MESSAGE: OnceLock<u32> = OnceLock::new();
 /// Returned by the primary window's procedure after it has queued a forwarded
 /// command. The sender requires this acknowledgement instead of assuming that
 /// an untargeted broadcast reached a live instance.
@@ -120,12 +121,15 @@ impl Drop for SingleInstance {
 
 /// Returns the registered window message used for fixed command forwarding.
 pub fn command_message() -> Result<u32, WinError> {
+    if let Some(message) = COMMAND_MESSAGE.get() {
+        return Ok(*message);
+    }
     // SAFETY: The name is a static NUL-terminated UTF-16 string.
     let message = unsafe { RegisterWindowMessageW(w!("Dimple.SingleInstance.Command")) };
     if message == 0 {
         return Err(WinError::last_os_error("RegisterWindowMessageW"));
     }
-    Ok(message)
+    Ok(*COMMAND_MESSAGE.get_or_init(|| message))
 }
 
 /// Delivers a fixed command to the primary instance and waits for its

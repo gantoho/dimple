@@ -175,69 +175,143 @@ pub fn render_pin_frame(scaled: &Bitmap, shadow_px: i32) -> Result<(Bitmap, i32)
     let shadow_offset_y = (padding / 6).max(0);
     let shadow_radius = (padding - shadow_offset_y) as f32 + 1.0;
     let data = frame.data_mut();
-    for y in 0..frame_h {
+    let row_bytes = image_w as usize * 4;
+    let source_stride = scaled.stride();
+    let source_data = scaled.data();
+    // Copy the image rows with bulk memory moves instead of testing bounds for
+    // every pixel; only the shadow/outline ring needs per-pixel work.
+    for iy in 0..image_h {
+        let dest_start = (iy as usize + padding as usize) * stride + padding as usize * 4;
+        let source_start = iy as usize * source_stride;
+        data[dest_start..dest_start + row_bytes]
+            .copy_from_slice(&source_data[source_start..source_start + row_bytes]);
+    }
+    for y in 0..padding {
         for x in 0..frame_w {
-            let target = y as usize * stride + x as usize * 4;
-            let ix = x - padding;
-            let iy = y - padding;
-            if ix >= 0 && iy >= 0 && ix < image_w && iy < image_h {
-                let source = iy as usize * scaled.stride() + ix as usize * 4;
-                let pixel = &scaled.data()[source..source + 4];
-                data[target..target + 4].copy_from_slice(pixel);
-                continue;
-            }
-            // Distance to the original image edge controls the crisp 1px rim;
-            // the soft shadow falls off from the downward-shifted silhouette.
-            let edge_dx = if ix < 0 {
-                -ix
-            } else if ix >= image_w {
-                ix - image_w + 1
-            } else {
-                0
-            };
-            let edge_dy = if iy < 0 {
-                -iy
-            } else if iy >= image_h {
-                iy - image_h + 1
-            } else {
-                0
-            };
-            let shadow_y = iy - shadow_offset_y;
-            let dx = if ix < 0 {
-                -ix
-            } else if ix >= image_w {
-                ix - image_w + 1
-            } else {
-                0
-            };
-            let dy = if shadow_y < 0 {
-                -shadow_y
-            } else if shadow_y >= image_h {
-                shadow_y - image_h + 1
-            } else {
-                0
-            };
-            let distance = ((dx * dx + dy * dy) as f32).sqrt();
-            let falloff = (1.0 - distance / shadow_radius).clamp(0.0, 1.0);
-            let shadow_alpha = SHADOW_MAX_ALPHA * falloff * falloff * 255.0;
-            let edge_distance = edge_dx.max(edge_dy);
-            if edge_distance == 1 {
-                let alpha = shadow_alpha.max(SHADOW_EDGE_ALPHA * 255.0);
-                let alpha = (alpha + 0.5).clamp(0.0, 255.0) as u8;
-                data[target..target + 4].copy_from_slice(&[0, 0, 0, alpha]);
-            } else if edge_distance == 2 {
-                // Premultiplied white keyline outside the dark rim: on dark
-                // backgrounds where the black edge and shadow disappear this
-                // light outline keeps the pin boundary visible (ADR-0060).
-                let alpha = (SHADOW_LIGHT_EDGE_ALPHA * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                data[target..target + 4].copy_from_slice(&[alpha, alpha, alpha, alpha]);
-            } else {
-                let alpha = (shadow_alpha + 0.5).clamp(0.0, 255.0) as u8;
-                data[target..target + 4].copy_from_slice(&[0, 0, 0, alpha]);
-            }
+            write_pin_shadow_pixel(
+                data,
+                stride,
+                x,
+                y,
+                padding,
+                image_w,
+                image_h,
+                shadow_offset_y,
+                shadow_radius,
+            );
+        }
+    }
+    for y in (padding + image_h)..frame_h {
+        for x in 0..frame_w {
+            write_pin_shadow_pixel(
+                data,
+                stride,
+                x,
+                y,
+                padding,
+                image_w,
+                image_h,
+                shadow_offset_y,
+                shadow_radius,
+            );
+        }
+    }
+    for y in padding..(padding + image_h) {
+        for x in 0..padding {
+            write_pin_shadow_pixel(
+                data,
+                stride,
+                x,
+                y,
+                padding,
+                image_w,
+                image_h,
+                shadow_offset_y,
+                shadow_radius,
+            );
+        }
+        for x in (padding + image_w)..frame_w {
+            write_pin_shadow_pixel(
+                data,
+                stride,
+                x,
+                y,
+                padding,
+                image_w,
+                image_h,
+                shadow_offset_y,
+                shadow_radius,
+            );
         }
     }
     Ok((frame, padding))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_pin_shadow_pixel(
+    data: &mut [u8],
+    stride: usize,
+    x: i32,
+    y: i32,
+    padding: i32,
+    image_w: i32,
+    image_h: i32,
+    shadow_offset_y: i32,
+    shadow_radius: f32,
+) {
+    let target = y as usize * stride + x as usize * 4;
+    let ix = x - padding;
+    let iy = y - padding;
+    // Distance to the original image edge controls the crisp 1px rim; the soft
+    // shadow falls off from the downward-shifted silhouette.
+    let edge_dx = if ix < 0 {
+        -ix
+    } else if ix >= image_w {
+        ix - image_w + 1
+    } else {
+        0
+    };
+    let edge_dy = if iy < 0 {
+        -iy
+    } else if iy >= image_h {
+        iy - image_h + 1
+    } else {
+        0
+    };
+    let shadow_y = iy - shadow_offset_y;
+    let dx = if ix < 0 {
+        -ix
+    } else if ix >= image_w {
+        ix - image_w + 1
+    } else {
+        0
+    };
+    let dy = if shadow_y < 0 {
+        -shadow_y
+    } else if shadow_y >= image_h {
+        shadow_y - image_h + 1
+    } else {
+        0
+    };
+    let distance = ((dx * dx + dy * dy) as f32).sqrt();
+    let falloff = (1.0 - distance / shadow_radius).clamp(0.0, 1.0);
+    let shadow_alpha = SHADOW_MAX_ALPHA * falloff * falloff * 255.0;
+    let edge_distance = edge_dx.max(edge_dy);
+    if edge_distance == 1 {
+        let alpha = shadow_alpha.max(SHADOW_EDGE_ALPHA * 255.0);
+        let alpha = (alpha + 0.5).clamp(0.0, 255.0) as u8;
+        data[target..target + 4].copy_from_slice(&[0, 0, 0, alpha]);
+    } else if edge_distance == 2 {
+        // Premultiplied white keyline outside the dark rim: on dark
+        // backgrounds where the black edge and shadow disappear this light
+        // outline keeps the pin boundary visible (ADR-0060).
+        let alpha = (SHADOW_LIGHT_EDGE_ALPHA * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        data[target..target + 4].copy_from_slice(&[alpha, alpha, alpha, alpha]);
+    } else {
+        let alpha = (shadow_alpha + 0.5).clamp(0.0, 255.0) as u8;
+        data[target..target + 4].copy_from_slice(&[0, 0, 0, alpha]);
+    }
 }
 
 #[cfg(test)]

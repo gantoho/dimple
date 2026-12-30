@@ -3,7 +3,7 @@
 - **状态**：已接受
 - **日期**：2026-12-24
 - **决策者**：产品与实现共同确认（用户要求移除内联状态条与底部保存/取消按钮，增加恢复默认，扩展并连续化放大镜倍数，修复菜单主题）
-- **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[Windows 兼容性规范](../WINDOWS_COMPATIBILITY.md)、[ADR-0032](0032-magnifier-content-zoom-and-pan.md)、[ADR-0045](0045-slim-header-and-shortcuts-dialog.md)、[ADR-0047](0047-mobile-os-style-main-window.md)
+- **关联文档**：[架构设计](../ARCHITECTURE.md)、[实施计划](../IMPLEMENTATION_PLAN.md)、[交互规范](../INTERACTION_SPEC.md)、[视觉规范](../VISUAL_SPEC.md)、[Windows 兼容性规范](../WINDOWS_COMPATIBILITY.md)、[ADR-0032](0032-configurable-loupe-zoom-and-offset.md)、[ADR-0045](0045-slim-header-and-shortcuts-dialog.md)、[ADR-0047](0047-mobile-os-style-main-window.md)
 - **影响范围**：`dimple-win::dialog`（新增）、`dimple-win::app_ui`（页面布局/绘制/交互控件）、`dimple-win::theme`（菜单主题）、`dimple-win::shortcuts`（原生一览文本）、`dimple-app::features::{preferences,shell,update,pin,capture,history}`、`dimple-render::overlay`（连续倍率）、主窗口客户区尺寸
 
 ## 背景与问题

@@ -1162,10 +1162,10 @@ pub(super) fn draw_scaled_bitmap_ss(dc: HDC, bitmap: &Bitmap, dest: RectI) -> Re
     // SAFETY: `info` describes the top-down BGRA DIB that receives the copy.
     let raw = unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
         .context("CreateDIBSection(history preview)")?;
+    let dib = OwnedBitmap::from_raw(raw);
     if bits.is_null() {
         return Err(WinError::invalid("history preview DIB bits"));
     }
-    let dib = OwnedBitmap::from_raw(raw);
     let _selection = SelectedBitmapGuard::select(memory.hdc, dib.raw)?;
     // SAFETY: `bits` owns width * height * 4 bytes and `bitmap.data()` has the
     // same tightly packed layout; both regions are live and disjoint.

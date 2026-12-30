@@ -5,7 +5,7 @@ use dimple_core::{
     sample_mosaic_blocks,
 };
 use dimple_render::{measure_text, rasterize_annotations};
-use dimple_win::layered::update_layered_window;
+use dimple_win::layered::LayeredWindowSurface;
 use dimple_win::text_input;
 use dimple_win::toolbar::{
     ToolbarColorPicker, ToolbarItem, ToolbarPanel, ToolbarPanelEntry, ToolbarPanelItem,
@@ -1806,7 +1806,21 @@ impl App {
             panel: panel_surface,
         })
         .map_err(|error| format!("无法渲染工具栏：{error}"))?;
+        let position = PointI::new(layout.bounds.left, layout.bounds.top);
+        let mut new_surface = None;
         let (handle, new_window) = if let Some(handle) = existing_handle {
+            let Some(toolbar) = self
+                .capture
+                .as_mut()
+                .and_then(|capture| capture.toolbar.as_mut())
+            else {
+                return Err("工具栏不可用".to_owned());
+            };
+            toolbar
+                .surface
+                .set_frame(&bitmap)
+                .and_then(|()| toolbar.surface.present(handle, position, 255))
+                .map_err(|error| format!("更新工具栏窗口失败：{error}"))?;
             (handle, None)
         } else {
             let weak = self.this.clone();
@@ -1836,24 +1850,27 @@ impl App {
             )
             .map_err(|error| format!("创建工具栏失败：{error}"))?;
             let handle = window.handle();
+            let surface =
+                LayeredWindowSurface::from_frame(&bitmap).map_err(|error| error.to_string())?;
+            surface
+                .present(handle, position, 255)
+                .map_err(|error| error.to_string())?;
+            new_surface = Some(surface);
             (handle, Some(window))
         };
-        update_layered_window(
-            handle,
-            &bitmap,
-            PointI::new(layout.bounds.left, layout.bounds.top),
-            255,
-        )
-        .map_err(|error| format!("更新工具栏窗口失败：{error}"))?;
         handle.show_inactive();
 
         let Some(capture) = self.capture.as_mut() else {
             return Err("截图会话不可用".to_owned());
         };
         if let Some(window) = new_window {
+            let Some(surface) = new_surface else {
+                return Err("工具栏显示表面不可用".to_owned());
+            };
             capture.toolbar = Some(ToolbarUi {
                 _window: window,
                 handle,
+                surface,
                 buttons: layout.buttons,
                 panel: layout.panel,
                 pressed,
