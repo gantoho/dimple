@@ -40,12 +40,12 @@ cargo test --workspace --locked -- --ignored --test-threads=1 --nocapture
 | ID | 结果 | 实际观察与证据 |
 | --- | --- | --- |
 | T-03 | 自动通过（真实网络待复核） | `update_download_while_editing_defers_install_and_keeps_prepared` 增加设置页 `update_label` 断言并通过：Selecting/Editing/Copying/Saving 阶段下载完成不打断会话、不丢文档，结束后按钮显示“安装 v0.2.0”并由用户点击安装。下载完成不再自动退出；真实 GitHub Release 进度文案与确认框 Yes/No 交互待手测。 |
-| T-04 | 部分通过 | 原生“Dimple 启动”模态弹窗显示期间注入全局 `Alt+Q`：关闭弹窗后未出现 `Dimple 截图` 窗口（模态期间热键被忽略）；`Esc` 只关闭模态、应用继续存活；托盘/主窗口仍可经 `--settings` 到达。队列保活/模态过滤单测通过。`background_task_completion_is_consumed_while_modal_scope_is_active` 通过：`ModalScope` 生效期间更新下载完成消息仍被消费（`pending_update` 清空、`update_busy=false`、按钮与设置标签为“安装 v0.2.0”）。真实保存对话框打开期间后台任务完成、托盘/贴图/历史弹出菜单期间按全局热键的实机回归仍待手测。 |
+| T-04 | 部分通过 | GPUI 模态“Dimple 启动”弹窗显示期间注入全局 `Alt+Q`：关闭弹窗后未出现 `Dimple 截图` 窗口（模态期间热键被忽略）；`Esc` 只关闭模态、应用继续存活；托盘/主窗口仍可经 `--settings` 到达。队列保活/模态过滤单测通过。`background_task_completion_is_consumed_while_modal_scope_is_active` 通过：`ModalScope` 生效期间更新下载完成消息仍被消费（`pending_update` 清空、`update_busy=false`、按钮与设置标签为“安装 v0.2.0”）。真实保存对话框打开期间后台任务完成、托盘/贴图/历史弹出菜单期间按全局热键的实机回归仍待手测。 |
 | T-05 | 通过 | ① `schema_version: 2`：启动弹出“Dimple 启动”提示“配置文件来自更高版本（schema_version 2），本次以默认设置启动，未修改原配置。”，配置文件 SHA256 与测试前一致；六项热键与托盘正常注册。② `settings.json` 为不可读目录：弹出“无法读取配置文件（PermissionDenied），本次以默认设置启动。”，路径类型与内容未被改写，托盘/热键仍正常注册。测试后已恢复原配置。 |
 | T-06 | 部分通过 | 新增 `dimple-render gpu::tests::{falls_back_to_warp_when_hardware_creation_fails, reports_both_driver_errors_when_warp_fails_too}` 通过：硬件创建失败时回退 WARP（`is_software()==true`），硬件与 WARP 均失败时返回 `DeviceUnavailable` 且保留双方原因；既有 `can_create_a_warp_device_stack` 在当前参考机真实创建 WARP 设备通过。真实 TDR/设备移除、硬件适配器实际创建失败注入与运行中 WARP 失效需专项测试机（E6），未执行。 |
 | T-07 | 部分通过 | 新增 ignored `dimple-win window::tests::display_and_dpi_messages_are_queued_for_overlay_windows` 通过：向真实隐藏 Overlay/Toolbar/Pin/Canvas/HistoryPanel 窗口发送 `WM_DISPLAYCHANGE` 与 `WM_DPICHANGED`（120 DPI），均入队产生 `DisplayChanged` / `DpiChanged { dpi: 120 }`；配合 `app::tests::display_or_dpi_change_during_copy_or_save_clears_real_capture` 覆盖 Copying/Saving 收到事件后清空真实 capture 且迟到完成不复活编辑。通过系统设置实际修改分辨率/DPI 与混合 DPI 场景仍待手测（E1/E5）。 |
 | T-08 | 通过（真实窗口消息路径） | 新增 ignored 测试 `single_instance::tests::concurrent_forwarded_commands_are_acked_and_processed_once`：真实隐藏 `Dimple` 窗口上双线程并发 `deliver_command(--settings/--capture)`，两条命令均收到 ACK，且隐藏消息循环各处理一次、无丢失无重复。`cargo test ... --ignored --exact ...` 通过。 |
-| T-09 | 部分通过 | 辅助进程占用全部六项默认热键后启动应用：原生启动弹窗列出六项“注册失败：RegisterHotKey: 热键已注册。 (0x80070581)”；关闭弹窗后应用存活、托盘/主窗口可用（`--settings` 退出码 0）；日志记录六项冲突标记。六项键帽在界面上的持续“快捷键冲突”文字仍未单独截图确认。新增 ignored `app::tests::hotkey_conflict_clears_and_rebinds_after_activation_when_chord_is_released` 通过：真实 `RegisterHotKey` 冲突登记后，释放占用并触发主窗口 `Activated { active: true }` 会清除冲突标记并重新注册（再尝试外部注册失败，证明应用已持有）。 |
+| T-09 | 部分通过 | 辅助进程占用全部六项默认热键后启动应用：GPUI 模态启动弹窗列出六项“注册失败：RegisterHotKey: 热键已注册。 (0x80070581)”；关闭弹窗后应用存活、托盘/主窗口可用（`--settings` 退出码 0）；日志记录六项冲突标记。六项键帽在界面上的持续“快捷键冲突”文字仍未单独截图确认。新增 ignored `app::tests::hotkey_conflict_clears_and_rebinds_after_activation_when_chord_is_released` 通过：真实 `RegisterHotKey` 冲突登记后，释放占用并触发主窗口 `Activated { active: true }` 会清除冲突标记并重新注册（再尝试外部注册失败，证明应用已持有）。 |
 | T-10 | 通过 | 截图选区后使用文本工具输入 10 行中英文混合文本，`Ctrl+Enter` 提交、`Esc` 结束会话，等待 30 秒：隐藏托盘基线私有工作集 3.50 MiB / 工作集 16.51 MiB；会话结束 30 秒后私有工作集 **10.30 MiB** / 工作集 40.82 MiB，≤25 MiB 预算；已记录到 `docs/BENCHMARKS.md`。 |
 | T-11 | 部分通过 | 隐藏交换链基准：1920×1080 与 3840×2160（20 标注 + 长文本）`Present(1)` 均 P50 16.68–16.69 ms / P95 16.86–16.88 ms（受 60Hz vsync 下限主导）；新增非 vsync 基准 `overlay_interaction_frame_benchmark_without_vsync_1080p_and_4k`（`Present(0)`，不含 GPU 完成等待）：1080p P50 0.25 ms / P95 0.42 ms，4K P50 0.64 ms / P95 0.93 ms；均记录 `docs/BENCHMARKS.md`。真实 4K 显示器/多屏/独立 GPU 显示路径与 GPU 计时仍待硬件环境。 |
 
@@ -72,7 +72,7 @@ T-01/T-02 阻塞：经 GitHub API 查询最新 Release 仍为 v0.1.8（低于本
 - [ ] 贴图缩放后台渲染（ADR-0042）：大图连续滚轮缩放时主窗口与其他贴图仍可交互、连击步进不丢失、松手停在最新比例；边缘/角拖拽跟随指针；缩放渲染期间关闭贴图、切换显示器/DPI、进入贴图编辑不会回弹旧比例或旧帧
 - [ ] 取消语义：Esc 分层、右键取消手势、焦点/拓扑变化自动取消
 - [ ] 更新（ADR-0024、ADR-0066）：检查 / 下载中百分比 / 下载完成不自动安装 / 空闲确认框选择“是”安装并重启或“否”保留“安装 vX.Y.Z”按钮 / 非空闲仅提示待安装 / 失败提示 / 启动时检查开关
-- [ ] 设置页“恢复默认”（ADR-0063）：修改多项设置并开启开机自启后点击底栏“恢复默认”，全部设置页字段恢复默认并持久化，六项热键、更新器状态与最近取色不变；底栏按钮在顶部/底部滚动位置始终可见可点，`Tab` 焦点循环包含“恢复默认”且不改变滚动位置；模拟开机自启或配置写入失败时回滚旧值并用原生弹窗说明
+- [ ] 设置页“恢复默认”（ADR-0063）：修改多项设置并开启开机自启后点击底栏“恢复默认”，全部设置页字段恢复默认并持久化，六项热键、更新器状态与最近取色不变；底栏按钮在顶部/底部滚动位置始终可见可点，`Tab` 焦点循环包含“恢复默认”且不改变滚动位置；模拟开机自启或配置写入失败时回滚旧值并用 GPUI 模态弹窗说明
 - [ ] 快捷键页分组（ADR-0068）：截图热键单独一张卡片，贴图/历史一张，窗口/关闭贴图一张，设置热键单独一张；四张卡片与设置页同样式、组间 8 DIP；行序、录制/冲突提示、Tab 顺序与底栏“快捷键一览 / 恢复默认”不变
 - [ ] 首页快捷操作与最近复制（ADR-0067、ADR-0077）：空状态、1～3 条历史及浅/深主题布局正常；“贴图剪贴板”与“复制历史”复用既有行为，右侧显示当前生效热键或“未设置”；最近 3 条文字显示真实单行摘要（空白折叠、超长省略）及“文字 · N 字 · M 行”副标题，图片显示按比例居中的真实缩略图及“图片 · W × H / PNG · 大小”副标题，固定条目前加“已固定 · ”；图片缩略图加载中/失败时回退蓝色图标且加载完成后自动刷新；记录/编辑/删除/清空后首页同步刷新；点击条目打开历史面板并选中对应条目；Tab 顺序为“开始截图 → 贴图剪贴板 → 复制历史 → 顶部 Tab”
 - [ ] 复制历史浮层：托盘“复制历史”打开全屏半透明浮层、按保留策略显示的完整列表（不设条数硬上限）、点击图片/文字预览、删除单条/两步清空与取消、点击背景关闭、显式贴图成功/重复/失败、隐藏与恢复规则、深浅主题/DPI/显示变化、退出清理（详见第 6 节）
@@ -176,7 +176,7 @@ T-01/T-02 阻塞：经 GitHub API 查询最新 Release 仍为 v0.1.8（低于本
 | 紧凑面板编辑后自动粘贴 | 修改文字并 `Ctrl+Enter` 后系统剪贴板为目标格式，面板隐藏、原之前的前台输入框激活并收到一次 `Ctrl+V`（文字落到原光标）；目标失效/从托盘打开/UIPI 阻止时只复制并隐藏、不重复注入；剪贴板写入失败或被外部改写时不发送 `Ctrl+V` | ⏳ 待手测 |
 | 取消（`Esc`） | 关闭编辑卡片并丢弃修改，历史、预览与剪贴板不变，焦点回到面板 | ⏳ 待手测 |
 | 空文字/未修改/重复文字 | 清空或全空白提交时取消编辑并提示“文字不能为空，已取消编辑。”；未改动提交提示“文字未修改。”；改成另一条历史文字时合并去重（旧条目消失、新条目选中、仅一条），提示“已合并相同文字记录并复制到剪贴板。”且剪贴板为合并后的新文字 | ⏳ 待手测 |
-| 超字节预算 | 粘贴极大文本提交时原生弹窗提示“编辑后的文字过大，无法保存；请缩短内容后重试。”，编辑框保持打开且历史不变 | ⏳ 待手测 |
+| 超字节预算 | 粘贴极大文本提交时 GPUI 模态弹窗提示“编辑后的文字过大，无法保存；请缩短内容后重试。”，编辑框保持打开且历史不变 | ⏳ 待手测 |
 | 编辑期间面板交互与隐藏 | 点击面板按钮/条目、滚轮、方向键、`Delete`、`Enter`、`Esc`（面板层）均不生效；点击半透明背景不关闭浮层；隐藏面板/关闭窗口/退出后编辑框销毁，再次打开无残留窗口；编辑中外部复制新条目导致紧凑面板变高时编辑框随卡片同步移动 | ⏳ 待手测 |
 | 编辑中主题/DPI/显示变化 | 取消当前编辑并按既有规则重定位面板，编辑框不残留、历史与剪贴板不变 | ⏳ 待手测 |
 | 图片编辑准备与覆盖层 | 选中图片后按 `F2`/“编辑”/右键“编辑图片”：无预览时显示“正在准备图片编辑…”，就绪后隐藏历史并居中打开标题“Dimple 历史图片编辑”的覆盖层；原图按工作区适配，固定全图选区无双色外缩放手柄，标注/颜色/线宽/撤销重做可用；紧凑面板同样可进入 | ⏳ 待手测 |

@@ -17,10 +17,10 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
+use crate::app::features::dialog::DialogIcon;
 use dimple_core::{Bitmap, PointI, RectI};
 use dimple_render::{GpuContext, RenderError, encode_png};
 use dimple_win::app_ui::{HistoryAction, MainControl, MainTab};
-use dimple_win::dialog::DialogIcon;
 use dimple_win::hotkey::HotkeyBinding;
 use dimple_win::ime::ImeState;
 use dimple_win::layered::LayeredWindowSurface;
@@ -214,11 +214,12 @@ impl PendingSaveOwnership {
 }
 
 enum Effect {
-    /// Native system message dialog (ADR-0048).
+    /// GPUI-rendered application message dialog (ADR-0082, ADR-0083).
     Alert {
         title: String,
         message: String,
         icon: DialogIcon,
+        scrollable: bool,
     },
     /// Ask before starting the detached updater for an already downloaded
     /// release. Executed only after the App borrow is released (ADR-0066).
@@ -248,6 +249,9 @@ enum Effect {
     TrayMenu {
         anchor: Option<(i32, i32)>,
     },
+    /// Opens the GPUI-rendered About modal dialog after releasing the App
+    /// borrow (ADR-0082).
+    ShowAboutDialog,
 }
 
 struct CopyPayload {
@@ -1019,6 +1023,10 @@ pub(crate) fn run() -> Result<(), StartupError> {
     let loop_result = run_message_loop();
     app.borrow_mut().shutdown();
     loop_result.map_err(StartupError::Platform)
+}
+
+pub(crate) fn show_startup_error_dialog(title: &str, message: &str) {
+    features::dialog::show_startup_error_dialog(title, message);
 }
 
 #[cfg(test)]

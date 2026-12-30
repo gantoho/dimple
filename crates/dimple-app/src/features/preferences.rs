@@ -461,6 +461,7 @@ impl App {
                     config.clipboard_only_mode = target
                 });
             }
+            SettingsControl::About => self.open_about_dialog(),
             SettingsControl::RestoreDefaults => self.restore_default_settings(),
         }
     }

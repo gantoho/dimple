@@ -393,6 +393,53 @@ fn crate_dependency_direction_matches_architecture() {
     }
 }
 
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+#[test]
+fn tagged_release_notes_match_their_tags() {
+    let root = repo_root();
+    let Ok(output) = std::process::Command::new("git")
+        .args(["tag", "--list", "v*"])
+        .current_dir(&root)
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    for tag in String::from_utf8_lossy(&output.stdout).lines() {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        let relative = format!("docs/releases/{tag}.md");
+        let path = root.join(&relative);
+        if !path.is_file() {
+            continue;
+        }
+        let spec = format!("{tag}:{relative}");
+        let Ok(shown) = std::process::Command::new("git")
+            .args(["show", &spec])
+            .current_dir(&root)
+            .output()
+        else {
+            continue;
+        };
+        if !shown.status.success() {
+            continue;
+        }
+        let historical = normalize_newlines(&String::from_utf8_lossy(&shown.stdout));
+        let current = normalize_newlines(&read_text(&path));
+        assert_eq!(
+            current, historical,
+            "{relative} is frozen by tag {tag} and must not be modified"
+        );
+    }
+}
+
 #[test]
 fn core_and_app_sources_forbid_unsafe() {
     let root = repo_root();

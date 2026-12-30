@@ -7,11 +7,9 @@ fn main() {
         // Release builds have no console, so fatal startup errors must be
         // visible to the user. Command-line usage errors stay on stderr.
         if !matches!(error, dimple_app::StartupError::Arguments(_)) {
-            dimple_win::dialog::show_message(
-                None,
+            dimple_app::show_startup_error_dialog(
                 "Dimple 启动失败",
                 &format!("Dimple 无法启动：{error}"),
-                dimple_win::dialog::DialogIcon::Warning,
             );
         }
         std::process::exit(1);

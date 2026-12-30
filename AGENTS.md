@@ -11,7 +11,7 @@
 ## 不可破坏的架构约束
 
 - **平台**：只做 Windows，最低 Windows 10 1809 x64，兼容 Windows 11。不得引入跨平台 UI 抽象或未检查的 Win32 API。
-- **技术栈**：Rust + Win32 + Direct2D/DirectWrite/WIC。未经 ADR 不引入 WebView、Qt、Electron、Tauri、通用 Rust GUI 框架或异步运行时。
+- **技术栈**：Rust + Win32 + Direct2D/DirectWrite/WIC。未经 ADR 不引入 WebView、Qt、Electron、Tauri、通用 Rust GUI 框架或异步运行时。**唯一例外（ADR-0082、ADR-0083）**：仅“关于”及所有应用内消息/确认/快捷键一览/启动错误模态对话框使用 `gpui 0.3.0` + `gpui_platform_windows 0.3.0`（D3D11 后端）；不得扩散到主界面、截图、工具栏、历史或贴图，也不引入 Tokio。
 - **范围**：v1 不支持跨显示器框选。不要实现跨屏交互；但不要把输出模型限制成永远只有一个区域。
 - **进程/线程**：单进程；UI 线程拥有窗口、App 状态、Direct2D 和剪贴板操作；抓屏/编码在工作线程。不创建无界线程，不阻塞 UI 线程等待后台任务。
 - **分层**：`dimple-core` 不依赖 Win32 或窗口句柄；原始 `unsafe` 和 Win32/COM 调用只放在 `dimple-win`、`dimple-render`。`dimple-win` 与 `dimple-render` 不互相依赖。
@@ -35,7 +35,7 @@
 
 ## 发布说明规则
 
-- **已经发布并打了 tag 的版本不可再改发布说明**：`docs/releases/v<version>.md` 是对应 tag 的 GitHub Release 正文快照，发布后即冻结为历史记录。不得再往已发布版本的文件里补写后续修复、功能、测试数量、exe 大小或已知问题；例如 `v0.1.10` 及更早的已发布版本都适用。
+- **已经打了 tag（或已发布 GitHub Release）的版本说明绝对不可再修改**：`docs/releases/v<version>.md` 是对应 tag 的 GitHub Release 正文快照，发布后即冻结为只读历史记录。禁止任何写入或提交，包括补写后续修复/功能、更新测试数量/exe 大小/已知问题/交付物，以及错别字、格式、链接或换行整理；修改前必须先核对 `git tag --list "v<version>"` 与远端 tag/GitHub Release 状态，本地缺少 tag 不代表未发布；发现已冻结说明有误时只能在新版本说明或 `UNRELEASED.md` 记录勘误。例如 `v0.1.11`、`v0.1.10` 及更早的已发布版本都适用。
 - 尚未发布的新功能、修复、改进和验证结论先写入 [docs/releases/UNRELEASED.md](docs/releases/UNRELEASED.md)，不要提前写进当前已发布版本。
 - 准备发布新版本时，才把未发布内容整理进新的 `docs/releases/v<next>.md`，并同步 `Cargo.toml`/资源版本与 README 的当前版本链接；打 tag 发布后该版本文件同样立即冻结。
 

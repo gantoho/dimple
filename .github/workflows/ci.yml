@@ -30,8 +30,8 @@ jobs:
 
       - name: MSRV check
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          cargo +1.88.0 check --workspace --all-targets --locked
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 check --workspace --all-targets --locked
 
       - name: Format
         run: cargo fmt --all -- --check

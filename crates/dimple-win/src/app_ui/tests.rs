@@ -85,6 +85,7 @@ fn every_fixed_button_keeps_its_label_inside_padded_bounds_across_dpi() {
         for (rect, label) in [
             (settings.exit_program, "主程序"),
             (settings.exit_tray, "系统托盘"),
+            (settings.about, "关于"),
             (settings.restore_defaults, "恢复默认"),
         ] {
             assert_button_label_fits(
@@ -684,6 +685,18 @@ fn settings_layout_hit_tests_every_control() {
     assert_eq!(layout.viewport.top, 102);
     assert_eq!(layout.viewport.bottom, viewport_bottom);
     assert_eq!(layout.scroll_px, 0);
+    let about_width = dip_px(fit_content_button_width_dip("关于", 96), 96);
+    assert_eq!(layout.about.left, 16);
+    assert_eq!(layout.about.width(), about_width);
+    assert_eq!(layout.about.right, 16 + about_width);
+    assert_eq!(layout.about.top, footer_top);
+    assert_eq!(layout.about.bottom, footer_top + FOOTER_BUTTON_HEIGHT_DIP);
+    assert!(layout.about.right < layout.restore_defaults.left);
+    let about_center = PointI::new(
+        layout.about.left + layout.about.width() / 2,
+        layout.about.top + layout.about.height() / 2,
+    );
+    assert_eq!(layout.hit_test(about_center), Some(SettingsControl::About));
     let restore_width = dip_px(fit_content_button_width_dip("恢复默认", 96), 96);
     assert_eq!(layout.restore_defaults.left, 384 - restore_width);
     assert_eq!(layout.restore_defaults.right, 384);
@@ -713,8 +726,11 @@ fn settings_layout_hit_tests_every_control() {
             let rect = scrolled.rect(control);
             assert!(rect.width() > 0 && rect.height() > 0);
             let center = PointI::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2);
-            if control == SettingsControl::RestoreDefaults {
-                // The fixed footer button stays hit-testable at any scroll.
+            if matches!(
+                control,
+                SettingsControl::RestoreDefaults | SettingsControl::About
+            ) {
+                // The fixed footer buttons stay hit-testable at any scroll.
                 assert_eq!(scrolled.hit_test(center), Some(control));
                 seen[index] = true;
             } else if scrolled.viewport.contains_point(center) {
@@ -852,8 +868,9 @@ fn control_tab_orders_cycle_both_ways() {
         SettingsControl::ExitToTray.next(false),
         SettingsControl::Update
     );
+    assert_eq!(SettingsControl::Update.next(false), SettingsControl::About);
     assert_eq!(
-        SettingsControl::Update.next(false),
+        SettingsControl::About.next(false),
         SettingsControl::RestoreDefaults
     );
     assert_eq!(
@@ -862,8 +879,9 @@ fn control_tab_orders_cycle_both_ways() {
     );
     assert_eq!(
         SettingsControl::RestoreDefaults.next(true),
-        SettingsControl::Update
+        SettingsControl::About
     );
+    assert_eq!(SettingsControl::About.next(true), SettingsControl::Update);
 
     assert_eq!(
         MainControl::first_for_tab(MainTab::Home),

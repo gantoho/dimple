@@ -33,9 +33,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    ReleaseCapture, SendInput, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VIRTUAL_KEY, VK_CONTROL, VK_F4, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
+    EnableWindow, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, ReleaseCapture, SendInput, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_F4, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -595,6 +595,16 @@ impl WindowHandle {
             u32::try_from(rect.right.saturating_sub(rect.left)).unwrap_or(0),
             u32::try_from(rect.bottom.saturating_sub(rect.top)).unwrap_or(0),
         ))
+    }
+
+    /// Enables or disables the window for mouse and keyboard input. A modal
+    /// GPUI dialog disables its owner while it is open (ADR-0082, ADR-0083).
+    pub fn set_enabled(self, enabled: bool) {
+        // SAFETY: The handle is an opaque window identity on the UI thread; a
+        // stale handle fails cleanly and EnableWindow has no other preconditions.
+        unsafe {
+            let _ = EnableWindow(self.hwnd(), enabled);
+        }
     }
 
     /// Returns whether this window is currently the foreground window.

@@ -154,6 +154,13 @@ pub fn run() -> Result<(), StartupError> {
     app::run()
 }
 
+/// Shows a fatal startup error in the same GPUI modal dialog style used by
+/// the application. Used by the minimal binary entry point before the shell
+/// exists (ADR-0083).
+pub fn show_startup_error_dialog(title: &str, message: &str) {
+    app::show_startup_error_dialog(title, message);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

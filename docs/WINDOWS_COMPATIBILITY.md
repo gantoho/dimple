@@ -77,8 +77,8 @@ API 最低版本以 Microsoft 官方文档和实机验证为准。若本文与�
 | 单实例/IPC | 命名互斥量、命名管道或受控窗口消息 | 早于基线 | 命令集合固定且校验；不传递任意路径/脚本 |
 | Unicode 路径与文本 | 以 `W` 结尾的 Win32 API；Rust `String`/`OsString` | 早于基线 | 进程不依赖系统 ANSI 代码页；`activeCodePage` 的 UTF-8 清单设置是 Windows 10 1903+，**低于 1809，不能依赖** |
 | 普通窗口圆角/标题栏 | DWM 系统行为；`DWMWA_WINDOW_CORNER_PREFERENCE` | 圆角是 Windows 11 行为；该 DWM 属性在 Windows 10 上不保证生效 | 截图遮罩和贴图自己绘制/管理外观；主窗口使用无边框自绘客户区并停靠右下角（ADR-0026），Windows 11 圆角装饰可失败回退，不能影响功能 |
-| 系统浅/深色主题 | 注册表 `AppsUseLightTheme`、`WM_SETTINGCHANGE`、`SetWindowTheme` | 主题读取和切换在基线内；`SetWindowTheme` 为 Vista+ 文档 API；应用内不提供强制主题开关 | 主窗口与截图工具栏跟随系统应用模式切换浅/深色自绘配色，系统主题变化时重绘（工具栏正在显示时立即重绘）；不依赖标题栏深色属性；原生消息弹窗使用系统自动主题；托盘/贴图/历史原生菜单在每次显示前通过动态加载 `uxtheme.dll` 的 `SetPreferredAppMode`（ordinal 135，`ForceDark`/`ForceLight`）、`RefreshImmersiveColorPolicyState`（ordinal 104）、`AllowDarkModeForWindow`（ordinal 133）与 `FlushMenuThemes`（ordinal 136）刷新菜单主题，并对菜单宿主窗口调用 `SetWindowTheme("DarkMode_Explorer"/空)` 跟随主题，导出缺失或调用失败时回退系统默认菜单外观，不静态导入未文档化导出（ADR-0018、ADR-0048、ADR-0049、ADR-0050、ADR-0051） |
-| 原生消息弹窗 | `MessageBoxW`（`MB_OK`、信息/警告图标） | 早于基线 | 用于快捷键一览、设置/更新结果与错误提醒，必须在 UI 线程释放状态借用后执行并受模态状态约束；不替代截图界面内的局部失败提示（ADR-0048） |
+| 系统浅/深色主题 | 注册表 `AppsUseLightTheme`、`WM_SETTINGCHANGE`、`SetWindowTheme` | 主题读取和切换在基线内；`SetWindowTheme` 为 Vista+ 文档 API；应用内不提供强制主题开关 | 主窗口与截图工具栏跟随系统应用模式切换浅/深色自绘配色，系统主题变化时重绘（工具栏正在显示时立即重绘）；不依赖标题栏深色属性；GPUI 模态对话框按 `window.appearance()` 选择浅/深调色板（ADR-0082、ADR-0083）；托盘/贴图/历史原生菜单在每次显示前通过动态加载 `uxtheme.dll` 的 `SetPreferredAppMode`（ordinal 135，`ForceDark`/`ForceLight`）、`RefreshImmersiveColorPolicyState`（ordinal 104）、`AllowDarkModeForWindow`（ordinal 133）与 `FlushMenuThemes`（ordinal 136）刷新菜单主题，并对菜单宿主窗口调用 `SetWindowTheme("DarkMode_Explorer"/空)` 跟随主题，导出缺失或调用失败时回退系统默认菜单外观，不静态导入未文档化导出（ADR-0018、ADR-0048、ADR-0049、ADR-0050、ADR-0051） |
+| GPUI 应用内模态对话框 | `gpui 0.3.0` + `gpui_platform_windows 0.3.0`（`d3d11`，关闭默认 features/`windows-manifest`）、D3D11、DirectWrite、AccessKit/UIA、Common Controls v6、`OleInitialize`/`OleUninitialize`、`icuuc.dll`（ICU 转发）、`WindowKind::Dialog`（`WS_POPUP | WS_CAPTION | WS_SYSMENU` + `WS_EX_DLGMODALFRAME`、`EnableWindow`） | GPUI 0.3.0 要求 Rust 1.89+（传递 crate `adler32furious`/`sirocco`/`smol_str`），workspace MSRV 已上调到 1.89；D3D11/DirectWrite/Common Controls v6 均在基线内；ICU/GPUI 在 Windows 10 1809 的可用性待实机验证；DirectComposition 可经 `GPUI_DISABLE_DIRECT_COMPOSITION=1` 回退 | 用于关于、消息/确认提醒、快捷键一览与启动错误弹窗（ADR-0082、ADR-0083），不再使用 `MessageBoxW`；仅在对话框打开期间于 UI 线程嵌套运行 GPUI 模态循环，创建 D3D11/DirectWrite/GPU 资源并使用系统线程池回调与 VSyncProvider 线程，关闭后释放 Application/GPU/Vsync（图像解码初始化的 rayon 线程池与分配器可能保留有界稳态）；启动到托盘不创建 GPUI/GPU 资源；`build.rs` 使用 `embed_resource::compile_for_everything` 让所有二进制/测试 harness 携带 Dimple v6 清单（Common Controls `TaskDialogIndirect` 需要）；不含 GPUI `windows-manifest` 以避免重复清单资源（ADR-0082、ADR-0083） |
 | 窗口系统事件 | `WM_SETTINGCHANGE`、`WM_DISPLAYCHANGE`、`WM_DPICHANGED` | 早于基线 | 主窗口收到 `WM_SETTINGCHANGE` 时刷新系统主题；贴图收到 `WM_DISPLAYCHANGE` 时重算所有贴图位置，收到 `WM_DPICHANGED` 时仅更新该贴图 padding/位置；截图会话遇拓扑/DPI 变化直接取消 |
 | 窗口截屏排除 | `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` | `WDA_EXCLUDEFROMCAPTURE` 为 Windows 10 2004+ | v1 不使用；贴图默认会被截入。若未来排除贴图，必须先探测并设计回退，不能破坏 1809 |
 | 高级抓屏 | DXGI Desktop Duplication、Windows.Graphics.Capture | 前者 Windows 8+；后者 Windows 10 1803+（并受系统/策略影响） | 不在 v1；作为未来 `CaptureBackend` 方案单独 ADR，需要验证权限、隐私和失败路径 |
@@ -103,7 +103,7 @@ API 最低版本以 Microsoft 官方文档和实机验证为准。若本文与�
 ### 4.2 只在增强层分叉的行为
 
 - 系统绘制的标题栏/窗口角落外观，以及标题栏深色属性 20/19 的能力回退；
-- 文件对话框、原生消息弹窗、托盘通知、主窗口各 Tab 页（首页/快捷键/设置）随系统浅/深色的视觉配色；
+- 文件对话框、GPUI 模态对话框、托盘通知、主窗口各 Tab 页（首页/快捷键/设置）随系统浅/深色的视觉配色；
 - 托盘与贴图原生菜单的深浅外观（依赖 uxtheme 动态导出，Windows 10 1809 等系统缺失导出时回退系统默认外观）；
 - 后续是否启用 Win11 才有的视觉属性；
 - 测试中可观察到的任务栏/通知中心 UI 差异。

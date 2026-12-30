@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use super::dialog::{DialogIcon, show_confirm_dialog, show_message_dialog};
 use dimple_core::{PointI, RectI};
 use dimple_render::clear_text_raster_cache;
 use dimple_render::overlay::{normalize_loupe_zoom, stepped_loupe_zoom};
@@ -16,7 +17,6 @@ use dimple_win::app_ui::{
     tab_bar_layout,
 };
 use dimple_win::client::present_window_frame;
-use dimple_win::dialog::{self, DialogIcon};
 use dimple_win::hotkey::HotkeyBinding;
 use dimple_win::monitor::enumerate_monitors;
 use dimple_win::os::{local_file_timestamp, random_u64};
@@ -42,6 +42,7 @@ use crate::app::{
 };
 use crate::cli::StartupCommand;
 
+use super::about::run_about_effect;
 use super::history::{CopyHistoryEntry, history_panel_bounds};
 use super::pin::PIN_DEFAULT_ZOOM;
 use super::preferences::HotkeyField;
@@ -934,7 +935,10 @@ impl App {
         let MainControl::Setting(control) = control else {
             return;
         };
-        if control == SettingsControl::RestoreDefaults {
+        if matches!(
+            control,
+            SettingsControl::RestoreDefaults | SettingsControl::About
+        ) {
             return;
         }
         let Some(handle) = self.shell.main_handle else {
@@ -1633,14 +1637,22 @@ impl App {
         self.refresh_hotkey_conflicts();
     }
 
-    /// Shows the fixed shortcut reference in a native system message dialog
-    /// (ADR-0048), replacing the former self-drawn dialog window.
+    /// Shows the fixed shortcut reference in a GPUI modal dialog
+    /// (ADR-0083), scrollable for the full grouped reference.
     pub(in crate::app) fn show_shortcuts_overview(&mut self) {
         if self.exiting || self.phase != Phase::Idle {
             return;
         }
         self.cancel_recording_if_active();
-        self.queue_info("快捷键一览", &shortcuts::reference_text());
+        let title = "快捷键一览";
+        let message = shortcuts::reference_text();
+        log::warn!("dialog ({title}): {message}");
+        self.effects.push(Effect::Alert {
+            title: title.to_owned(),
+            message,
+            icon: DialogIcon::Info,
+            scrollable: true,
+        });
         log::info!("shortcut reference dialog requested");
     }
 
@@ -1674,6 +1686,7 @@ impl App {
             title: title.to_owned(),
             message: message.to_owned(),
             icon,
+            scrollable: false,
         });
     }
 
@@ -1902,16 +1915,22 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
             title,
             message,
             icon,
+            scrollable,
         } => {
             let owner = {
                 let state = app.borrow();
+                if state.exiting {
+                    return;
+                }
                 dialog_owner(&state)
             };
             {
                 let _modal = ModalScope::enter();
-                dialog::show_message(owner, &title, &message, icon);
+                if let Err(error) = show_message_dialog(owner, &title, &message, icon, scrollable) {
+                    log::error!("failed to show GPUI message dialog: {error}");
+                }
             }
-            if let Some(handle) = owner {
+            if let Some(handle) = owner.filter(|handle| handle.is_valid()) {
                 let _ = handle.activate();
                 let _ = handle.focus();
             }
@@ -1935,14 +1954,22 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
             }
             let accepted = {
                 let _modal = ModalScope::enter();
-                dialog::show_confirm(
+                match show_confirm_dialog(
                     owner,
                     "Dimple 更新",
                     &format!("新版本 v{version} 已下载。是否立即安装并重启 Dimple？"),
                     DialogIcon::Question,
-                )
+                    "立即安装",
+                    "稍后",
+                ) {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        log::error!("failed to show GPUI confirm dialog: {error}");
+                        false
+                    }
+                }
             };
-            if let Some(handle) = owner {
+            if let Some(handle) = owner.filter(|handle| handle.is_valid()) {
                 let _ = handle.activate();
                 let _ = handle.focus();
             }
@@ -2262,6 +2289,7 @@ pub(in crate::app) fn run_effect(app: &Rc<RefCell<App>>, effect: Effect) {
                 }
             }
         }
+        Effect::ShowAboutDialog => run_about_effect(app),
     }
 }
 

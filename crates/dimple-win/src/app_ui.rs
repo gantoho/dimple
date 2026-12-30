@@ -557,12 +557,14 @@ pub enum SettingsControl {
     ClipboardOnlyMode,
     Update,
     AutoUpdate,
+    /// Opens the self-drawn About popup (ADR-0082).
+    About,
     /// Resets all settings-page values to defaults without changing hotkeys (ADR-0063).
     RestoreDefaults,
 }
 
 impl SettingsControl {
-    pub const TAB_ORDER: [SettingsControl; 22] = [
+    pub const TAB_ORDER: [SettingsControl; 23] = [
         SettingsControl::Autostart,
         SettingsControl::AutoUpdate,
         SettingsControl::HideUi,
@@ -584,6 +586,7 @@ impl SettingsControl {
         SettingsControl::ExitProgram,
         SettingsControl::ExitToTray,
         SettingsControl::Update,
+        SettingsControl::About,
         SettingsControl::RestoreDefaults,
     ];
 
@@ -644,6 +647,7 @@ pub struct SettingsLayout {
     pub clipboard_only_mode: RectI,
     pub update: RectI,
     pub auto_update: RectI,
+    pub about: RectI,
     pub restore_defaults: RectI,
     pub groups: [RectI; SETTINGS_GROUP_COUNT],
     /// Visible region below the header and above the fixed footer; rows
@@ -676,6 +680,7 @@ impl SettingsLayout {
             SettingsControl::ClipboardOnlyMode => self.clipboard_only_mode,
             SettingsControl::Update => self.update,
             SettingsControl::AutoUpdate => self.auto_update,
+            SettingsControl::About => self.about,
             SettingsControl::RestoreDefaults => self.restore_defaults,
         }
     }
@@ -684,12 +689,20 @@ impl SettingsLayout {
         if self.restore_defaults.contains_point(point) {
             return Some(SettingsControl::RestoreDefaults);
         }
+        if self.about.contains_point(point) {
+            return Some(SettingsControl::About);
+        }
         if !self.viewport.contains_point(point) {
             return None;
         }
         SettingsControl::TAB_ORDER
             .into_iter()
-            .filter(|control| *control != SettingsControl::RestoreDefaults)
+            .filter(|control| {
+                !matches!(
+                    control,
+                    SettingsControl::RestoreDefaults | SettingsControl::About
+                )
+            })
             .find(|control| self.rect(*control).contains_point(point))
     }
 }
@@ -779,7 +792,7 @@ const HOTKEY_ORDER: [MainControl; 12] = [
     MainControl::Hotkey(HotkeyControl::RestoreDefaults),
 ];
 
-const SETTINGS_ORDER: [MainControl; 27] = [
+const SETTINGS_ORDER: [MainControl; 28] = [
     MainControl::Tab(MainTab::Home),
     MainControl::Tab(MainTab::Hotkey),
     MainControl::Tab(MainTab::Settings),
@@ -806,6 +819,7 @@ const SETTINGS_ORDER: [MainControl; 27] = [
     MainControl::Setting(SettingsControl::ExitProgram),
     MainControl::Setting(SettingsControl::ExitToTray),
     MainControl::Setting(SettingsControl::Update),
+    MainControl::Setting(SettingsControl::About),
     MainControl::Setting(SettingsControl::RestoreDefaults),
 ];
 
@@ -1173,6 +1187,13 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
 
     let footer_button_top = footer_top(height, dpi);
     let footer_button_height = dip_px(FOOTER_BUTTON_HEIGHT_DIP, dpi);
+    let about_width = dip_px(fit_content_button_width_dip("关于", dpi), dpi);
+    let about = RectI::new(
+        left,
+        footer_button_top,
+        (left + about_width).min(right),
+        footer_button_top + footer_button_height,
+    );
     let restore_defaults = RectI::new(
         (right - dip_px(fit_content_button_width_dip("恢复默认", dpi), dpi)).max(left),
         footer_button_top,
@@ -1217,6 +1238,7 @@ pub fn settings_layout(width: u32, height: u32, dpi: u32, scroll_px: i32) -> Set
         clipboard_only_mode,
         update,
         auto_update,
+        about,
         restore_defaults,
         groups,
         viewport: RectI::new(0, viewport_top, width_i, viewport_bottom),
@@ -3329,6 +3351,18 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
             let _ = RestoreDC(dc, saved_dc);
         }
     }
+    let about_hovered = surface.hovered == Some(SettingsControl::About);
+    let about_pressed = surface.pressed == Some(SettingsControl::About) && about_hovered;
+    draw_secondary_button(
+        dc,
+        layout.about,
+        unit,
+        "关于",
+        about_hovered,
+        about_pressed,
+        surface.focused == Some(SettingsControl::About),
+        &fonts.label,
+    )?;
     let restore_hovered = surface.hovered == Some(SettingsControl::RestoreDefaults);
     let restore_pressed =
         surface.pressed == Some(SettingsControl::RestoreDefaults) && restore_hovered;
