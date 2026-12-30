@@ -1189,7 +1189,7 @@ impl App {
             self.history.hovered = None;
             self.history.pressed = None;
             self.history.backdrop_pressed = false;
-            self.history.clear_confirm = false;
+            self.set_history_clear_confirm(false);
             self.history.close_after_copy = false;
             self.history.status.clear();
             self.show_history_panel_after_backdrop(bounds);
@@ -1205,7 +1205,7 @@ impl App {
         self.history.hovered = None;
         self.history.pressed = None;
         self.history.backdrop_pressed = false;
-        self.history.clear_confirm = false;
+        self.set_history_clear_confirm(false);
         self.history.close_after_copy = false;
         self.history.status.clear();
         self.start_history_backdrop(bounds);
@@ -1455,7 +1455,7 @@ impl App {
         self.history.hovered = None;
         self.history.pressed = None;
         self.history.backdrop_pressed = false;
-        self.history.clear_confirm = false;
+        self.set_history_clear_confirm(false);
         self.history.close_after_copy = false;
         self.history.status.clear();
         if !self.history.compact {
@@ -1718,7 +1718,7 @@ impl App {
             CopyHistoryEntry::Text { text, .. } => text,
             CopyHistoryEntry::Image { fingerprint, .. } => {
                 let key = HistoryKey::Image(fingerprint);
-                self.history.clear_confirm = false;
+                self.set_history_clear_confirm(false);
                 self.history.status.clear();
                 self.request_history_image_edit(key);
                 return;
@@ -1794,7 +1794,7 @@ impl App {
         }
         self.history.hovered = None;
         self.history.pressed = None;
-        self.history.clear_confirm = false;
+        self.set_history_clear_confirm(false);
         self.history.status.clear();
         self.invalidate_history_panel();
         log::info!("history text edit started");
@@ -1962,7 +1962,7 @@ impl App {
         self.history.hovered = None;
         self.history.pressed = None;
         self.history.backdrop_pressed = false;
-        self.history.clear_confirm = false;
+        self.set_history_clear_confirm(false);
         self.history.status.clear();
         self.history.pending_image_edit = None;
         self.reset_history_preview_view();
@@ -2127,7 +2127,7 @@ impl App {
         self.history.hovered = None;
         self.history.pressed = None;
         self.history.backdrop_pressed = false;
-        self.history.clear_confirm = false;
+        self.set_history_clear_confirm(false);
         let previous = self.history.selected.clone();
         self.reconcile_history_selection();
         if self.history.selected != previous {
@@ -2277,7 +2277,7 @@ impl App {
             return;
         };
         let changed = self.history.selected.as_ref() != Some(&key);
-        self.history.clear_confirm = false;
+        self.set_history_clear_confirm(false);
         self.history.status.clear();
         if changed {
             self.history.pending_image_edit = None;
@@ -2361,16 +2361,42 @@ impl App {
         self.copy_history_selected();
     }
 
+    fn set_history_clear_confirm(&mut self, confirm: bool) {
+        if self.history.clear_confirm == confirm {
+            return;
+        }
+        self.history.clear_confirm = confirm;
+        self.sync_history_search_input_bounds();
+    }
+
+    /// The confirm label widens the clear button and shrinks the header search
+    /// field. Keep the native search EDIT aligned with the new field bounds so
+    /// it cannot cover the left edge of the confirmation button.
+    fn sync_history_search_input_bounds(&mut self) {
+        if self.history.edit.is_some() {
+            return;
+        }
+        let Some(input) = self.history.search_input.as_ref() else {
+            return;
+        };
+        let Some(rect) = self.history_search_screen_rect() else {
+            return;
+        };
+        if input.bounds().ok() != Some(rect) {
+            input.move_to(rect);
+        }
+    }
+
     pub(in crate::app) fn on_history_clear_action(&mut self) {
         if self.history_choice_pending() || self.history.store.is_empty() {
             return;
         }
         if !self.history.clear_confirm {
-            self.history.clear_confirm = true;
+            self.set_history_clear_confirm(true);
             self.invalidate_history_panel();
             return;
         }
-        self.history.clear_confirm = false;
+        self.set_history_clear_confirm(false);
         self.history.store.clear();
         self.refresh_history_matches();
         self.cancel_pending_history_image_edit();
@@ -2416,7 +2442,7 @@ impl App {
             self.cancel_history_copy();
         }
         self.cancel_pending_history_image_edit();
-        self.history.clear_confirm = false;
+        self.set_history_clear_confirm(false);
         self.history.status.clear();
         self.reset_history_preview_view();
         let remaining = self.history_visible_len();
@@ -3118,7 +3144,7 @@ impl App {
         let Some(entry) = self.history.store.get(index).cloned() else {
             return;
         };
-        self.history.clear_confirm = false;
+        self.set_history_clear_confirm(false);
         self.history.status = "正在准备贴图…".to_owned();
         self.invalidate_history_panel();
         if !self.start_pin_preparation(
@@ -3441,7 +3467,7 @@ impl App {
         let Some(entry) = self.history.store.get(index).cloned() else {
             return;
         };
-        self.history.clear_confirm = false;
+        self.set_history_clear_confirm(false);
         let Some(main_handle) = self.shell.main_handle else {
             self.history.close_after_copy = false;
             self.history.status = "主窗口不可用，无法复制历史内容。".to_owned();
@@ -4003,7 +4029,7 @@ impl App {
                 self.history.hovered = hit;
                 if hit.is_none() {
                     if self.history.clear_confirm {
-                        self.history.clear_confirm = false;
+                        self.set_history_clear_confirm(false);
                     } else if self.start_history_pan_drag(x, y) {
                         self.invalidate_history_panel();
                         return;
@@ -4014,7 +4040,7 @@ impl App {
                     return;
                 }
                 if self.history.clear_confirm && hit != Some(HistoryAction::Clear) {
-                    self.history.clear_confirm = false;
+                    self.set_history_clear_confirm(false);
                 }
                 self.history.pressed = hit;
                 self.invalidate_history_panel();
@@ -4119,7 +4145,7 @@ impl App {
         self.history.preview_drag = None;
         self.history.scroll_drag = None;
         if self.history.clear_confirm {
-            self.history.clear_confirm = false;
+            self.set_history_clear_confirm(false);
             changed = true;
         }
         if changed {
@@ -4153,7 +4179,7 @@ impl App {
         match virtual_key {
             VK_ESCAPE => {
                 if self.history.clear_confirm {
-                    self.history.clear_confirm = false;
+                    self.set_history_clear_confirm(false);
                     self.invalidate_history_panel();
                 } else {
                     self.hide_history_panel();

@@ -2948,6 +2948,73 @@ mod tests {
     }
 
     #[test]
+    fn clear_confirmation_widens_button_and_shrinks_search_field() {
+        for dpi in [96, 120, 144, 192] {
+            let full_gap = dip_px(8, dpi);
+            let normal = history_panel_layout(
+                dip_px(1280, dpi) as u32,
+                dip_px(720, dpi) as u32,
+                dpi,
+                4,
+                0,
+                false,
+                1.0,
+            );
+            let confirm = history_panel_layout(
+                dip_px(1280, dpi) as u32,
+                dip_px(720, dpi) as u32,
+                dpi,
+                4,
+                0,
+                true,
+                1.0,
+            );
+            assert!(confirm.clear_button.width() > normal.clear_button.width());
+            assert!(confirm.search_rect.right < normal.search_rect.right);
+            assert_eq!(
+                confirm.search_rect.right,
+                confirm.clear_button.left - full_gap
+            );
+            let input = history_search_input_rect(&confirm, dpi);
+            assert!(input.left >= confirm.search_rect.left);
+            assert!(input.right <= confirm.search_rect.right);
+            assert!(input.top >= confirm.search_rect.top);
+            assert!(input.bottom <= confirm.search_rect.bottom);
+            assert!(input.right <= confirm.clear_button.left - full_gap);
+            assert!(confirm.clear_button.right <= confirm.close_button.left);
+
+            let compact_y = dip_px(compact_clipboard_height_dip(4), dpi) as u32;
+            let compact = compact_clipboard_layout(
+                dip_px(COMPACT_CLIPBOARD_WIDTH_DIP, dpi) as u32,
+                compact_y,
+                dpi,
+                4,
+                0,
+                false,
+            );
+            let compact_confirm = compact_clipboard_layout(
+                dip_px(COMPACT_CLIPBOARD_WIDTH_DIP, dpi) as u32,
+                compact_y,
+                dpi,
+                4,
+                0,
+                true,
+            );
+            let compact_gap = dip_px(6, dpi);
+            assert!(compact_confirm.clear_button.width() > compact.clear_button.width());
+            assert_eq!(
+                compact_confirm.search_rect.right,
+                compact_confirm.clear_button.left - compact_gap
+            );
+            let compact_input = history_search_input_rect(&compact_confirm, dpi);
+            assert!(compact_input.left >= compact_confirm.search_rect.left);
+            assert!(compact_input.right <= compact_confirm.search_rect.right);
+            assert!(compact_input.right <= compact_confirm.clear_button.left - compact_gap);
+            assert!(compact_confirm.clear_button.right <= compact_confirm.close_button.left);
+        }
+    }
+
+    #[test]
     fn full_hd_overlay_keeps_two_times_supersampling() {
         assert_eq!(history_overlay_supersample_scale(1280, 720), 2);
         assert_eq!(history_overlay_supersample_scale(1920, 1080), 2);
