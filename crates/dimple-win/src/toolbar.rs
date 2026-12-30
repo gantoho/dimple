@@ -23,6 +23,7 @@ use windows::core::PCWSTR;
 
 use crate::error::{WinError, WinResultExt};
 use crate::gdi::{MemoryDc, OwnedBitmap, ScreenDc, SelectedBitmapGuard};
+use crate::raster;
 use crate::theme::Theme;
 use crate::util::wide_string;
 
@@ -334,21 +335,12 @@ pub fn render_toolbar(surface: &ToolbarSurface<'_>) -> Result<Bitmap, WinError> 
         return Err(WinError::invalid("toolbar DIB bits"));
     }
     let selected = SelectedBitmapGuard::select(memory.hdc, dib.raw)?;
+    let _raster = raster::RasterGuard::new(bits.cast::<u8>(), ss_width, ss_height);
     let dc = memory.hdc;
     let unit = surface.dpi as f32 / 96.0 * SS as f32;
 
-    let full = RECT {
-        left: 0,
-        top: 0,
-        right: ss_width,
-        bottom: ss_height,
-    };
     let colors = ToolbarColors::for_theme(surface.theme);
-    let background = OwnedBrush(create_brush(colors.card_background)?);
-    // SAFETY: The DC contains the DIB and the brush is live.
-    unsafe {
-        let _ = FillRect(dc, &full, background.0);
-    }
+    raster::fill_rect(0, 0, ss_width, ss_height, colors.card_background);
 
     let font_height = (12.5 * unit).round().max(8.0) as i32;
     let face = wide_string("Microsoft YaHei UI");
@@ -569,6 +561,26 @@ fn draw_card(
         .min((bottom - top) as f32 * 0.5)
         .round()
         .max(0.0) as i32;
+    if raster::is_active() {
+        raster::fill_round_rect(
+            left,
+            top,
+            right,
+            bottom,
+            radius as f32,
+            colors.card_background,
+        );
+        raster::stroke_round_rect(
+            left,
+            top,
+            right,
+            bottom,
+            radius as f32,
+            (1.0 * unit).round().max(1.0) as i32,
+            colors.card_border,
+        );
+        return Ok(());
+    }
     let brush = OwnedBrush(create_brush(colors.card_background)?);
     let pen = OwnedPen(create_pen(
         colors.card_border,
@@ -589,7 +601,6 @@ fn draw_separators(
     unit: f32,
     colors: ToolbarColors,
 ) -> Result<(), WinError> {
-    let brush = OwnedBrush(create_brush(colors.separator)?);
     let center_y = ((surface.row.top + surface.row.bottom) as f32 * 0.5 * SS as f32).round() as i32;
     let half_height = (9.0 * unit).round() as i32;
     let width = (1.0 * unit).round().max(1.0) as i32;
@@ -601,15 +612,27 @@ fn draw_separators(
         }
         let x =
             ((previous.bounds.right + current.bounds.left) as f32 * 0.5 * SS as f32).round() as i32;
-        let rect = RECT {
-            left: x - width / 2,
-            top: center_y - half_height,
-            right: x - width / 2 + width,
-            bottom: center_y + half_height,
-        };
-        // SAFETY: The brush and DC are live.
-        unsafe {
-            let _ = FillRect(dc, &rect, brush.0);
+        let left = x - width / 2;
+        if raster::is_active() {
+            raster::fill_rect(
+                left,
+                center_y - half_height,
+                left + width,
+                center_y + half_height,
+                colors.separator,
+            );
+        } else {
+            let brush = OwnedBrush(create_brush(colors.separator)?);
+            let rect = RECT {
+                left,
+                top: center_y - half_height,
+                right: left + width,
+                bottom: center_y + half_height,
+            };
+            // SAFETY: The brush and DC are live.
+            unsafe {
+                let _ = FillRect(dc, &rect, brush.0);
+            }
         }
     }
     Ok(())
@@ -750,6 +773,7 @@ fn draw_labeled_item(
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::DrawTextW(dc, &mut buffer, &mut text_rect, format);
     }
+    raster::mark_gdi_dirty();
     Ok(icon_center)
 }
 
@@ -789,6 +813,7 @@ fn draw_panel(
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::DrawTextW(dc, &mut title, &mut rect, format);
         }
+        raster::mark_gdi_dirty();
     }
     if let Some(value) = panel.value {
         let mut text: Vec<u16> = value.encode_utf16().collect();
@@ -810,6 +835,7 @@ fn draw_panel(
             unsafe {
                 let _ = windows::Win32::Graphics::Gdi::DrawTextW(dc, &mut text, &mut rect, format);
             }
+            raster::mark_gdi_dirty();
         }
     }
 
@@ -1089,10 +1115,7 @@ fn fill_gradient_rect(
         .saturating_mul(canvas.ss_height)
         .saturating_mul(4);
     // Flush batched GDI drawing before writing the DIB directly.
-    // SAFETY: GdiFlush has no pointer preconditions.
-    unsafe {
-        let _ = GdiFlush();
-    }
+    raster::flush_before_direct();
     // SAFETY: The DIB owns `ss_width * ss_height` 32-bit top-down pixels and stays
     // alive for the duration of this call; painting is synchronous on the render thread.
     let pixels = unsafe { std::slice::from_raw_parts_mut(canvas.bits, byte_count) };
@@ -1482,6 +1505,15 @@ impl IconPainter {
         }
         let mapped = self.map_points(points);
         let width = ((self.stroke_px as f32) * width_scale).round().max(1.0) as i32;
+        if raster::is_active() {
+            let mut raster_points: Vec<(i32, i32)> =
+                mapped.iter().map(|point| (point.x, point.y)).collect();
+            if closed && let Some(first) = raster_points.first().copied() {
+                raster_points.push(first);
+            }
+            raster::stroke_polyline(&raster_points, width, self.color);
+            return Ok(());
+        }
         let pen = OwnedPen(create_pen(self.color, width)?);
         let _pen_guard = SelectedObject::select(self.dc, pen.0.into(), "SelectObject(icon pen)")?;
         if closed {
@@ -1506,6 +1538,12 @@ impl IconPainter {
             return Ok(());
         }
         let mapped = self.map_points(points);
+        if raster::is_active() {
+            let raster_points: Vec<(i32, i32)> =
+                mapped.iter().map(|point| (point.x, point.y)).collect();
+            raster::fill_polygon(&raster_points, self.color);
+            return Ok(());
+        }
         let brush = OwnedBrush(create_brush(self.color)?);
         let _brush_guard =
             SelectedObject::select(self.dc, brush.0.into(), "SelectObject(icon brush)")?;
@@ -1521,6 +1559,16 @@ impl IconPainter {
     fn fill_rect(&self, x: f32, y: f32, width: f32, height: f32) -> Result<(), WinError> {
         let top_left = self.map(x, y);
         let bottom_right = self.map(x + width, y + height);
+        if raster::is_active() {
+            raster::fill_rect(
+                top_left.x,
+                top_left.y,
+                bottom_right.x,
+                bottom_right.y,
+                self.color,
+            );
+            return Ok(());
+        }
         let rect = RECT {
             left: top_left.x,
             top: top_left.y,
@@ -1559,6 +1607,17 @@ impl IconPainter {
         let center = self.map(cx, cy);
         let rx_px = rx * self.scale;
         let ry_px = ry * self.scale;
+        if raster::is_active() {
+            raster::stroke_ellipse(
+                center.x as f32,
+                center.y as f32,
+                rx_px,
+                ry_px,
+                width_px,
+                color,
+            );
+            return Ok(());
+        }
         let pen = OwnedPen(create_pen(color, width_px)?);
         let _pen_guard = SelectedObject::select(self.dc, pen.0.into(), "SelectObject(icon pen)")?;
         let null_brush = get_stock_object(NULL_BRUSH);
@@ -1587,6 +1646,10 @@ impl IconPainter {
         let center = self.map(cx, cy);
         let rx_px = rx * self.scale;
         let ry_px = ry * self.scale;
+        if raster::is_active() {
+            raster::fill_ellipse(center.x as f32, center.y as f32, rx_px, ry_px, color);
+            return Ok(());
+        }
         let brush = OwnedBrush(create_brush(color)?);
         let _brush_guard =
             SelectedObject::select(self.dc, brush.0.into(), "SelectObject(icon brush)")?;
@@ -1614,6 +1677,14 @@ impl IconPainter {
         width_px: i32,
     ) -> Result<(), WinError> {
         let points = [self.map(x1, y1), self.map(x2, y2)];
+        if raster::is_active() {
+            raster::stroke_polyline(
+                &[(points[0].x, points[0].y), (points[1].x, points[1].y)],
+                width_px,
+                self.color,
+            );
+            return Ok(());
+        }
         let pen = OwnedPen(create_pen(self.color, width_px)?);
         let _pen_guard = SelectedObject::select(self.dc, pen.0.into(), "SelectObject(icon pen)")?;
         // SAFETY: The DC and pen are live.
@@ -1631,6 +1702,24 @@ impl IconPainter {
             self.map(points[3].0, points[3].1),
         ];
         let width = ((self.stroke_px as f32) * width_scale).round().max(1.0) as i32;
+        if raster::is_active() {
+            let mut points = Vec::with_capacity(33);
+            for step in 0..=32 {
+                let t = step as f32 / 32.0;
+                let inv = 1.0 - t;
+                let x = inv.powi(3) * mapped[0].x as f32
+                    + 3.0 * inv.powi(2) * t * mapped[1].x as f32
+                    + 3.0 * inv * t.powi(2) * mapped[2].x as f32
+                    + t.powi(3) * mapped[3].x as f32;
+                let y = inv.powi(3) * mapped[0].y as f32
+                    + 3.0 * inv.powi(2) * t * mapped[1].y as f32
+                    + 3.0 * inv * t.powi(2) * mapped[2].y as f32
+                    + t.powi(3) * mapped[3].y as f32;
+                points.push((x.round() as i32, y.round() as i32));
+            }
+            raster::stroke_polyline(&points, width, self.color);
+            return Ok(());
+        }
         let pen = OwnedPen(create_pen(self.color, width)?);
         let _pen_guard = SelectedObject::select(self.dc, pen.0.into(), "SelectObject(icon pen)")?;
         // SAFETY: The DC and pen are live.
@@ -1651,6 +1740,10 @@ fn fill_round_rect_ss(
     color: COLORREF,
 ) -> Result<(), WinError> {
     if right <= left || bottom <= top {
+        return Ok(());
+    }
+    if raster::is_active() {
+        raster::fill_round_rect(left, top, right, bottom, radius, color);
         return Ok(());
     }
     let brush = OwnedBrush(create_brush(color)?);
@@ -1677,6 +1770,10 @@ fn fill_ellipse_ss(
     ry: f32,
     color: COLORREF,
 ) -> Result<(), WinError> {
+    if raster::is_active() {
+        raster::fill_ellipse(cx, cy, rx, ry, color);
+        return Ok(());
+    }
     let brush = OwnedBrush(create_brush(color)?);
     let _brush_guard = SelectedObject::select(dc, brush.0.into(), "SelectObject(fill brush)")?;
     let null_pen = get_stock_object(NULL_PEN);
@@ -1708,6 +1805,10 @@ fn stroke_round_rect_ss(
     if right <= left || bottom <= top {
         return Ok(());
     }
+    if raster::is_active() {
+        raster::stroke_round_rect(left, top, right, bottom, radius, width_px, color);
+        return Ok(());
+    }
     let pen = OwnedPen(create_pen(color, width_px)?);
     let _pen_guard = SelectedObject::select(dc, pen.0.into(), "SelectObject(outline pen)")?;
     let null_brush = get_stock_object(NULL_BRUSH);
@@ -1733,6 +1834,10 @@ fn stroke_ellipse_ss(
     color: COLORREF,
     width_px: i32,
 ) -> Result<(), WinError> {
+    if raster::is_active() {
+        raster::stroke_ellipse(cx, cy, rx, ry, width_px, color);
+        return Ok(());
+    }
     let pen = OwnedPen(create_pen(color, width_px)?);
     let _pen_guard = SelectedObject::select(dc, pen.0.into(), "SelectObject(ring pen)")?;
     let null_brush = get_stock_object(NULL_BRUSH);

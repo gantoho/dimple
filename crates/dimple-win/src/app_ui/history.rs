@@ -1199,6 +1199,7 @@ pub(super) fn draw_scaled_bitmap_ss(dc: HDC, bitmap: &Bitmap, dest: RectI) -> Re
             blend,
         )
     };
+    crate::raster::mark_gdi_dirty();
     if !blended.as_bool() {
         return Err(WinError::last_os_error("GdiAlphaBlend(history preview)"));
     }
@@ -1743,8 +1744,14 @@ pub fn render_compact_clipboard(surface: &CompactClipboardSurface<'_>) -> Result
         Ok(())
     };
 
-    draw_contents(canvas.memory.hdc)?;
-    draw_contents(white_canvas.memory.hdc)?;
+    {
+        let _raster = canvas.raster_guard();
+        draw_contents(canvas.memory.hdc)?;
+    }
+    {
+        let _raster = white_canvas.raster_guard();
+        draw_contents(white_canvas.memory.hdc)?;
+    }
     let output = canvas.downsample_overlay(&white_canvas, surface.width, surface.height, 0, None);
     Bitmap::from_bgra8(surface.width, surface.height, output)
         .map_err(|_| WinError::invalid("compact clipboard bitmap pixels"))
@@ -2258,8 +2265,14 @@ pub fn render_history_panel(surface: &HistoryPanelSurface<'_>) -> Result<Bitmap,
 
         Ok(())
     };
-    draw_contents(canvas.memory.hdc)?;
-    draw_contents(white_canvas.memory.hdc)?;
+    {
+        let _raster = canvas.raster_guard();
+        draw_contents(canvas.memory.hdc)?;
+    }
+    {
+        let _raster = white_canvas.raster_guard();
+        draw_contents(white_canvas.memory.hdc)?;
+    }
     downsample_overlay_canvas(
         &mut canvas,
         &white_canvas,

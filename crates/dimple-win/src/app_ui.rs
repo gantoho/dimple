@@ -8,7 +8,8 @@
 //! (ADR-0009, ADR-0010). Layouts use DIP coordinates converted with the
 //! window DPI.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -1259,7 +1260,7 @@ impl Drop for OwnedPen {
     }
 }
 
-struct OwnedFont(HFONT);
+struct OwnedFont(HFONT, i32, i32);
 
 impl Drop for OwnedFont {
     fn drop(&mut self) {
@@ -1267,6 +1268,73 @@ impl Drop for OwnedFont {
         unsafe {
             let _ = DeleteObject(self.0.into());
         }
+    }
+}
+
+struct TextCommand {
+    text: String,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    height_px: i32,
+    weight: i32,
+    color: COLORREF,
+    format: u32,
+    clip: Option<RectI>,
+}
+
+thread_local! {
+    static DEFERRED_TEXT_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_TEXT_CLIP: Cell<Option<RectI>> = const { Cell::new(None) };
+    static DEFERRED_TEXT_COMMANDS: RefCell<Vec<TextCommand>> = const { RefCell::new(Vec::new()) };
+}
+
+struct DeferredTextScope {
+    finished: bool,
+}
+
+impl DeferredTextScope {
+    fn start() -> Self {
+        DEFERRED_TEXT_ACTIVE.with(|active| active.set(true));
+        DEFERRED_TEXT_CLIP.with(|clip| clip.set(None));
+        DEFERRED_TEXT_COMMANDS.with(|commands| commands.borrow_mut().clear());
+        Self { finished: false }
+    }
+
+    fn finish(mut self, bitmap: &mut Bitmap) -> Result<(), WinError> {
+        self.finished = true;
+        DEFERRED_TEXT_ACTIVE.with(|active| active.set(false));
+        DEFERRED_TEXT_CLIP.with(|clip| clip.set(None));
+        let commands =
+            DEFERRED_TEXT_COMMANDS.with(|commands| std::mem::take(&mut *commands.borrow_mut()));
+        flush_deferred_text(bitmap, &commands)
+    }
+}
+
+impl Drop for DeferredTextScope {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        DEFERRED_TEXT_ACTIVE.with(|active| active.set(false));
+        DEFERRED_TEXT_CLIP.with(|clip| clip.set(None));
+        DEFERRED_TEXT_COMMANDS.with(|commands| commands.borrow_mut().clear());
+    }
+}
+
+struct DeferredClipGuard {
+    previous: Option<RectI>,
+}
+
+fn deferred_text_clip(clip: Option<RectI>) -> DeferredClipGuard {
+    let previous = DEFERRED_TEXT_CLIP.with(|cell| cell.replace(clip));
+    DeferredClipGuard { previous }
+}
+
+impl Drop for DeferredClipGuard {
+    fn drop(&mut self) {
+        DEFERRED_TEXT_CLIP.with(|cell| cell.set(self.previous));
     }
 }
 
@@ -1356,7 +1424,34 @@ fn create_font(
     if is_invalid_gdi_handle(HGDIOBJ(font.0)) {
         return Err(WinError::last_os_error("CreateFontW(app ui)"));
     }
-    Ok(OwnedFont(font))
+    Ok(OwnedFont(font, height, weight.0 as i32))
+}
+
+fn create_native_font(height_px: i32, weight: i32) -> Result<OwnedFont, WinError> {
+    let face = wide_string("Microsoft YaHei UI");
+    // SAFETY: The face name is NUL-terminated and outlives the call.
+    let font = unsafe {
+        CreateFontW(
+            -height_px.max(8),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY,
+            DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
+            PCWSTR(face.as_ptr()),
+        )
+    };
+    if is_invalid_gdi_handle(HGDIOBJ(font.0)) {
+        return Err(WinError::last_os_error("CreateFontW(app ui native)"));
+    }
+    Ok(OwnedFont(font, height_px, weight))
 }
 
 struct DibCanvas {
@@ -1421,6 +1516,10 @@ impl DibCanvas {
 
     fn fill_background(&mut self) {
         self.fill_solid_color(col!(bg));
+    }
+
+    fn raster_guard(&self) -> crate::raster::RasterGuard {
+        crate::raster::RasterGuard::new(self.bits, self.ss_width, self.ss_height)
     }
 
     fn fill_solid_color(&mut self, color: COLORREF) {
@@ -1701,6 +1800,10 @@ fn fill_round_rect_ss(
     if right <= left || bottom <= top {
         return Ok(());
     }
+    if crate::raster::is_active() {
+        crate::raster::fill_round_rect(left, top, right, bottom, radius, color);
+        return Ok(());
+    }
     let brush = OwnedBrush(create_brush(color)?);
     let _brush_guard = SelectedObject::select(dc, brush.0.into(), "SelectObject(fill brush)")?;
     let null_pen = get_stock_object(NULL_PEN);
@@ -1731,6 +1834,10 @@ fn stroke_round_rect_ss(
     if right <= left || bottom <= top {
         return Ok(());
     }
+    if crate::raster::is_active() {
+        crate::raster::stroke_round_rect(left, top, right, bottom, radius, width_px, color);
+        return Ok(());
+    }
     let pen = create_pen(color, width_px)?;
     let _pen_guard = SelectedObject::select(dc, pen.0.into(), "SelectObject(outline pen)")?;
     let null_brush = get_stock_object(NULL_BRUSH);
@@ -1758,6 +1865,10 @@ fn fill_rect_ss(
     if right <= left || bottom <= top {
         return Ok(());
     }
+    if crate::raster::is_active() {
+        crate::raster::fill_rect(left, top, right, bottom, color);
+        return Ok(());
+    }
     let brush = OwnedBrush(create_brush(color)?);
     let rect = RECT {
         left,
@@ -1780,6 +1891,10 @@ fn fill_ellipse_ss(
     ry: f32,
     color: COLORREF,
 ) -> Result<(), WinError> {
+    if crate::raster::is_active() {
+        crate::raster::fill_ellipse(cx, cy, rx, ry, color);
+        return Ok(());
+    }
     let brush = OwnedBrush(create_brush(color)?);
     let _brush_guard = SelectedObject::select(dc, brush.0.into(), "SelectObject(fill brush)")?;
     let null_pen = get_stock_object(NULL_PEN);
@@ -1871,16 +1986,16 @@ fn fit_content_button_width_with_padding_dip(label: &str, dpi: u32, padding_dip:
 }
 
 fn measure_button_label_width_dip(label: &str, dpi: u32, padding_dip: f32) -> Option<i32> {
-    let unit = dpi as f32 / 96.0 * SS as f32;
+    // Measure at the same native resolution and font quality used by the
+    // deferred text pass so ClearType-hinted labels are never clipped by a
+    // button sized from the supersampled font metrics.
+    let scale = dpi as f32 / 96.0;
+    let height_px = (13.0 * scale).round().max(8.0) as i32;
     let screen = ScreenDc::new().ok()?;
     let memory = MemoryDc::new(screen.hdc).ok()?;
-    let fonts = Fonts::new(unit).ok()?;
-    let _selected = SelectedObject::select(
-        memory.hdc,
-        fonts.label.0.into(),
-        "measure history button label",
-    )
-    .ok()?;
+    let font = create_native_font(height_px, FW_SEMIBOLD.0 as i32).ok()?;
+    let _selected =
+        SelectedObject::select(memory.hdc, font.0.into(), "measure button label").ok()?;
     let format = DRAW_TEXT_FORMAT(
         windows::Win32::Graphics::Gdi::DT_CALCRECT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
     );
@@ -1891,11 +2006,11 @@ fn measure_button_label_width_dip(label: &str, dpi: u32, padding_dip: f32) -> Op
     unsafe {
         let _ = DrawTextW(memory.hdc, &mut buffer, &mut bounds, format);
     }
-    let label_ss = (bounds.right - bounds.left).max(0);
-    let padding_ss = (padding_dip * unit).round().max(1.0) as i32;
+    let label_px = (bounds.right - bounds.left).max(0) as f32;
+    let padding_px = padding_dip * scale;
     // Convert back to DIP and add one DIP of rounding headroom so the measured
     // label still fits after dip_px() rounds the button rectangle.
-    Some(((label_ss + 2 * padding_ss) as f32 / unit).ceil() as i32 + 1)
+    Some(((label_px + 2.0 * padding_px) / scale).ceil() as i32 + 1)
 }
 
 fn wrap_left_top() -> DRAW_TEXT_FORMAT {
@@ -1917,6 +2032,24 @@ fn draw_text_ss(
     if text.is_empty() || right <= left || bottom <= top {
         return Ok(());
     }
+    if DEFERRED_TEXT_ACTIVE.with(Cell::get) {
+        let scale = render_scale().max(1);
+        let height_px = ((font.1 as f32) / scale as f32).round().max(8.0) as i32;
+        let command = TextCommand {
+            text: text.to_owned(),
+            left: scale_down_coord(left, scale),
+            top: scale_down_coord(top, scale),
+            right: scale_down_coord(right, scale),
+            bottom: scale_down_coord(bottom, scale),
+            height_px,
+            weight: font.2,
+            color,
+            format: format.0,
+            clip: DEFERRED_TEXT_CLIP.with(Cell::get),
+        };
+        DEFERRED_TEXT_COMMANDS.with(|commands| commands.borrow_mut().push(command));
+        return Ok(());
+    }
     let mut buffer: Vec<u16> = text.encode_utf16().collect();
     let mut rect = RECT {
         left,
@@ -1931,6 +2064,114 @@ fn draw_text_ss(
         let _ = SetBkMode(dc, TRANSPARENT);
         let _ = DrawTextW(dc, &mut buffer, &mut rect, format);
     }
+    crate::raster::mark_gdi_dirty();
+    Ok(())
+}
+
+fn scale_down_coord(value: i32, scale: i32) -> i32 {
+    (value as f32 / scale as f32).round() as i32
+}
+
+fn flush_deferred_text(bitmap: &mut Bitmap, commands: &[TextCommand]) -> Result<(), WinError> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let width =
+        i32::try_from(bitmap.width()).map_err(|_| WinError::invalid("deferred text width"))?;
+    let height =
+        i32::try_from(bitmap.height()).map_err(|_| WinError::invalid("deferred text height"))?;
+    let screen = ScreenDc::new()?;
+    let memory = MemoryDc::new(screen.hdc)?;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..BITMAPINFOHEADER::default()
+        },
+        ..BITMAPINFO::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `info` is valid and the returned DIB is owned below.
+    let raw =
+        unsafe { CreateDIBSection(Some(screen.hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
+            .context("CreateDIBSection(deferred text)")?;
+    let dib = OwnedBitmap::from_raw(raw);
+    if bits.is_null() {
+        return Err(WinError::invalid("deferred text DIB bits"));
+    }
+    let selection = SelectedBitmapGuard::select(memory.hdc, dib.raw)?;
+    // SAFETY: Both buffers are tightly packed BGRA8 pixels of equal length.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bitmap.data().as_ptr(),
+            bits.cast::<u8>(),
+            bitmap.data().len(),
+        );
+    }
+    let dc = memory.hdc;
+    let mut fonts: HashMap<(i32, i32), OwnedFont> = HashMap::new();
+    for command in commands {
+        let key = (command.height_px, command.weight);
+        if let std::collections::hash_map::Entry::Vacant(entry) = fonts.entry(key) {
+            entry.insert(create_native_font(key.0, key.1)?);
+        }
+        let Some(font) = fonts.get(&key) else {
+            continue;
+        };
+        let mut buffer: Vec<u16> = command.text.encode_utf16().collect();
+        if buffer.is_empty() {
+            continue;
+        }
+        // SAFETY: The DC is live; SaveDC/RestoreDC balance clip changes.
+        let saved_dc = unsafe { SaveDC(dc) };
+        if saved_dc != 0
+            && let Some(clip) = command.clip
+        {
+            // SAFETY: `dc` is a live memory DC.
+            unsafe {
+                let _ = IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+            }
+        }
+        let mut rect = RECT {
+            left: command.left,
+            top: command.top,
+            right: command.right,
+            bottom: command.bottom,
+        };
+        {
+            let _font_guard =
+                SelectedObject::select(dc, font.0.into(), "SelectObject(native text)")?;
+            // SAFETY: DC, font, buffer and rect are live.
+            unsafe {
+                let _ = SetTextColor(dc, command.color);
+                let _ = SetBkMode(dc, TRANSPARENT);
+                let _ = DrawTextW(dc, &mut buffer, &mut rect, DRAW_TEXT_FORMAT(command.format));
+            }
+        }
+        if saved_dc != 0 {
+            // SAFETY: Restores the state saved immediately above.
+            unsafe {
+                let _ = RestoreDC(dc, saved_dc);
+            }
+        }
+    }
+    // SAFETY: Drain GDI text drawing before reading the DIB directly.
+    unsafe {
+        let _ = GdiFlush();
+    }
+    let target = bitmap.data_mut();
+    // SAFETY: `bits` owns width * height * 4 bytes, same as `target`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bits.cast::<u8>(), target.as_mut_ptr(), target.len());
+    }
+    for pixel in target.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    drop(selection);
     Ok(())
 }
 
@@ -2007,6 +2248,15 @@ impl IconPainter {
         }
         let mapped = self.map_points(points);
         let width = ((self.stroke_px as f32) * width_scale).round().max(1.0) as i32;
+        if crate::raster::is_active() {
+            let mut raster_points: Vec<(i32, i32)> =
+                mapped.iter().map(|point| (point.x, point.y)).collect();
+            if let Some(first) = raster_points.first().copied() {
+                raster_points.push(first);
+            }
+            crate::raster::stroke_polyline(&raster_points, width, self.color);
+            return Ok(());
+        }
         let pen = create_pen(self.color, width)?;
         let _guard = SelectedObject::select(self.dc, pen.0.into(), "SelectObject(icon pen)")?;
         // SAFETY: The DC and mapped points are live.
@@ -2019,6 +2269,19 @@ impl IconPainter {
     /// Stroked circle on the 24-DIP icon grid.
     fn circle(&self, cx: f32, cy: f32, radius: f32, width_scale: f32) -> Result<(), WinError> {
         let width = ((self.stroke_px as f32) * width_scale).round().max(1.0) as i32;
+        if crate::raster::is_active() {
+            let center = self.map(cx, cy);
+            let r = (radius * self.scale).max(1.0);
+            crate::raster::stroke_ellipse(
+                center.x as f32,
+                center.y as f32,
+                r,
+                r,
+                width,
+                self.color,
+            );
+            return Ok(());
+        }
         let pen = create_pen(self.color, width)?;
         let _pen_guard = SelectedObject::select(self.dc, pen.0.into(), "SelectObject(icon pen)")?;
         let null_brush = get_stock_object(NULL_BRUSH);
@@ -2242,6 +2505,8 @@ pub fn render_main_window(surface: &MainWindowSurface<'_>) -> Result<Bitmap, Win
     let height_i =
         i32::try_from(surface.height).map_err(|_| WinError::invalid("main window height"))?;
     let mut canvas = DibCanvas::new(width_i, height_i)?;
+    let _raster = canvas.raster_guard();
+    let deferred_text = DeferredTextScope::start();
     let dc = canvas.memory.hdc;
     let unit = dpi as f32 / 96.0 * SS as f32;
     let fonts = Fonts::new(unit)?;
@@ -2413,7 +2678,9 @@ pub fn render_main_window(surface: &MainWindowSurface<'_>) -> Result<Bitmap, Win
         }
     }
 
-    downsample_canvas(&mut canvas, surface.width, surface.height)
+    let mut frame = downsample_canvas(&mut canvas, surface.width, surface.height)?;
+    deferred_text.finish(&mut frame)?;
+    Ok(frame)
 }
 
 pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap, WinError> {
@@ -2427,6 +2694,8 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
     let height_i =
         i32::try_from(surface.height).map_err(|_| WinError::invalid("hotkey window height"))?;
     let mut canvas = DibCanvas::new(width_i, height_i)?;
+    let _raster = canvas.raster_guard();
+    let deferred_text = DeferredTextScope::start();
     let dc = canvas.memory.hdc;
     let unit = dpi as f32 / 96.0 * SS as f32;
     let fonts = Fonts::new(unit)?;
@@ -2578,7 +2847,9 @@ pub fn render_hotkey_window(surface: &HotkeyWindowSurface<'_>) -> Result<Bitmap,
         &fonts.label,
     )?;
 
-    downsample_canvas(&mut canvas, surface.width, surface.height)
+    let mut frame = downsample_canvas(&mut canvas, surface.width, surface.height)?;
+    deferred_text.finish(&mut frame)?;
+    Ok(frame)
 }
 
 pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bitmap, WinError> {
@@ -2592,6 +2863,8 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
     let height_i =
         i32::try_from(surface.height).map_err(|_| WinError::invalid("settings window height"))?;
     let mut canvas = DibCanvas::new(width_i, height_i)?;
+    let _raster = canvas.raster_guard();
+    let deferred_text = DeferredTextScope::start();
     let dc = canvas.memory.hdc;
     let unit = dpi as f32 / 96.0 * SS as f32;
     let fonts = Fonts::new(unit)?;
@@ -2603,8 +2876,8 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
     // and control to the viewport, then draw the scrollbar above the clip.
     // SAFETY: `dc` is a live memory DC; SaveDC saves its current clip region.
     let saved_dc = unsafe { SaveDC(dc) };
+    let viewport = layout.viewport;
     if saved_dc != 0 {
-        let viewport = layout.viewport;
         // SAFETY: `dc` is a live memory DC and the rectangle is in its
         // supersampled device coordinates.
         unsafe {
@@ -2617,6 +2890,15 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
             );
         }
     }
+    let raster_clip = crate::raster::clip_guard((saved_dc != 0).then(|| {
+        RectI::new(
+            ss(viewport.left),
+            ss(viewport.top),
+            ss(viewport.right),
+            ss(viewport.bottom),
+        )
+    }));
+    let text_clip = deferred_text_clip((saved_dc != 0).then_some(viewport));
 
     // Five category-based phone-style groups with eleven rows (ADR-0047,
     // ADR-0053): startup, screenshot/annotation, pin/history,
@@ -3042,6 +3324,8 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
         surface.focused == Some(SettingsControl::Update),
     )?;
 
+    drop(text_clip);
+    drop(raster_clip);
     if saved_dc != 0 {
         // SAFETY: Restores the clip region saved before page content.
         unsafe {
@@ -3063,7 +3347,9 @@ pub fn render_settings_window(surface: &SettingsWindowSurface<'_>) -> Result<Bit
     )?;
     draw_settings_scrollbar(dc, &layout, surface.width, dpi)?;
 
-    downsample_canvas(&mut canvas, surface.width, surface.height)
+    let mut frame = downsample_canvas(&mut canvas, surface.width, surface.height)?;
+    deferred_text.finish(&mut frame)?;
+    Ok(frame)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
